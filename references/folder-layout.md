@@ -1,43 +1,49 @@
 # Folder layout
 
-Open when selecting context, evidence, deliverable, workspace and temp destinations.
+Open when choosing where a project keeps its context, evidence, deliverables, workspace file and temp files.
 
-## Declare roles, not a universal tree
+## Name the folders a project needs
 
-Start from the project's existing structure and assign only the roles the workflow needs.
+Start from the project's existing folders and give a folder to each role the workflow needs; the skill prescribes no fixed tree.
 
-Typical roles include provider settings, durable context, a VS Code workspace file, task evidence, maintainer-facing deliverables and provider-local temp storage.
+Typical roles are the providers' settings, the context documents, the VS Code workspace file, task evidence, deliverables for the maintainer and each provider's temp folder.
 
-`.claude` and `.codex` are appropriate only when the corresponding provider is enabled; `docs`, `work`, `user` and `_workspace` are conventions, not required public defaults.
+Create `.claude` and `.codex` only for the providers the project uses. `context`, `work`, `user` and `_workspace` are the names the templates use, and a project can choose others.
 
-No universal folder-name prefix is required. The optional `project.name_prefix` field records leading text to prepend when an initializing agent chooses project names; for example, `Acme_` and `Planner` produce `Acme_Planner`, never `Planner_Acme`. The public default is the empty string. The field is declarative and changes no path by itself, so record every resulting root and workspace folder name explicitly in the manifest.
+The manifest templates name the context folder `context`, in `context.docs_folder`. It holds the main documents, the decision record, the checkpoints and the tool map, and setup copies the skill's context scripts into `context/scripts/` and their manuals into `context/manuals/`. A `docs` folder stays free for the project's own documentation, such as a site that GitHub Pages publishes from it.
 
-Project-name prefixing is separate from the fixed expanded-feature convention: keep `FEATURES.md` as the index and name each expanded sibling `FEATURE_<subject>.md`.
+## Project folder prefix
+
+A project folder's name can start with text the owner puts on every project, such as `Kaizen_` in `Kaizen_Planner`. Pass it to setup as `--name-prefix`, which puts it in front of the project folder's name and records it in `project.name_prefix`, as [Initialization](initialization.md#a-prefix-on-the-project-folder) describes. The templates leave it empty.
+
+The prefix applies to the project folder only. The main documents keep their own names: `FEATURES.md` and its `FEATURES_<topic>.md` breakouts, `<Noun1>_<Noun2>_<Noun3>_FEATURES.md` with its own breakouts for each other repository, the same pattern for blockers, gotchas and vulnerabilities, and `DEFINITIONS.md` and `UNIVERSAL.md` with their `DEFINITIONS_<topic>.md` and `UNIVERSAL_<topic>.md` breakouts and no project name, as [Context management](context-management.md#main-documents) describes.
 
 ## Single-root and split-root projects
 
-In a single-root project, context, source and ordinary repository instructions remain together unless the project chooses otherwise.
+In a single-root project, the context, the source and the repository's own instructions stay together unless the project chooses otherwise.
 
-In a split-root project, keep durable context and evidence in the context root while source-specific files remain under the source repository's instructions.
+In a split-root project, the context and evidence stay in the context root, and the source repository keeps its own files under its own instructions.
 
-Do not move maintained source, runtime data or existing documentation merely to imitate another project's layout.
+Do not move maintained source, runtime data or existing documentation just to copy another project's layout.
 
-## Artifact routing
+## Where task output goes
 
-Declare the evidence directory and task naming convention in project context or the manifest.
+Declare the evidence folder as `context.work_root`, `work` in the templates. Each task gets its own folder there, `<yyyyMMddHHmm>_<subject>`, for its tools, evidence, backups and the files it [recycles](recycling.md). Declare `context.session_log_copies`, `work/codex_sessions` in the templates, for the [session log copies](session-log-copies.md), and `context.tools_root`, `support_scripts` in the templates, for the project's own tools, which its [tool map](tool-map.md) lists.
 
-Place reusable context where both agents can discover it, and place detailed command output or recovery material outside the always-loaded router.
+Put context that both agents reuse where both can find it, and keep long command output and recovery material out of the router that every session loads.
 
-Choose deliverable and temp locations explicitly; do not assume a `user` directory or `work\temp` and `work\tmp` paths.
+Choose the deliverable and temp folders in the manifest; do not assume a `user` folder or `work/temp` and `work/tmp`.
 
-Database engines, schemas, migrations, initialization and database-specific validation are outside this skill; use a separately selected workflow when a project needs them.
+Databases, schemas, migrations and their checks are outside this skill; use a workflow chosen for them when a project needs one.
 
-Add generation, graph, lint, runtime, session-data, project-skill or language-specific trees only when the selected workflow owns and uses them.
+Add folders for generated files, graphs, lints, runtime data, session data, project skills or a programming language only when the chosen workflow owns and uses them.
 
-## Idempotence
+A research workflow keeps fetched papers, articles and transcripts in one `research/` store at the context root, ignored by version control: studies in `research/studies/`, opinions in `research/opinions/`, loose documentation in `research/documentation/` and transcripts in `research/YouTube/`, as [Research store](research-store.md) describes. Technical documentation from outside sources that the work follows goes in `references/<language or content name>/` at the context root, organized as [Technical documentation](technical-documentation/INDEX.md) describes.
 
-Create only missing declared folders without deleting or replacing existing directories.
+## Running setup again
 
-Compare planned output with existing bytes, preserve unowned content and report conflicts instead of using force as a default.
+Create only the declared folders that are missing, and never delete or replace an existing folder.
 
-Record exact created and changed paths so a later run can distinguish preservation from accidental omission.
+Compare each planned file with the bytes already there, keep content the workflow does not own, and report a conflict instead of overwriting.
+
+Record each folder and file created or changed, so a later run can tell what was kept from what was missed.

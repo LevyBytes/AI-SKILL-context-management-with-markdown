@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "owner": ".",
+  "topics": [
+    {
+      "topic": "Document frontmatter",
+      "file": "references/document-frontmatter.md",
+      "summary": "Open when adding, refreshing or checking the type, description and time of the last change in the header of a project's Markdown documents.",
+      "keywords": ["document frontmatter", "type", "description", "last_modified", "frontmatter.py", "custom_lint_frontmatter.py", "context.document_frontmatter"]
+    },
+    {
+      "topic": "Rule metadata",
+      "file": "references/rule-metadata.md",
+      "summary": "Open when writing, reading or checking the metadata block under a rule in the decision record, or deciding a rule's ID, strength, type, tags, edited date, origin or lint, with the reason and source for each.",
+      "keywords": ["rule metadata", "rule ID", "SHA-256", "RFC 2119", "MUST", "SHOULD", "design", "implementation", "runtime", "origin", "custom_lint"]
+    },
+    {
+      "topic": "Features",
+      "file": "references/context_management/features.md",
+      "summary": "Open when recording, updating or breaking out a project's feature decisions with features.py, citing the owner's message, or checking feature documents with their lint.",
+      "keywords": ["features.py", "FEATURES.md", "<Noun1>_<Noun2>_<Noun3>_FEATURES.md", "feature entry", "entry metadata", "structured JSON call", "folder name nouns", "topic breakout", "100 lines", "trigger sentence", "custom_lint_features.py"]
+    },
+    {
+      "topic": "Blockers",
+      "file": "references/context_management/blockers.md",
+      "summary": "Open when recording, updating or breaking out a codebase blocker and its related files with blockers.py, citing the session record that shows it, or checking blocker documents with their lint.",
+      "keywords": ["blockers.py", "BLOCKERS.md", "<Noun1>_<Noun2>_<Noun3>_BLOCKERS.md", "codebase blocker", "related files", "codebase", "repeated failure", "session log line", "open, solved or deferred", "custom_lint_blockers.py"]
+    },
+    {
+      "topic": "Gotchas",
+      "file": "references/context_management/gotcha.md",
+      "summary": "Open when an agent breaks an owner instruction or rule, takes a logical shortcut to avoid an instruction or rule, acts on an unverified assumption, or contradicts its own plan, to record or update that gotcha with gotcha.py, with its MAST failure modes, related files and the session record where it shows; or when breaking out gotcha documents or checking them with their lint.",
+      "keywords": ["gotcha.py", "GOTCHA.md", "<Noun1>_<Noun2>_<Noun3>_GOTCHA.md", "logical shortcut", "MAST", "failure modes", "No or Incomplete Verification", "Cemri", "session log line", "related files", "custom_lint_gotcha.py"]
+    },
+    {
+      "topic": "Vulnerabilities",
+      "file": "references/context_management/vulnerabilities.md",
+      "summary": "Open when recording, updating or breaking out a suspected vulnerability and the files involved with vulnerabilities.py, citing the session record that raised it, or checking vulnerability documents with their lint.",
+      "keywords": ["vulnerabilities.py", "VULNERABILITIES.md", "<Noun1>_<Noun2>_<Noun3>_VULNERABILITIES.md", "suspected vulnerability", "suspected weakness", "files involved", "session log line", "open, solved or deferred", "custom_lint_vulnerabilities.py"]
+    },
+    {
+      "topic": "Definitions",
+      "file": "references/context_management/definitions.md",
+      "summary": "Open when recording, updating or breaking out the one definition of a term that every project uses, with definitions.py, citing the owner's message or a skill default, or checking definition documents with their lint.",
+      "keywords": ["definitions.py", "DEFINITIONS.md", "DEFINITIONS_<topic>.md", "definition", "term", "one meaning", "duplicate term", "no project prefix", "definitions-defaults.md", "custom_lint_definitions.py"]
+    },
+    {
+      "topic": "Universal rules",
+      "file": "references/context_management/universal.md",
+      "summary": "Open when recording, updating or breaking out a rule for all work in every project, with its strength, type, tags and lint, using universal.py and citing the owner's message, or checking universal rule documents with their lint.",
+      "keywords": ["universal.py", "UNIVERSAL.md", "UNIVERSAL_<topic>.md", "universal rules", "every project", "no project prefix", "SHOULD", "lifecycle tags", "rule lint", "owner message", "universal-defaults.md", "custom_lint_universal.py"]
+    }
+  ]
+}

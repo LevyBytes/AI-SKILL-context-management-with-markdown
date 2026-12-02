@@ -11,7 +11,7 @@
     "workspace": ".vscode/project.code-workspace",
     "claude_settings": ".claude/settings.json",
     "codex_config": ".codex/config.toml",
-    "launcher": null
+    "launcher": "__LAUNCHER_FILE__"
   },
   "workspace": {
     "folder_order": [
@@ -26,7 +26,8 @@
     "file_eol": "\n",
     "python_interpreter": null,
     "automatic_python_activation": null,
-    "required_search_exclusions": []
+    "required_search_exclusions": [],
+    "terminal": null
   },
   "providers": {
     "claude": {
@@ -35,7 +36,8 @@
       ],
       "temp_dir": "__PROJECT_ROOT__\\.agent-temp\\claude",
       "block_writes_outside": true,
-      "required_denials": []
+      "required_denials": [],
+      "settings": {}
     },
     "codex": {
       "access_roots": [
@@ -43,7 +45,8 @@
       ],
       "temp_dir": "__PROJECT_ROOT__\\.agent-temp\\codex",
       "exclude_tmpdir_env_var": true,
-      "network_access": null
+      "network_access": null,
+      "settings": {}
     }
   },
   "required_folders": [
@@ -52,41 +55,76 @@
     ".vscode",
     ".agent-temp/claude",
     ".agent-temp/codex",
-    "docs"
+    "context"
   ],
+  "skill_links": [],
   "context": {
     "router_ownership": "hand-maintained",
     "router_source": null,
-    "features_index": "FEATURES.md",
-    "feature_documents": [
-      "FEATURE_{subject}.md"
-    ],
+    "work_root": "work",
+    "session_log_copies": "work/codex_sessions",
+    "tools_root": "support_scripts",
+    "path_variables": [],
+    "document_frontmatter": true,
+    "documents": {
+      "brief": "PROJECT_BRIEF.md",
+      "decisions": "context/OWNER_DECISIONS.md",
+      "tools": "context/TOOLS.yaml"
+    },
+    "docs_folder": "context",
     "required_documents": [
       "PROJECT_BRIEF.md",
-      "FEATURES.md",
-      "FEATURE_{subject}.md",
-      "docs/DECISIONS.md",
-      "CHECKPOINT.md"
+      "context/DEFINITIONS.md",
+      "context/FEATURES.md",
+      "context/BLOCKERS.md",
+      "context/GOTCHA.md",
+      "context/VULNERABILITIES.md",
+      "context/UNIVERSAL.md",
+      "context/OWNER_DECISIONS.md",
+      "context/CHECKPOINT_CLAUDE.md",
+      "context/CHECKPOINT_CODEX.md"
     ],
     "router_targets": {
       "AGENTS.md": [
         "PROJECT_BRIEF.md",
-        "FEATURES.md",
-        "FEATURE_{subject}.md",
-        "docs/DECISIONS.md",
-        "CHECKPOINT.md"
+        "context/DEFINITIONS.md",
+        "context/FEATURES.md",
+        "context/BLOCKERS.md",
+        "context/GOTCHA.md",
+        "context/VULNERABILITIES.md",
+        "context/UNIVERSAL.md",
+        "context/OWNER_DECISIONS.md",
+        "context/CHECKPOINT_CODEX.md"
       ],
       "CLAUDE.md": [
         "PROJECT_BRIEF.md",
-        "FEATURES.md",
-        "FEATURE_{subject}.md",
-        "docs/DECISIONS.md",
-        "CHECKPOINT.md"
+        "context/DEFINITIONS.md",
+        "context/FEATURES.md",
+        "context/BLOCKERS.md",
+        "context/GOTCHA.md",
+        "context/VULNERABILITIES.md",
+        "context/UNIVERSAL.md",
+        "context/OWNER_DECISIONS.md",
+        "context/CHECKPOINT_CLAUDE.md"
       ]
+    },
+    "router_parity": {
+      "routers": [
+        "AGENTS.md",
+        "CLAUDE.md"
+      ],
+      "harness_sections": [
+        "Current Objectives",
+        "Resume State"
+      ]
+    },
+    "checkpoints": {
+      "AGENTS.md": "context/CHECKPOINT_CODEX.md",
+      "CLAUDE.md": "context/CHECKPOINT_CLAUDE.md"
     }
   },
   "launcher": {
-    "enabled": false,
+    "enabled": true,
     "workspace_relative": "__WORKSPACE_RELATIVE_TO_LAUNCHER__",
     "temp_relative": "__CLAUDE_TEMP_RELATIVE_TO_LAUNCHER__",
     "require_bomless": true,

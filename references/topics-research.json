@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "owner": ".",
+  "topics": [
+    {
+      "topic": "Self-improvement research",
+      "file": "references/self-improvement-research.md",
+      "summary": "Open when gathering outside talks or articles to improve a project's context, saving YouTube transcripts with the transcript script, or presenting numbered findings for approval.",
+      "keywords": ["YouTube transcript", "yt_transcript.py", "research evidence", "self-improvement", "findings for approval"]
+    },
+    {
+      "topic": "Research store",
+      "file": "references/research-store.md",
+      "summary": "Open when keeping fetched studies, opinions, loose documentation and transcripts in the `research/` store, deciding which of those a work is, searching the store's summaries before fetching, saving a study or web page with the study script, gathering a study's own copy and its REFERENCES.json, fetching related studies from OpenAlex, arXiv or CORE within their limits, or writing a folder's summary.",
+      "keywords": ["research store", "research/studies", "research/opinions", "research/documentation", "study_fetch.py", "related studies", "arXiv", "OpenAlex", "CORE", "Semantic Scholar", "Crossref", "REFERENCES.json", "SUMMARY_", "rate limits", "DOI", "opinion", "web article", "commentary", "press release", "loose documentation", "fact sheet"]
+    },
+    {
+      "topic": "Research API keys",
+      "file": "references/research-api-keys.md",
+      "summary": "Open when the owner gets a free API key for CORE, OpenAlex or another research platform, storing it encrypted for the current user on Windows or Linux with the key script, letting the study script send it, checking, replacing or removing a key, or choosing where the project keeps its key records.",
+      "keywords": ["API key", "api_keys.py", "DPAPI", "ConvertFrom-SecureString", "systemd-creds", "core.systemd-creds.json", "masked prompt", "secrets/", "core.dpapi.json", "openalex.dpapi.json", "--keys", "CORE_API_KEY", "OPENALEX_API_KEY", "rate limits", "key rotation"]
+    },
+    {
+      "topic": "Research folder names",
+      "file": "references/research-folder-names.md",
+      "summary": "Open when naming or finding a folder in the research store: a work's name from its title or by meaning, its main subject and sub topic from OpenAlex's field and subfield or a custom field, or the file ID from its DOI, arXiv ID, OpenAlex ID or web address.",
+      "keywords": ["folder name", "--name", "file ID", "study field", "main subject", "sub topic", "FIELD_SUBJECTS", "SUBFIELD_TOPICS", "planetary_sciences/space", "OpenAlex subfield", "name reduction", "custom field", "main title", "web page ID"]
+    }
+  ]
+}

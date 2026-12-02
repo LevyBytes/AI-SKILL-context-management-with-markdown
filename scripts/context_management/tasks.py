@@ -1,0 +1,871 @@
+#!/usr/bin/env python3
+"""Keep a project's task list, context/TASKS.json, one JSON call at a time.
+
+Usage:
+  python tasks.py --project-root <root> [--input <call.json>]   one call, on stdin or in the file
+  python tasks.py --schema                                      every action's fields
+  python tasks.py --self-test --work <empty folder>             run every action on throwaway sample data
+
+Each task holds its origin (the owner's message, checked word for word against the session log), its target, what the
+approval allows and excludes, an optional check command, its state, the session that claims it, its steps, next action,
+pending work, open questions and files, and a history of every change with the session that made it. Only this script
+writes the list: it takes a lock file beside the list and writes each change to a temporary file that then replaces the
+list in one step, so Claude Code and Codex sessions can call it at the same time. Sessions are named by harness and
+session id, which context_hooks.py states at the start of every session. A session is active while its hook state shows
+events within the last ACTIVE_HOURS hours and no session end. The script starts a child process only to run a task's
+check command, hidden, without a shell, and refuses a check that runs Git. Replies are one JSON object; a refusal names
+the field and the fix, and the exit code is 1.
+"""
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+TOOL_MAP = {
+    "tags": ["implementation", "runtime"],
+    "lint": "none",
+    "usage": "references/context_management/tasks.md",
+    "skill": "context-management-with-markdown",
+    "project": True,
+}
+STATES = ("queued", "in progress", "blocked", "verified", "dropped")
+HARNESSES = ("claude", "codex")
+BLOCK_KINDS = ("owner", "blocker", "dependency")
+ACTIVE_HOURS = 2
+CHECK_TIMEOUT = 600
+MARKER = "[context hooks]"
+LIST_FILE = "TASKS.json"
+ARCHIVE_FILE = "TASKS_archive.json"
+
+SCHEMA = {
+    "add": {"action": "add", "text": "the work in a few words, one line", "origin": [
+        {"log": "the session log's absolute path", "line": "the line of the owner's message, counting from 1",
+         "words": "an exact excerpt of that message, one line of at most 200 characters"},
+        {"parent": "the id of the task this one was split from"}],
+        "target": "the concrete thing the work changes: files, a folder, a record or a service",
+        "allowed": ["what the owner's approval covers, one line each"],
+        "excluded": ["what it leaves out, one line each; [] when the owner named nothing"],
+        "check": "null, or a command as a list of arguments whose exit code 0 shows the work is done",
+        "depends_on": ["ids of tasks that must be verified first"], "links": ["project-relative paths"],
+        "position": "optional: the place in the priority order, counting from 1; the end when left out"},
+    "start": {"action": "start", "id": "the task's id, or null for the first ready task", "harness": list(HARNESSES),
+              "session": "the session id the hook block states", "next": "the next action, one line",
+              "checkpoint": "null or a project-relative path", "switch": "null, or the reason for pausing this "
+              "session's other task in progress",
+              "handover": "optional: null, or the owner's message handing this session a task that another active "
+              "session holds, as {log, line, words}"},
+    "step": {"action": "step", "id": "", "harness": list(HARNESSES), "session": "", "text": "what was done, one line",
+             "next": "the next action, one line", "files": "null to keep, or the list of files changed",
+             "pending": "null to keep, or the list of pending items", "questions": "null to keep, or the list of "
+             "open questions for the owner"},
+    "block": {"action": "block", "id": "", "harness": list(HARNESSES), "session": "", "kind": list(BLOCK_KINDS),
+              "reason": "one line", "blocker_id": "a BLOCKERS.md id for kind blocker, else null"},
+    "unblock": {"action": "unblock", "id": "", "harness": list(HARNESSES), "session": "", "next": "one line",
+                "origin": "for kind owner, the owner's answer as {log, line, words}; else null"},
+    "verify": {"action": "verify", "id": "", "harness": list(HARNESSES), "session": "",
+               "evidence": "null when the task has a check; else a project-relative file newer than the start"},
+    "drop": {"action": "drop", "id": "", "origin": "the owner's message withdrawing it, as {log, line, words}"},
+    "move": {"action": "move", "id": "", "position": "the place in the priority order, counting from 1", "reason": "one line"},
+    "relink": {"action": "relink", "id": "", "links": ["project-relative paths that exist"], "reason": "one line"},
+    "list": {"action": "list", "state": "null for every task, or one of " + ", ".join(STATES)},
+    "show": {"action": "show", "id": ""},
+    "check": {"action": "check"},
+    "archive": {"action": "archive", "days": "verified and dropped tasks unchanged for this many days move to "
+                + ARCHIVE_FILE},
+    "migrate": {"action": "migrate", "from": "a project-relative ready list, such as context/READY.json; only "
+                "into an empty task list"},
+}
+FIELDS = {name: set(spec) - {"action"} for name, spec in SCHEMA.items()}
+OPTIONAL = {"add": {"position"}, "start": {"handover"}}
+
+
+class Refusal(Exception):
+    def __init__(self, code, message, field=None, fix=None):
+        super().__init__(message)
+        self.code, self.message, self.field, self.fix = code, message, field, fix
+
+
+def now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="milliseconds")
+
+
+def when(text):
+    try:
+        return datetime.fromisoformat(text) if text else None
+    except ValueError:
+        return None
+
+
+def safe(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(name))[:100]
+
+
+def state_file(root: Path, harness: str, session: str) -> Path:
+    return root / "work" / "hooks" / "state" / f"{harness}_{safe(session)}.json"
+
+
+def session_status(root: Path, harness: str, session: str, fallback=None) -> str:
+    """active, ended, stale or unknown, from the session's hook state; fallback is a time to judge an unknown one."""
+    path = state_file(root, harness, session)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    if data:
+        if data.get("ended_at"):
+            return "ended"
+        last = when(data.get("last_event_at"))
+        if last and datetime.now().astimezone() - last < timedelta(hours=ACTIVE_HOURS):
+            return "active"
+        return "stale"
+    seen = when(fallback)
+    if seen and datetime.now().astimezone() - seen < timedelta(hours=ACTIVE_HOURS):
+        return "active"
+    return "unknown"
+
+
+@contextlib.contextmanager
+def locked(path: Path, wait=10.0, stale=30.0):
+    """Hold <path> as a lock file, created exclusively; a lock older than `stale` seconds is taken as abandoned."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            handle = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(handle, f"{os.getpid()} {now()}".encode())
+            os.close(handle)
+            break
+        except (FileExistsError, PermissionError):
+            # On Windows, creating the lock while another process is deleting it fails with PermissionError
+            # (delete pending), not FileExistsError; both mean another process holds or is releasing it.
+            try:
+                if time.time() - path.stat().st_mtime > stale:
+                    path.unlink()
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() > deadline:
+                raise Refusal("busy", f"{path.name} is held by another update", None, "send the call again")
+            time.sleep(0.02)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """Write beside the target and replace it; on Windows a reader holding the file open delays the replace."""
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temp.write_text(text, encoding="utf-8", newline="\n")
+    for attempt in range(60):
+        try:
+            os.replace(temp, path)
+            return
+        except PermissionError:
+            time.sleep(0.05)
+    temp.unlink(missing_ok=True)
+    raise Refusal("busy", f"{path.name} stayed open in another process", None, "send the call again")
+
+
+def read_list(path: Path) -> list:
+    for attempt in range(40):
+        try:
+            if not path.exists():
+                return []
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, list):
+                raise Refusal("damaged", f"{path.name} is not a JSON array", None, "restore it from the recycle area")
+            return data
+        except PermissionError:
+            time.sleep(0.05)
+        except ValueError as error:
+            raise Refusal("damaged", f"{path.name} is not valid JSON: {error}", None, "restore it from the recycle area")
+    raise Refusal("busy", f"{path.name} could not be read", None, "send the call again")
+
+
+def dump(items) -> str:
+    return json.dumps(items, indent=1, ensure_ascii=False) + "\n"
+
+
+def one_line(value, field, limit=400):
+    if not isinstance(value, str) or not value.strip():
+        raise Refusal("missing", f"{field} must be text, not empty", field, f"give {field} as one line")
+    if "\n" in value or "\r" in value:
+        raise Refusal("lines", f"{field} must be one line", field, "join it into one line")
+    if chr(0x2014) in value:
+        raise Refusal("em_dash", f"{field} holds an em dash", field, "use a comma or a new sentence")
+    if len(value) > limit:
+        raise Refusal("long", f"{field} is longer than {limit} characters", field, "shorten it")
+    return value.strip()
+
+
+def line_list(value, field, allow_empty=True):
+    if not isinstance(value, list) or (not allow_empty and not value):
+        raise Refusal("missing", f"{field} must be a list" + ("" if allow_empty else " with at least one item"),
+                      field, f"give {field} as a list of items of one line each")
+    return [one_line(item, field) for item in value]
+
+
+def expand(path_text: str) -> Path:
+    return Path(os.path.expandvars(os.path.expanduser(path_text)))
+
+
+def owner_text(record: dict):
+    """The text of an owner's message in a Claude Code or Codex session log record, or None for anything else."""
+    if record.get("type") == "user" and not record.get("isMeta"):
+        message = record.get("message") or {}
+        if message.get("role") != "user":
+            return None
+        content = message.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            texts = [part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"]
+            return "\n".join(texts) if texts else None
+        return None
+    payload = record.get("payload") or {}
+    if record.get("type") == "event_msg" and payload.get("type") == "user_message":
+        return payload.get("message") if isinstance(payload.get("message"), str) else None
+    return None
+
+
+def check_origin(origin, field="origin"):
+    if not isinstance(origin, dict) or set(origin) != {"log", "line", "words"}:
+        raise Refusal("origin", f"{field} must be {{log, line, words}}", field, "name the owner's message by its log line")
+    words = one_line(origin["words"], f"{field}.words", 200)
+    line = origin["line"]
+    if not isinstance(line, int) or line < 1:
+        raise Refusal("origin", f"{field}.line must be a whole number from 1", field, "give the log line")
+    log = expand(str(origin["log"]))
+    if not log.is_file():
+        raise Refusal("origin", f"{log} is not on disk", field, "give the session log's absolute path")
+    with log.open(encoding="utf-8", errors="replace") as handle:
+        for number, text in enumerate(handle, 1):
+            if number == line:
+                break
+        else:
+            raise Refusal("origin", f"{log.name} has no line {line}", field, "give the line of the owner's message")
+    try:
+        message = owner_text(json.loads(text))
+    except ValueError:
+        message = None
+    if message is None or message.lstrip().startswith(MARKER):
+        raise Refusal("origin", f"line {line} of {log.name} is not an owner's message", field,
+                      "give the line where the owner's message is recorded")
+    squash = lambda s: re.sub(r"\s+", " ", s).strip()
+    if squash(words) not in squash(message):
+        raise Refusal("origin", f"the words are not in line {line} of {log.name}", field,
+                      "copy an exact excerpt of the owner's message")
+    return {"log": str(origin["log"]), "line": line, "words": words}
+
+
+def check_argv(value):
+    if value is None:
+        return None
+    if not isinstance(value, list) or not value or not all(isinstance(a, str) and a for a in value):
+        raise Refusal("check", "check must be null or a list of arguments", "check",
+                      "give the program and its arguments as a list")
+    if Path(value[0]).stem.lower() == "git":
+        raise Refusal("check", "a check must not run Git", "check", "check the result another way")
+    return value
+
+
+class TaskList:
+    def __init__(self, root: Path):
+        self.root = root
+        self.path = root / "context" / LIST_FILE
+        self.archive = root / "context" / ARCHIVE_FILE
+        self.lock = root / "context" / f".{LIST_FILE}.lock"
+
+    def find(self, items, task_id):
+        for item in items:
+            if item.get("id") == task_id:
+                return item
+        raise Refusal("unknown", f"no task has id {task_id}", "id", "read the list with the list action")
+
+    def by(self, call):
+        harness = call.get("harness")
+        if harness not in HARNESSES:
+            raise Refusal("harness", "harness must be claude or codex", "harness", "name the harness")
+        return {"harness": harness, "session": one_line(call.get("session"), "session", 200)}
+
+    def holds(self, item, who):
+        claim = item.get("claim") or {}
+        if claim.get("harness") != who["harness"] or claim.get("session") != who["session"]:
+            raise Refusal("not_claimed", f"task {item['id']} is not claimed by this session", "session",
+                          "start the task first, or give this session's id as the hook block states it")
+
+    def mark(self, item, state, who, note=None):
+        stamp = now()
+        item["state"], item["updated"] = state, stamp
+        entry = {"at": stamp, "state": state, "by": f"{who['harness']}:{who['session']}" if who else None}
+        if note:
+            entry["note"] = note
+        item.setdefault("history", []).append(entry)
+
+    def claim_status(self, item):
+        claim = item.get("claim") or {}
+        if not claim:
+            return None
+        return session_status(self.root, claim["harness"], claim["session"], item.get("updated"))
+
+    def ready(self, items):
+        done = {i["id"] for i in items if i.get("state") == "verified"}
+        return [i for i in items if i.get("state") == "queued" and all(d in done for d in i.get("depends_on", []))]
+
+    def run(self, call: dict) -> dict:
+        if not isinstance(call, dict) or call.get("action") not in SCHEMA:
+            raise Refusal("action", "action must be one of " + ", ".join(SCHEMA), "action", "send --schema to see them")
+        name = call["action"]
+        given = set(call) - {"action"}
+        unknown = given - FIELDS[name]
+        missing = FIELDS[name] - given - OPTIONAL.get(name, set())
+        if unknown:
+            raise Refusal("unknown_field", "unknown fields: " + ", ".join(sorted(unknown)), sorted(unknown)[0],
+                          "remove them")
+        if missing:
+            raise Refusal("missing", "missing fields: " + ", ".join(sorted(missing)), sorted(missing)[0],
+                          "give every field the schema lists")
+        if name in ("list", "show", "check"):
+            return getattr(self, "do_" + name)(read_list(self.path), call)
+        if name == "verify":
+            # The check can run for minutes, so it runs before the lock is taken; the claim is checked again under it.
+            call = {**call, "_evidence": self.gather_evidence(read_list(self.path), call)}
+        with locked(self.lock):
+            items = read_list(self.path)
+            reply = getattr(self, "do_" + name)(items, call)
+            write_atomic(self.path, dump(items))
+        return reply
+
+    def do_add(self, items, call):
+        origin = call["origin"]
+        if isinstance(origin, dict) and set(origin) == {"parent"}:
+            self.find(items, origin["parent"])
+        else:
+            origin = check_origin(origin)
+        text = one_line(call["text"], "text")
+        for item in items:
+            if item.get("text") == text and item.get("state") not in ("verified", "dropped"):
+                raise Refusal("duplicate", f"task {item['id']} already holds this work", "text",
+                              "record it as a step of that task")
+        known = {i["id"] for i in items}
+        for dep in call["depends_on"]:
+            if dep not in known:
+                raise Refusal("unknown", f"depends_on names {dep}, which is not in the list", "depends_on", "fix the id")
+        links = line_list(call["links"], "links")
+        for link in links:
+            if not (self.root / link.split("#")[0]).exists():
+                raise Refusal("link", f"{link} does not exist", "links", "give a project-relative path that exists")
+        task_id = secrets.token_hex(6)
+        while task_id in known:
+            task_id = secrets.token_hex(6)
+        item = {"id": task_id, "text": text, "origin": origin, "target": one_line(call["target"], "target"),
+                "allowed": line_list(call["allowed"], "allowed", False), "excluded": line_list(call["excluded"], "excluded"),
+                "check": check_argv(call["check"]), "depends_on": list(call["depends_on"]), "links": links,
+                "checkpoint": None, "state": "queued", "claim": None, "next": None, "progress": [], "pending": [],
+                "questions": [], "files": [], "blocked": None, "evidence": None, "dropped": None, "created": now()}
+        self.mark(item, "queued", None)
+        position = call.get("position")
+        if position is None:
+            items.append(item)
+        else:
+            if not isinstance(position, int) or not 1 <= position <= len(items) + 1:
+                raise Refusal("position", "position is outside the list", "position", f"give 1 to {len(items) + 1}")
+            items.insert(position - 1, item)
+        return {"id": task_id, "position": items.index(item) + 1}
+
+    def do_start(self, items, call):
+        who = self.by(call)
+        mine = [i for i in items if i.get("state") == "in progress" and (i.get("claim") or {}).get("harness") ==
+                who["harness"] and i["claim"].get("session") == who["session"]]
+        if call["id"] is None:
+            choices = [i for i in self.ready(items) if self.claim_status(i) != "active"]
+            if not choices:
+                raise Refusal("nothing_ready", "no queued task has all its dependencies verified", "id",
+                              "add a task or finish a dependency")
+            item = choices[0]
+        else:
+            item = self.find(items, call["id"])
+        nxt = one_line(call["next"], "next")
+        if item in mine:
+            raise Refusal("already", f"this session already holds task {item['id']}", "id", "record a step instead")
+        if item.get("state") not in ("queued", "in progress"):
+            raise Refusal("state", f"task {item['id']} is {item.get('state')}", "id", "start a queued task")
+        done = {i["id"] for i in items if i.get("state") == "verified"}
+        waiting = [d for d in item.get("depends_on", []) if d not in done]
+        if waiting:
+            raise Refusal("dependency", "dependencies not verified: " + ", ".join(waiting), "id", "finish them first")
+        handover = None if call.get("handover") is None else check_origin(call["handover"], "handover")
+        takeover = None
+        if item.get("state") == "in progress":
+            status = self.claim_status(item)
+            claim = item.get("claim") or {}
+            if status == "active" and handover is None:
+                raise Refusal("claimed", f"task {item['id']} is held by {claim.get('harness')} session "
+                              f"{claim.get('session')}, which is active", "id",
+                              "work on another task, or give handover with the owner's message handing it to you")
+            takeover = f"taken over from {claim.get('harness')} session {claim.get('session')} ({status})"
+            if handover is not None:
+                takeover += (f", handed over by the owner's message \"{handover['words']}\" (line {handover['line']} "
+                             f"of {Path(handover['log']).name})")
+        if mine:
+            if call["switch"] is None:
+                raise Refusal("one_in_progress", f"this session already holds task {mine[0]['id']}", "switch",
+                              "finish, block or verify it, or give switch with the reason for pausing it")
+            other = mine[0]
+            other["progress"].append({"at": now(), "text": "paused: " + one_line(call["switch"], "switch")})
+            other["claim"] = None
+            self.mark(other, "queued", who, "paused")
+        item["claim"] = {"harness": who["harness"], "session": who["session"], "at": now()}
+        item["next"] = nxt
+        if call["checkpoint"] is not None:
+            item["checkpoint"] = one_line(call["checkpoint"], "checkpoint")
+        if takeover:
+            item["progress"].append({"at": now(), "text": takeover})
+        self.mark(item, "in progress", who, takeover)
+        return {"id": item["id"], "state": "in progress"}
+
+    def do_step(self, items, call):
+        who = self.by(call)
+        item = self.find(items, call["id"])
+        if item.get("state") != "in progress":
+            raise Refusal("state", f"task {item['id']} is {item.get('state')}", "id", "start it first")
+        self.holds(item, who)
+        item["progress"].append({"at": now(), "text": one_line(call["text"], "text")})
+        item["next"] = one_line(call["next"], "next")
+        for field in ("files", "pending", "questions"):
+            if call[field] is not None:
+                item[field] = line_list(call[field], field)
+        self.mark(item, "in progress", who, "step")
+        return {"id": item["id"], "steps": len(item["progress"])}
+
+    def do_block(self, items, call):
+        who = self.by(call)
+        item = self.find(items, call["id"])
+        if item.get("state") not in ("queued", "in progress"):
+            raise Refusal("state", f"task {item['id']} is {item.get('state')}", "id", "block a queued or started task")
+        if item.get("state") == "in progress":
+            self.holds(item, who)
+        if call["kind"] not in BLOCK_KINDS:
+            raise Refusal("kind", "kind must be owner, blocker or dependency", "kind", "choose one")
+        blocker = call["blocker_id"]
+        if call["kind"] == "blocker" and not (isinstance(blocker, str) and re.fullmatch(r"[0-9a-f]{12}", blocker)):
+            raise Refusal("blocker_id", "kind blocker needs the BLOCKERS.md entry's id", "blocker_id", "record the blocker first")
+        item["blocked"] = {"kind": call["kind"], "reason": one_line(call["reason"], "reason"),
+                           "blocker_id": blocker if call["kind"] == "blocker" else None, "at": now()}
+        self.mark(item, "blocked", who, call["kind"])
+        return {"id": item["id"], "state": "blocked"}
+
+    def do_unblock(self, items, call):
+        who = self.by(call)
+        item = self.find(items, call["id"])
+        if item.get("state") != "blocked":
+            raise Refusal("state", f"task {item['id']} is {item.get('state')}", "id", "unblock a blocked task")
+        note = "unblocked"
+        if item["blocked"]["kind"] == "owner":
+            if call["origin"] is None:
+                raise Refusal("origin", "a task waiting for the owner needs the owner's answer as origin", "origin",
+                              "name the answer by its log line")
+            answer = check_origin(call["origin"])
+            note = f"unblocked by the owner's answer, line {answer['line']}"
+        busy = [i for i in items if i is not item and i.get("state") == "in progress" and
+                (i.get("claim") or {}).get("harness") == who["harness"] and i["claim"].get("session") == who["session"]]
+        if busy:
+            raise Refusal("one_in_progress", f"this session already holds task {busy[0]['id']}", "id",
+                          "finish, block or verify it first")
+        item["blocked"] = None
+        item["claim"] = {"harness": who["harness"], "session": who["session"], "at": now()}
+        item["next"] = one_line(call["next"], "next")
+        item["progress"].append({"at": now(), "text": note})
+        self.mark(item, "in progress", who, note)
+        return {"id": item["id"], "state": "in progress"}
+
+    def do_verify(self, items, call):
+        who = self.by(call)
+        item = self.find(items, call["id"])
+        if item.get("state") != "in progress":
+            raise Refusal("state", f"task {item['id']} is {item.get('state')}", "id", "verify a started task")
+        self.holds(item, who)
+        item["evidence"] = call["_evidence"]
+        item["claim"] = None
+        self.mark(item, "verified", who)
+        return {"id": item["id"], "state": "verified", "evidence": item["evidence"]}
+
+    def gather_evidence(self, items, call):
+        """Run the task's check, or confirm its evidence file, before the list is locked."""
+        who = self.by(call)
+        item = self.find(items, call["id"])
+        if item.get("state") != "in progress":
+            raise Refusal("state", f"task {item['id']} is {item.get('state')}", "id", "verify a started task")
+        self.holds(item, who)
+        stamp = now()
+        if item.get("check"):
+            out_dir = self.root / "work" / "tasks" / "evidence" / item["id"]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out = out_dir / (stamp.replace(":", "").replace("+", "_") + ".txt")
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            try:
+                done = subprocess.run(item["check"], cwd=self.root, capture_output=True, timeout=CHECK_TIMEOUT,
+                                      creationflags=flags)
+                code, output = done.returncode, done.stdout + b"\n--- stderr ---\n" + done.stderr
+            except (OSError, subprocess.TimeoutExpired) as error:
+                code, output = None, str(error).encode()
+            out.write_bytes(output)
+            relative = out.relative_to(self.root).as_posix()
+            if code != 0:
+                raise Refusal("check_failed", f"the check ended with {code}; its output is {relative}", "id",
+                              "fix the work, record a step, and verify again")
+            return {"kind": "check", "argv": item["check"], "exit": 0, "at": stamp,
+                    "sha256": hashlib.sha256(output).hexdigest(), "output": relative}
+        else:
+            if call["evidence"] is None:
+                raise Refusal("evidence", "this task has no check, so verify needs an evidence file", "evidence",
+                              "give the project-relative path of the saved result")
+            path = self.root / one_line(call["evidence"], "evidence")
+            started = when((item.get("claim") or {}).get("at"))
+            if not path.is_file():
+                raise Refusal("evidence", f"{call['evidence']} does not exist", "evidence", "save the result first")
+            if started and datetime.fromtimestamp(path.stat().st_mtime).astimezone() < started:
+                raise Refusal("evidence", "the evidence file is older than the task's start", "evidence",
+                              "save a result produced by this work")
+            return {"kind": "file", "path": call["evidence"], "at": stamp,
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+    def do_drop(self, items, call):
+        item = self.find(items, call["id"])
+        if item.get("state") in ("verified", "dropped"):
+            raise Refusal("state", f"task {item['id']} is already {item['state']}", "id", "nothing to drop")
+        item["dropped"] = {"origin": check_origin(call["origin"]), "at": now()}
+        item["claim"] = None
+        self.mark(item, "dropped", None, "withdrawn by the owner")
+        return {"id": item["id"], "state": "dropped"}
+
+    def do_move(self, items, call):
+        item = self.find(items, call["id"])
+        position = call["position"]
+        if not isinstance(position, int) or not 1 <= position <= len(items):
+            raise Refusal("position", "position is outside the list", "position", f"give 1 to {len(items)}")
+        items.remove(item)
+        items.insert(position - 1, item)
+        item.setdefault("history", []).append({"at": now(), "state": item["state"], "by": None,
+                                               "note": "moved to " + str(position) + ": " + one_line(call["reason"], "reason")})
+        return {"id": item["id"], "position": position}
+
+    def do_relink(self, items, call):
+        item = self.find(items, call["id"])
+        links = line_list(call["links"], "links")
+        for link in links:
+            if not (self.root / link.split("#")[0]).exists():
+                raise Refusal("link", f"{link} does not exist", "links", "give a project-relative path that exists")
+        reason = one_line(call["reason"], "reason")
+        item.setdefault("history", []).append({"at": now(), "state": item["state"], "by": None,
+                                               "note": f"links {item.get('links')} replaced: {reason}"})
+        item["links"] = links
+        return {"id": item["id"], "links": links}
+
+    def do_list(self, items, call):
+        state = call["state"]
+        if state is not None and state not in STATES:
+            raise Refusal("state", "state must be null or one of " + ", ".join(STATES), "state", "choose one")
+        rows = []
+        for position, item in enumerate(items, 1):
+            if state is None or item.get("state") == state:
+                claim = item.get("claim") or {}
+                rows.append({"position": position, "id": item["id"], "state": item["state"], "text": item["text"],
+                             "claim": f"{claim['harness']}:{claim['session']}" if claim else None,
+                             "next": item.get("next")})
+        return {"tasks": rows}
+
+    def do_show(self, items, call):
+        return {"task": self.find(items, call["id"])}
+
+    def do_check(self, items, call):
+        problems = validate(items, self.root)
+        return {"problems": problems, "tasks": len(items)}
+
+    def do_archive(self, items, call):
+        days = call["days"]
+        if not isinstance(days, int) or days < 0:
+            raise Refusal("days", "days must be a whole number from 0", "days", "give a number of days")
+        limit = datetime.now().astimezone() - timedelta(days=days)
+        old = [i for i in items if i.get("state") in ("verified", "dropped") and (when(i.get("updated")) or limit) <= limit]
+        if old:
+            kept = read_list(self.archive)
+            write_atomic(self.archive, dump(kept + old))
+            for item in old:
+                items.remove(item)
+        return {"archived": [i["id"] for i in old]}
+
+    def do_migrate(self, items, call):
+        if items:
+            raise Refusal("not_empty", "the task list already has tasks", "from", "migrate only into an empty list")
+        source = self.root / one_line(call["from"], "from")
+        old = read_list(source)
+        mapping = {"queued": "queued", "in-progress": "queued", "blocked": "blocked", "verified": "verified"}
+        for entry in old:
+            state = mapping.get(entry.get("state"), "queued")
+            item = {"id": entry.get("id") or secrets.token_hex(6), "text": entry.get("action", "migrated item"),
+                    "origin": {"migrated": f"{call['from']}#{entry.get('id')}"}, "target": "as recorded in its links",
+                    "allowed": ["as recorded in the linked entries"], "excluded": [], "check": None,
+                    "depends_on": entry.get("depends_on", []), "links": entry.get("links", []),
+                    "checkpoint": entry.get("checkpoint"), "state": state, "claim": None, "next": None, "progress": [],
+                    "pending": [], "questions": [], "files": [], "created": now(), "dropped": None,
+                    "blocked": {"kind": "dependency", "reason": entry.get("blocked_reason", "blocked when migrated"),
+                                "blocker_id": None, "at": now()} if state == "blocked" else None,
+                    "evidence": {"kind": "migrated", "path": entry.get("checkpoint"), "at": now()}
+                    if state == "verified" else None}
+            self.mark(item, state, None, "migrated from " + call["from"])
+            items.append(item)
+        return {"migrated": [i["id"] for i in items]}
+
+
+def validate(items, root: Path):
+    """Problems in the list: each task's fields for its state, ids, dependencies, links and claims."""
+    problems = []
+    ids = [i.get("id") for i in items]
+    for task_id in {i for i in ids if ids.count(i) > 1}:
+        problems.append(f"{task_id}: id used more than once")
+    known = set(ids)
+    claims = {}
+    for item in items:
+        tid = item.get("id", "?")
+        if not re.fullmatch(r"[0-9a-f]{12}", str(tid)):
+            problems.append(f"{tid}: id is not 12 hexadecimal characters")
+        state = item.get("state")
+        if state not in STATES:
+            problems.append(f"{tid}: state {state!r} is not one of {', '.join(STATES)}")
+        for field in ("text", "target"):
+            if not isinstance(item.get(field), str) or not item[field].strip():
+                problems.append(f"{tid}: {field} is missing")
+        origin = item.get("origin") or {}
+        if not (set(origin) in ({"log", "line", "words"}, {"parent"}, {"migrated"})):
+            problems.append(f"{tid}: origin is not a log line, a parent or a migration")
+        if "parent" in origin and origin["parent"] not in known:
+            problems.append(f"{tid}: parent {origin['parent']} is not in the list")
+        if not item.get("allowed"):
+            problems.append(f"{tid}: allowed is empty")
+        for dep in item.get("depends_on", []):
+            if dep not in known:
+                problems.append(f"{tid}: depends on {dep}, which is not in the list")
+        for link in item.get("links", []):
+            if not (root / link.split("#")[0]).exists():
+                problems.append(f"{tid}: link {link} does not exist")
+        if state == "in progress":
+            claim = item.get("claim") or {}
+            if claim.get("harness") not in HARNESSES or not claim.get("session"):
+                problems.append(f"{tid}: in progress without a claim")
+            else:
+                key = (claim["harness"], claim["session"])
+                if key in claims:
+                    problems.append(f"{tid}: session {key[0]}:{key[1]} also holds {claims[key]}")
+                claims[key] = tid
+            if not item.get("next"):
+                problems.append(f"{tid}: in progress without a next action")
+        if state == "blocked" and not (item.get("blocked") or {}).get("reason"):
+            problems.append(f"{tid}: blocked without a reason")
+        if state == "verified" and not item.get("evidence"):
+            problems.append(f"{tid}: verified without evidence")
+        if state == "dropped" and not item.get("dropped"):
+            problems.append(f"{tid}: dropped without the owner's origin")
+    graph = {i.get("id"): list(i.get("depends_on", [])) for i in items}
+
+    def cycle(node, seen):
+        if node in seen:
+            return True
+        return any(cycle(n, seen | {node}) for n in graph.get(node, []))
+    for node in graph:
+        if cycle(node, set()):
+            problems.append(f"{node}: its dependencies form a cycle")
+    return problems
+
+
+def self_test(work: Path) -> int:
+    """Run every action on a disposable project under <work> and report each expectation."""
+    if work.exists() and any(work.iterdir()):
+        print(json.dumps({"ok": False, "error": "work_not_empty", "message": f"{work} is not empty"}))
+        return 1
+    root = work / "project"
+    (root / "context").mkdir(parents=True)
+    (root / "docs").mkdir()
+    (root / "docs" / "feature.md").write_text("# Feature\n", encoding="utf-8")
+    log = work / "session.jsonl"
+    lines = [{"type": "user", "message": {"role": "user", "content": "please rename the ready list to tasks"}},
+             {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "x"}]}},
+             {"type": "event_msg", "payload": {"type": "user_message", "message": "drop the second task"}},
+             {"type": "user", "message": {"role": "user", "content": MARKER + " Task has changes"}},
+             {"type": "user", "message": {"role": "user", "content": "this session takes over the other one's work"}}]
+    log.write_text("".join(json.dumps(l) + "\n" for l in lines), encoding="utf-8")
+    tasks = TaskList(root)
+    results = []
+
+    def expect(name, call, ok=True, code=None):
+        try:
+            reply = tasks.run(call)
+            passed = ok
+        except Refusal as refusal:
+            reply = {"error": refusal.code, "message": refusal.message}
+            passed = (not ok) and (code is None or refusal.code == code)
+        results.append({"case": name, "passed": passed, "reply": reply})
+        return reply
+
+    origin = {"log": str(log), "line": 1, "words": "rename the ready list"}
+    base = {"target": "docs/feature.md", "allowed": ["edit docs"], "excluded": ["Git"], "check": None,
+            "depends_on": [], "links": ["docs/feature.md"]}
+    first = expect("add", {"action": "add", "text": "Rename the list", "origin": origin, **base})["id"]
+    expect("add_bad_words", {"action": "add", "text": "Other", "origin": {**origin, "words": "not said"}, **base},
+           False, "origin")
+    expect("add_tool_result_line", {"action": "add", "text": "Other", "origin": {**origin, "line": 2, "words": "x"},
+                                    **base}, False, "origin")
+    expect("add_hook_prompt_line", {"action": "add", "text": "Other", "origin": {**origin, "line": 4,
+           "words": "Task has changes"}, **base}, False, "origin")
+    expect("add_duplicate", {"action": "add", "text": "Rename the list", "origin": origin, **base}, False, "duplicate")
+    check_ok = [sys.executable, "-c", "print('fine')"]
+    second = expect("add_with_check", {"action": "add", "text": "Second", "origin": {"parent": first},
+                                       **{**base, "check": check_ok}})["id"]
+    expect("add_git_check", {"action": "add", "text": "Third", "origin": {"parent": first},
+                             **{**base, "check": ["git", "status"]}}, False, "check")
+    a = {"harness": "claude", "session": "session-a"}
+    b = {"harness": "codex", "session": "session-b"}
+    expect("start_a", {"action": "start", "id": first, **a, "next": "edit", "checkpoint": None, "switch": None})
+    expect("start_b_same", {"action": "start", "id": first, **b, "next": "edit", "checkpoint": None, "switch": None},
+           False, "claimed")
+    expect("start_b_other", {"action": "start", "id": second, **b, "next": "run", "checkpoint": None, "switch": None})
+    expect("start_a_second_task", {"action": "start", "id": None, **a, "next": "x", "checkpoint": None,
+                                   "switch": None}, False)
+    expect("step_wrong_session", {"action": "step", "id": first, **b, "text": "t", "next": "n", "files": None,
+                                  "pending": None, "questions": None}, False, "not_claimed")
+    expect("step_a", {"action": "step", "id": first, **a, "text": "edited", "next": "verify", "files": ["docs/feature.md"],
+                      "pending": [], "questions": []})
+    expect("verify_without_evidence", {"action": "verify", "id": first, **a, "evidence": None}, False, "evidence")
+    expect("verify_with_old_file", {"action": "verify", "id": first, **a, "evidence": "docs/feature.md"}, False,
+           "evidence")
+    (root / "docs" / "result.txt").write_text("passed\n", encoding="utf-8")
+    expect("verify_with_new_file", {"action": "verify", "id": first, **a, "evidence": "docs/result.txt"})
+    expect("verify_check", {"action": "verify", "id": second, **b, "evidence": None})
+    third = expect("add_failing_check", {"action": "add", "text": "Fourth", "origin": {"parent": first},
+                                         **{**base, "check": [sys.executable, "-c", "raise SystemExit(3)"]}})["id"]
+    expect("start_failing", {"action": "start", "id": third, **b, "next": "run", "checkpoint": None, "switch": None})
+    expect("verify_failing_check", {"action": "verify", "id": third, **b, "evidence": None}, False, "check_failed")
+    expect("block_owner", {"action": "block", "id": third, **b, "kind": "owner", "reason": "needs an answer",
+                           "blocker_id": None})
+    expect("unblock_without_answer", {"action": "unblock", "id": third, **b, "next": "go", "origin": None}, False,
+           "origin")
+    expect("unblock_with_answer", {"action": "unblock", "id": third, **b, "next": "go",
+                                   "origin": {"log": str(log), "line": 3, "words": "drop the second task"}})
+    expect("drop", {"action": "drop", "id": third, "origin": {"log": str(log), "line": 3, "words": "drop the second"}})
+    expect("relink_missing", {"action": "relink", "id": third, "links": ["docs/none.md"], "reason": "moved"}, False,
+           "link")
+    expect("relink", {"action": "relink", "id": third, "links": ["docs/result.txt"], "reason": "the old link moved"})
+    # Handover: a task that an active session holds goes to another session only on the owner's word.
+    held = expect("add_handover_task", {"action": "add", "text": "Handover", "origin": {"parent": first}, **base})["id"]
+    expect("start_a_handover_task", {"action": "start", "id": held, **a, "next": "edit", "checkpoint": None,
+                                     "switch": None})
+    expect("start_b_held_without_handover", {"action": "start", "id": held, **b, "next": "edit", "checkpoint": None,
+                                             "switch": None}, False, "claimed")
+    expect("start_b_handover_bad_words", {"action": "start", "id": held, **b, "next": "edit", "checkpoint": None,
+                                          "switch": None, "handover": {**origin, "line": 5, "words": "not said"}},
+           False, "origin")
+    expect("start_b_handover", {"action": "start", "id": held, **b, "next": "edit", "checkpoint": None, "switch": None,
+                                "handover": {"log": str(log), "line": 5, "words": "takes over the other one's work"}})
+    handed = expect("show_handed_over", {"action": "show", "id": held}).get("task") or {}
+    results.append({"case": "handover_recorded", "passed": (handed.get("claim") or {}).get("session") == "session-b"
+                    and "handed over by the owner's message" in handed["progress"][-1]["text"],
+                    "reply": handed.get("progress")})
+    expect("step_a_after_handover", {"action": "step", "id": held, **a, "text": "t", "next": "n", "files": None,
+                                     "pending": None, "questions": None}, False, "not_claimed")
+    expect("drop_handover_task", {"action": "drop", "id": held,
+                                  "origin": {"log": str(log), "line": 3, "words": "drop the second"}})
+    expect("unknown_field", {"action": "list", "state": None, "extra": 1}, False, "unknown_field")
+    check = expect("check_clean", {"action": "check"})
+    results.append({"case": "check_has_no_problems", "passed": check.get("problems") == [], "reply": check})
+    expect("archive", {"action": "archive", "days": 0})
+    listed = expect("list_after_archive", {"action": "list", "state": None})
+    results.append({"case": "archive_emptied_list", "passed": listed.get("tasks") == [], "reply": listed})
+    # Concurrent writers: twenty-four processes add a task each at the same moment; every task must be kept.
+    parent = expect("add_parent", {"action": "add", "text": "Parent", "origin": origin, **base})["id"]
+    script = Path(__file__).resolve()
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    procs = []
+    for n in range(24):
+        call = {"action": "add", "text": f"Parallel {n}", "origin": {"parent": parent}, **base}
+        procs.append(subprocess.Popen([sys.executable, "-X", "utf8", "-I", "-B", str(script), "--project-root",
+                                       str(root)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, creationflags=flags))
+        procs[-1].stdin.write(json.dumps(call).encode())
+        procs[-1].stdin.close()
+    codes = [p.wait(60) for p in procs]
+    for p in procs:
+        p.stdout.close()
+        p.stderr.close()
+    kept = read_list(tasks.path)
+    texts = sorted(i["text"] for i in kept)
+    results.append({"case": "parallel_adds_all_kept", "passed": codes == [0] * 24 and len(kept) == 25 and
+                    texts == sorted(["Parent"] + [f"Parallel {n}" for n in range(24)]),
+                    "reply": {"codes": codes, "tasks": len(kept)}})
+    results.append({"case": "no_lock_left", "passed": not tasks.lock.exists(), "reply": {}})
+    (root / "context" / "READY.json").write_text(json.dumps([{"id": "3a5598bd0505", "action": "Old item",
+        "state": "verified", "links": ["docs/feature.md"], "depends_on": [], "checkpoint": "docs/feature.md"}]),
+        encoding="utf-8")
+    expect("migrate_into_full_list", {"action": "migrate", "from": "context/READY.json"}, False, "not_empty")
+    other = TaskList(work / "other")
+    (work / "other" / "context").mkdir(parents=True)
+    (work / "other" / "docs").mkdir()
+    (work / "other" / "docs" / "feature.md").write_text("# Feature\n", encoding="utf-8")
+    (work / "other" / "context" / "READY.json").write_text((root / "context" / "READY.json").read_text(encoding="utf-8"),
+                                                           encoding="utf-8")
+    try:
+        moved = other.run({"action": "migrate", "from": "context/READY.json"})
+        migrated_ok = moved["migrated"] == ["3a5598bd0505"] and validate(read_list(other.path), other.root) == []
+    except Refusal as refusal:
+        moved, migrated_ok = {"error": refusal.code, "message": refusal.message}, False
+    results.append({"case": "migrate_ready_list", "passed": migrated_ok, "reply": moved})
+    failed = [r for r in results if not r["passed"]]
+    print(json.dumps({"ok": not failed, "cases": len(results), "failed": failed}, indent=1))
+    return 0 if not failed else 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--project-root", type=Path)
+    parser.add_argument("--input", type=Path)
+    parser.add_argument("--schema", action="store_true")
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--work", type=Path)
+    args = parser.parse_args()
+    if args.schema:
+        print(json.dumps(SCHEMA, indent=2))
+        return 0
+    if args.self_test:
+        if not args.work:
+            parser.error("--self-test needs --work")
+        return self_test(args.work.resolve())
+    if not args.project_root:
+        parser.error("--project-root is required")
+    raw = args.input.read_text(encoding="utf-8") if args.input else sys.stdin.read()
+    try:
+        call = json.loads(raw)
+        reply = TaskList(args.project_root.resolve()).run(call)
+        print(json.dumps({"ok": True, "action": call["action"], **reply}, ensure_ascii=False))
+        return 0
+    except ValueError as error:
+        print(json.dumps({"ok": False, "error": "json", "message": str(error), "field": None,
+                          "fix": "send one JSON object"}))
+        return 1
+    except Refusal as refusal:
+        print(json.dumps({"ok": False, "action": (call or {}).get("action") if isinstance(call, dict) else None,
+                          "error": refusal.code, "message": refusal.message, "field": refusal.field,
+                          "fix": refusal.fix}, ensure_ascii=False))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

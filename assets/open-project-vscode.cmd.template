@@ -7,7 +7,7 @@ if not exist "%CLAUDE_CODE_TMPDIR%\" mkdir "%CLAUDE_CODE_TMPDIR%"
 set "VSCODE_EXE="
 for /f "delims=" %%I in ('where code.cmd 2^>nul') do if exist "%%~dpI..\Code.exe" set "VSCODE_EXE=%%~dpI..\Code.exe"
 if defined VSCODE_EXE (
-  start "" "%VSCODE_EXE%" "%WS%"
+  start "" "%VSCODE_EXE%" --preserve-env "%WS%"
 ) else (
   start "" "%WS%"
 )

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Validate a Windows project-context setup against an explicit manifest."""
+"""Check a project's context setup on Windows against its setup manifest."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -17,16 +18,91 @@ from pathlib import Path
 from typing import Any, Iterable
 from unittest import mock
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from document_metadata import frontmatter as FRONTMATTER
+
+TOOL_MAP = {
+    "tags": ["design", "implementation"],
+    "lint": "none",
+    "usage": "references/validation.md",
+    "skill": "context-management-with-markdown",
+    "project": False,
+}
+
 
 STATUSES = ("passed", "failed", "skipped", "not-run")
 
 
+def load_owner_decisions() -> Any:
+    sys.dont_write_bytecode = True  # keep the skill folder free of __pycache__
+    spec = importlib.util.spec_from_file_location("owner_decisions", Path(__file__).resolve().parent / "owner-decisions.py")
+    if spec is None or spec.loader is None:
+        raise RuntimeError("owner-decisions.py is missing beside this script")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+OWNER_DECISIONS = load_owner_decisions()
+
+
+def load_tool_map() -> Any:
+    spec = importlib.util.spec_from_file_location("tool_map", Path(__file__).resolve().parent / "tool_map.py")
+    if spec is None or spec.loader is None:
+        raise RuntimeError("tool_map.py is missing beside this script")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+TOOL_MAP_MODULE = load_tool_map()
+
+
+def load_tree_lints() -> dict[str, Any]:
+    """The lints of definitions.py, universal.py, features.py, blockers.py, gotcha.py and vulnerabilities.py, in the order
+    the routers route their documents; each reads its documents with its own tool's parser."""
+    folder = Path(__file__).resolve().parent / "context_management"
+    lints = {}
+    for kind in ("definitions", "universal", "features", "blockers", "gotcha", "vulnerabilities"):
+        spec = importlib.util.spec_from_file_location(f"custom_lint_{kind}", folder / f"custom_lint_{kind}.py")
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"custom_lint_{kind}.py is missing from {folder}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        lints[kind] = module
+    return lints
+
+
+TREE_LINTS = load_tree_lints()
+
+
+def per_project(lint: Any) -> bool:
+    """Whether a tree tool keeps one tree per project; definitions and universal rules apply to every project and name
+    none."""
+    return "path" in lint.tool.SCHEMA["create"]
+
+
+def main_name(lint: Any) -> str:
+    return lint.tool.doc_name("", []) if per_project(lint) else lint.tool.doc_name([])
+
+
+def create_call(lint: Any) -> dict[str, str]:
+    """The call that writes a tree tool's main document in the project given as --project-root."""
+    return {"action": "create", "path": "."} if per_project(lint) else {"action": "create"}
+
+
+MAIN_NAMES = ", ".join(main_name(lint) for lint in TREE_LINTS.values())
+
+
 class StrictJsonError(ValueError):
-    """Raised when JSON is not strict enough for project configuration."""
+    """Raised when a settings file's JSON has a duplicate key or a constant the JSON standard does not have."""
 
 
 def reject_constant(value: str) -> None:
-    raise StrictJsonError(f"non-standard JSON constant: {value}")
+    raise StrictJsonError(f"{value} is not a JSON constant")
 
 
 def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -80,7 +156,7 @@ def project_path(root: Path, relative: str) -> Path:
         raise ValueError(f"project-relative path is absolute: {relative}")
     resolved = Path(os.path.abspath(root / candidate))
     if not is_within(root, resolved):
-        raise ValueError(f"project-relative path escapes root: {relative}")
+        raise ValueError(f"project-relative path leads outside the root: {relative}")
     return resolved
 
 
@@ -153,12 +229,12 @@ class Inputs:
         if missing or changed:
             report.fail(
                 "validation_read_only",
-                f"inspected inputs changed or disappeared; changed={changed}, missing={missing}",
+                f"files read during the check changed or went missing; changed={changed}, missing={missing}",
             )
         else:
             report.pass_(
                 "validation_read_only",
-                f"all {len(self.initial)} inspected input files retained their SHA-256 values",
+                f"all {len(self.initial)} files read during the check kept their SHA-256 hashes",
             )
 
 
@@ -176,9 +252,9 @@ def load_toml(path: Path, inputs: Inputs, report: Report) -> Any:
     try:
         value = tomllib.loads(inputs.read(path).decode("utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        report.fail("codex_toml", f"Codex TOML parse failed: {exc}")
+        report.fail("codex_toml", f"Codex's settings file does not parse as TOML: {exc}")
         return None
-    report.pass_("codex_toml", "Codex configuration parsed with Python tomllib")
+    report.pass_("codex_toml", "Codex's settings file parses with Python's tomllib")
     return value
 
 
@@ -211,10 +287,10 @@ def compare_unique_path_set(
     if actual_duplicates or expected_duplicates:
         report.fail(
             f"{code}_duplicates",
-            f"provider roots must be unique; configured={actual_duplicates}, manifest={expected_duplicates}",
+            f"each harness access root must be listed once; settings={actual_duplicates}, manifest={expected_duplicates}",
         )
     else:
-        report.pass_(f"{code}_duplicates", "configured and manifest provider roots are unique")
+        report.pass_(f"{code}_duplicates", "each harness access root is listed once, in the settings and in the manifest")
     compare(report, code, set(actual_paths), set(expected_paths), detail)
 
 
@@ -243,7 +319,8 @@ PROCESS_PATH_PATTERNS = (
     re.compile(r"\$env:Path\s*(?:\+|-|\*|/)?=", re.IGNORECASE),
     re.compile(r"\$\{\s*env:Path\s*\}\s*(?:\+|-|\*|/)?=", re.IGNORECASE),
     re.compile(r"\bset\s+\"?PATH\s*=", re.IGNORECASE),
-    re.compile(r"(?<![\w.:$])@?path(?:\.exe)?(?:\s*=|\s+)(?=[^\s\r\n])", re.IGNORECASE),
+    # The CMD `path` command; a preceding hyphen marks a PowerShell name such as Join-Path or Test-Path instead.
+    re.compile(r"(?<![\w.:$-])@?path(?:\.exe)?(?:\s*=|\s+)(?=[^\s\r\n])", re.IGNORECASE),
     re.compile(
         r"\b(?:Set|New|Remove|Clear)-(?:Item|Content)\b[^\r\n]*(?:Env:Path|Env:\{Path\})",
         re.IGNORECASE,
@@ -287,22 +364,275 @@ def strip_inline_code(line: str) -> str:
     return "".join(visible)
 
 
-def markdown_link_targets(text: str, router: Path, root: Path) -> set[str]:
-    without_comments = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
-    visible_lines: list[str] = []
-    fence: tuple[str, int] | None = None
-    for line in without_comments.splitlines():
+def markdown_fences(lines: list[str]) -> Iterable[tuple[int, int | None, str]]:
+    """Yield the opening line, optional closing line and info string of each outer fence."""
+    fence: tuple[int, str, str] | None = None
+    for index, line in enumerate(lines):
         marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
-        if marker:
-            run = marker.group(1)
-            token = run[0]
-            if fence is None:
-                fence = (token, len(run))
-            elif fence[0] == token and len(run) >= fence[1] and not marker.group(2).strip():
-                fence = None
+        if marker is None:
             continue
+        run, info = marker.groups()
         if fence is None:
-            visible_lines.append(strip_inline_code(line))
+            fence = (index, run, info.strip())
+        elif run.startswith(fence[1]) and not info.strip():
+            yield fence[0], index, fence[2]
+            fence = None
+    if fence is not None:
+        yield fence[0], None, fence[2]
+
+
+def visible_markdown_lines(text: str, keep_inline_code: bool = False) -> list[str]:
+    """Return lines outside comments and fenced blocks, with inline code blanked unless kept."""
+    lines = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL).splitlines()
+    visible_lines: list[str] = []
+    cursor = 0
+    for start, end, _ in markdown_fences(lines):
+        visible_lines.extend(lines[cursor:start])
+        cursor = len(lines) if end is None else end + 1
+    visible_lines.extend(lines[cursor:])
+    return visible_lines if keep_inline_code else [strip_inline_code(line) for line in visible_lines]
+
+
+TEMPLATE_PLACEHOLDER = re.compile(r"__[A-Z][A-Z0-9_]*[A-Z0-9]__")
+
+
+def unresolved_placeholders(text: str) -> list[str]:
+    return sorted(set(TEMPLATE_PLACEHOLDER.findall("\n".join(visible_markdown_lines(text)))))
+
+
+def router_sections(text: str) -> list[tuple[str, str]]:
+    """Split a router into its ## sections, leaving out the text before the first one."""
+    sections: list[tuple[str, list[str]]] = []
+    for line in visible_markdown_lines(text, keep_inline_code=True):
+        heading = re.match(r"^## +(.+?)\s*#*\s*$", line)
+        if heading:
+            sections.append((heading.group(1), []))
+        elif sections:
+            sections[-1][1].append(line.rstrip())
+    return [(name, "\n".join(body).strip()) for name, body in sections]
+
+
+def check_document_frontmatter(root: Path, context: dict[str, Any], inputs: Inputs, report: Report) -> None:
+    enabled = context.get("document_frontmatter", False)
+    if enabled is False:
+        report.skip("document_frontmatter", "manifest does not require document frontmatter")
+        return
+    if enabled is not True:
+        report.fail("document_frontmatter", "context.document_frontmatter must be a boolean")
+        return
+
+    documents = context.get("documents") or {}
+    declarations = [(item, None) for item in context["required_documents"]]
+    declarations.extend((item, "router") for item in (context.get("router_targets") or {}))
+    declarations.extend((item, "checkpoint") for item in (context.get("checkpoints") or {}).values())
+    declarations.extend((documents.get(role), kind) for role, kind in (("brief", "project-brief"), ("decisions", "owner-decisions")))
+    declarations.append((context.get("router_source"), None))
+    checked: dict[Path, str | None] = {}
+    for relative, kind in declarations:
+        if isinstance(relative, str) and Path(relative).suffix.lower() == ".md":
+            path = project_path(root, relative)
+            if path not in checked or kind is not None:
+                checked[path] = kind
+
+    problems = []
+    for path, expected_type in checked.items():
+        try:
+            FRONTMATTER.check(inputs.read(path).decode("utf-8"), expected_type)
+        except (OSError, ValueError) as exc:
+            problems.append(f"{path.relative_to(root).as_posix()}: {exc}")
+    if problems:
+        report.fail("document_frontmatter", "\n".join(problems))
+    else:
+        report.pass_("document_frontmatter", f"{len(checked)} project documents have valid frontmatter")
+
+
+MANAGED_CLAUDE_SETTINGS = (
+    "env.CLAUDE_CODE_TMPDIR",
+    "permissions.additionalDirectories",
+    "permissions.blockWritesOutsideWorkingDirectories",
+    "permissions.deny",
+)
+MANAGED_CODEX_SETTINGS = (
+    "sandbox_workspace_write.writable_roots",
+    "sandbox_workspace_write.exclude_tmpdir_env_var",
+    "sandbox_workspace_write.network_access",
+    "shell_environment_policy.set.TEMP",
+    "shell_environment_policy.set.TMP",
+)
+
+
+def settings_contract(value: Any, label: str, managed: Iterable[str]) -> dict[str, Any] | None:
+    """Return a provider settings map of dotted keys, or None when the manifest declares none."""
+    if value is None:
+        return None
+    mapping = require_mapping(value, label)
+    for key in mapping:
+        parts = key.split(".")
+        if not key or any(not part.strip() for part in parts):
+            raise ValueError(f"{label} keys must be dotted names without empty parts: {key!r}")
+        for owned in managed:
+            if key == owned or key.startswith(owned + ".") or owned.startswith(key + "."):
+                raise ValueError(f"{label} key {key!r} overlaps {owned!r}, which the provider's own fields already set")
+        if len(parts) > 1 and parts[-1].casefold() == "path" and parts[-2].casefold() in {"env", "set"}:
+            raise ValueError(f"{label} key {key!r} would replace PATH")
+    return mapping
+
+
+WINDOWS_DEFAULT_PROFILE = "terminal.integrated.defaultProfile.windows"
+WINDOWS_PROFILES = "terminal.integrated.profiles.windows"
+WINDOWS_TERMINAL_ENV = "terminal.integrated.env.windows"
+TERMINAL_ARCHITECTURES = ("amd64", "x86")
+TERMINAL_RESERVED_VARIABLES = ("PROJECT_TERMINAL_ROOT", "PROJECT_PYTHON_VENV")
+TERMINAL_KEYS = {"profile_name", "developer_shell", "architecture", "python_venv", "environment"}
+
+
+def render_terminal(value: Any, terminal_cwd: Any) -> dict[str, Any] | None:
+    """Return the Windows terminal settings that workspace.terminal selects, or None when it is absent.
+
+    The profile starts PowerShell, loads the newest Visual Studio Developer PowerShell that vswhere finds unless
+    one is already loaded, activates the declared Python environment and changes to the terminal folder. It never
+    assigns PATH; Launch-VsDevShell adds Visual Studio tool folders to that terminal process only.
+    """
+    if value is None:
+        return None
+    contract = require_mapping(value, "workspace.terminal")
+    unknown = sorted(set(contract) - TERMINAL_KEYS)
+    if unknown:
+        raise ValueError(f"workspace.terminal has unknown keys: {unknown}")
+    name = contract.get("profile_name")
+    if not isinstance(name, str) or not name.strip() or name.strip().casefold() == "powershell":
+        raise ValueError("workspace.terminal.profile_name must be a nonempty name other than PowerShell")
+    developer_shell = contract.get("developer_shell", False)
+    if not isinstance(developer_shell, bool):
+        raise ValueError("workspace.terminal.developer_shell must be true or false")
+    architecture = contract.get("architecture", "amd64")
+    if architecture not in TERMINAL_ARCHITECTURES:
+        raise ValueError(f"workspace.terminal.architecture must be one of {list(TERMINAL_ARCHITECTURES)}")
+    venv = contract.get("python_venv")
+    if venv is not None and (not isinstance(venv, str) or not venv.strip()):
+        raise ValueError("workspace.terminal.python_venv must be null or a nonempty path")
+    environment = require_mapping(contract.get("environment") or {}, "workspace.terminal.environment")
+    for key, item in environment.items():
+        if not key or key.casefold() == "path" or key.upper() in TERMINAL_RESERVED_VARIABLES or not isinstance(item, str):
+            raise ValueError(
+                f"workspace.terminal.environment cannot set {key!r}: values are strings, and PATH and "
+                f"{', '.join(TERMINAL_RESERVED_VARIABLES)} are not allowed"
+            )
+    if not isinstance(terminal_cwd, str) or not terminal_cwd:
+        raise ValueError("workspace.terminal needs workspace.terminal_cwd")
+    steps = []
+    if developer_shell:
+        steps.append(
+            "if (-not $env:VSCMD_VER) { "
+            "$vsWhere=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) "
+            "'Microsoft Visual Studio/Installer/vswhere.exe'; $vsRoot=$null; "
+            "if (Test-Path -LiteralPath $vsWhere) { $vsRoot=& $vsWhere -latest -products '*' -property installationPath "
+            "| Select-Object -First 1 }; $devShell=$null; "
+            "if ($vsRoot) { $devShell=Join-Path $vsRoot 'Common7/Tools/Launch-VsDevShell.ps1' }; "
+            f"if ($devShell -and (Test-Path -LiteralPath $devShell)) {{ & $devShell -Arch {architecture} "
+            f"-HostArch {architecture} -SkipAutomaticLocation }} "
+            "else { Write-Warning 'Visual Studio Developer PowerShell was not found.' } }"
+        )
+    if venv is not None:
+        steps.append(
+            "$pythonActivate=Join-Path $env:PROJECT_PYTHON_VENV 'Scripts/Activate.ps1'; "
+            "if (Test-Path -LiteralPath $pythonActivate) { & $pythonActivate } "
+            "else { Write-Warning 'The project Python environment was not found.' }"
+        )
+    steps.append("Set-Location -LiteralPath $env:PROJECT_TERMINAL_ROOT")
+    variables = {"PROJECT_TERMINAL_ROOT": terminal_cwd}
+    if venv is not None:
+        variables["PROJECT_PYTHON_VENV"] = venv
+    variables.update(environment)
+    profile = {"path": "powershell.exe", "args": ["-NoExit", "-ExecutionPolicy", "Bypass", "-Command", "; ".join(steps)]}
+    return {
+        WINDOWS_DEFAULT_PROFILE: name,
+        WINDOWS_PROFILES: {name: profile, "PowerShell": {"source": "PowerShell"}},
+        WINDOWS_TERMINAL_ENV: variables,
+    }
+
+
+def terminal_problems(settings: dict[str, Any], rendered: dict[str, Any]) -> list[str]:
+    """List how the workspace settings differ from the Windows terminal profile the manifest declares."""
+    problems = []
+    name = rendered[WINDOWS_DEFAULT_PROFILE]
+    if settings.get(WINDOWS_DEFAULT_PROFILE) != name:
+        problems.append(f"default Windows profile is {settings.get(WINDOWS_DEFAULT_PROFILE)!r}, not {name!r}")
+    profiles = settings.get(WINDOWS_PROFILES)
+    for profile_name, profile in rendered[WINDOWS_PROFILES].items():
+        if not isinstance(profiles, dict) or not same_value(profiles.get(profile_name), profile):
+            problems.append(f"profile {profile_name!r} differs from the manifest declaration")
+    variables = settings.get(WINDOWS_TERMINAL_ENV)
+    for key, expected in rendered[WINDOWS_TERMINAL_ENV].items():
+        if not isinstance(variables, dict) or variables.get(key) != expected:
+            problems.append(f"terminal variable {key} is not {expected!r}")
+    return problems
+
+
+def lookup_setting(data: Any, key: str) -> tuple[bool, Any]:
+    current = data
+    for part in key.split("."):
+        if not isinstance(current, dict) or part not in current:
+            return False, None
+        current = current[part]
+    return True, current
+
+
+def same_value(left: Any, right: Any) -> bool:
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+def check_settings(report: Report, code: str, data: Any, contract: dict[str, Any], label: str) -> None:
+    differences: list[str] = []
+    for key, expected in contract.items():
+        found, actual = lookup_setting(data, key)
+        if not found:
+            differences.append(f"{key} is missing")
+        elif not same_value(actual, expected):
+            differences.append(f"{key}: expected={expected!r}, actual={actual!r}")
+    if differences:
+        report.fail(code, f"{label} settings differ from the manifest: {differences}")
+    else:
+        report.pass_(code, f"all {len(contract)} manifest-declared {label} settings match")
+
+
+def lexical_path(path: str | Path) -> str:
+    return os.path.normcase(os.path.normpath(os.path.abspath(os.fspath(path))))
+
+
+def lexically_within(root: str | Path, candidate: str | Path) -> bool:
+    try:
+        return os.path.commonpath((lexical_path(root), lexical_path(candidate))) == lexical_path(root)
+    except ValueError:
+        return False
+
+
+def skill_link_location(root: Path, relative: str) -> Path:
+    """Resolve where a skill link sits without following links; the link itself points outside the root."""
+    candidate = Path(relative.replace("/", os.sep))
+    if not relative.strip() or candidate.is_absolute():
+        raise ValueError(f"skill link must be a nonempty project-relative path: {relative!r}")
+    location = Path(os.path.abspath(root / candidate))
+    if not lexically_within(root, location) or lexical_path(location) == lexical_path(root):
+        raise ValueError(f"skill link escapes the context root: {relative}")
+    if not is_within(root, location.parent):
+        raise ValueError(f"skill link parent folder resolves outside the context root: {relative}")
+    return location
+
+
+def create_directory_link(link: Path, target: Path) -> None:
+    """Create a directory junction on Windows, or a directory symbolic link elsewhere."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def markdown_link_targets(text: str, router: Path, root: Path) -> set[str]:
+    visible_lines = visible_markdown_lines(text)
     targets: set[str] = set()
     for match in INLINE_MARKDOWN_LINK.finditer("\n".join(visible_lines)):
         destination = (match.group(1) or match.group(2)).split("#", 1)[0]
@@ -316,6 +646,68 @@ def markdown_link_targets(text: str, router: Path, root: Path) -> set[str]:
             raise ValueError(f"router link escapes the context root: {destination}")
         targets.add(canonical(resolved))
     return targets
+
+
+RETIRED_KEYS = ("features_index", "feature_documents", "issue_records")
+
+
+def retired_keys(context: dict[str, Any]) -> list[str]:
+    """The manifest keys of the retired feature and issue record systems that a context still declares."""
+    retired = [f"context.{key}" for key in RETIRED_KEYS if key in context]
+    documents = context.get("documents")
+    if isinstance(documents, dict) and "workspace_feature" in documents:
+        retired.append("context.documents.workspace_feature")
+    return retired
+
+
+def check_main_documents(root: Path, context: dict[str, Any], inputs: Inputs, report: Report) -> None:
+    """The project's main documents of each tree tool live in context.docs_folder; each tool's own lint checks its
+    documents, and every router links every main document."""
+    retired = retired_keys(context)
+    value = context.get("docs_folder")
+    docs = None
+    if not isinstance(value, str) or not value.strip() or os.path.isabs(value):
+        problem = f"context.docs_folder must name the folder, relative to the context root, of {MAIN_NAMES}"
+    else:
+        try:
+            docs = project_path(root, value)
+            problem = "" if docs.is_dir() else f"the documents folder {value} is missing"
+        except ValueError as exc:
+            problem = str(exc)
+    if retired:
+        problem = "; ".join(filter(None, [problem, f"remove the retired {', '.join(retired)}: the documents in context.docs_folder replace them"]))
+    if problem:
+        report.fail("docs_folder", problem)
+    else:
+        report.pass_("docs_folder", f"{value} holds {MAIN_NAMES}")
+    if docs is None or not docs.is_dir():
+        return
+    home = Path(os.path.realpath(root))
+    folder = Path(os.path.realpath(docs))
+    homes = []
+    for kind, lint in TREE_LINTS.items():
+        name = main_name(lint)
+        homes.append(docs / name)
+        if not (folder / name).is_file():
+            report.fail(f"{kind}_documents", f"{value}/{name} is missing; create it with {lint.TOOL_FILE} and the call {json.dumps(create_call(lint))}")
+            continue
+        lines: list[str] = []
+        if lint.lint(home, folder, out=lines.append):
+            report.fail(f"{kind}_documents", "\n".join(line.removeprefix("FAILED").strip() for line in lines if line.startswith("FAILED")))
+        else:
+            report.pass_(f"{kind}_documents", f"{lint.TOOL_FILE} documents lint clean: {lines[-1].removeprefix('SUMMARY').strip()}")
+    try:
+        missing = []
+        for relative in require_mapping(context.get("router_targets"), "context.router_targets"):
+            router = project_path(root, relative)
+            links = markdown_link_targets(inputs.read(router).decode("utf-8"), router, root)
+            missing.extend(f"{relative} -> {path.name}" for path in homes if path.is_file() and canonical(path) not in links)
+        if missing:
+            report.fail("main_document_routes", f"routers need links to the main documents: {missing}")
+        else:
+            report.pass_("main_document_routes", f"every router links {MAIN_NAMES}")
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        report.fail("main_document_routes", str(exc))
 
 
 def validate_setup(manifest_path: Path, project_root: Path) -> Report:
@@ -364,7 +756,7 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
         )
         if duplicated_auxiliaries or role_collisions:
             raise ValueError(
-                "auxiliary roots must be unique and distinct from context/source roots; "
+                "auxiliary roots must each be listed once and differ from the context and source roots; "
                 f"duplicates={duplicated_auxiliaries}, role_collisions={role_collisions}"
             )
         expected_roots = [context_root]
@@ -383,30 +775,31 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
         report.fail(root_code, root_error)
         inputs.unchanged(report)
         return report
-    compare(report, "project_root", canonical(root), canonical(context_root), "CLI project root matches manifest context root")
-    report.pass_(
-        "project_name_prefix",
-        "project name leading text is explicitly declared; resulting names and paths remain separately manifested"
-        if name_prefix
-        else "project uses the prefix-free public default",
-    )
+    compare(report, "project_root", canonical(root), canonical(context_root), "--project-root matches project.context_root")
+    folder_name = Path(context_root).name
+    if name_prefix and not folder_name.startswith(name_prefix):
+        report.fail("project_name_prefix", f"project.name_prefix is {name_prefix!r}, but the project folder "
+                    f"{folder_name!r} does not start with it")
+    else:
+        report.pass_("project_name_prefix", f"the project folder {folder_name!r} starts with project.name_prefix "
+                     f"{name_prefix!r}" if name_prefix else "the project folder has no name prefix")
     compare(
         report,
         "manifest_root_order",
         canonical_list(declared_order),
         canonical_list(expected_roots),
-        "manifest orders context, distinct source and approved auxiliaries exactly",
+        "the manifest lists the context root, a separate source root and the approved auxiliary roots, in that order",
     )
     missing_topology_roots = [value for value in expected_roots if not Path(os.path.abspath(value)).is_dir()]
     if missing_topology_roots:
-        report.fail("topology_roots_exist", f"declared topology roots are missing or not directories: {missing_topology_roots}")
+        report.fail("topology_roots_exist", f"declared roots are missing or are not folders: {missing_topology_roots}")
     else:
-        report.pass_("topology_roots_exist", "all declared topology roots exist as directories")
+        report.pass_("topology_roots_exist", "every declared root exists as a folder")
     missing_provider_contracts = [name for name in ("claude", "codex") if not isinstance(providers.get(name), dict)]
     if missing_provider_contracts:
-        report.fail("manifest_provider_contracts", f"explicit provider matrices are required: {missing_provider_contracts}")
+        report.fail("manifest_provider_contracts", f"the manifest needs a providers object for each harness; missing: {missing_provider_contracts}")
     else:
-        report.pass_("manifest_provider_contracts", "Claude and Codex provider matrices are explicit objects")
+        report.pass_("manifest_provider_contracts", "providers.claude and providers.codex are objects")
 
     try:
         workspace_path = project_path(root, str(paths["workspace"]))
@@ -425,7 +818,7 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
         report.fail("launcher_path" if "launcher" in str(exc) else "configured_paths", str(exc))
         inputs.unchanged(report)
         return report
-    report.pass_("configured_paths", "configuration paths and any enabled launcher remain inside the context root")
+    report.pass_("configured_paths", "the settings files and any enabled launcher are inside the context root")
 
     workspace = load_json(workspace_path, "VS Code workspace", inputs, report, "workspace_json")
     claude = load_json(claude_path, "Claude settings", inputs, report, "claude_json")
@@ -436,6 +829,7 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
     codex_raw = ""
     launcher_raw = ""
     workspace_folders: dict[str, Path] = {}
+    workspace_folder_roots: list[str] = []
     if workspace is not None:
         try:
             workspace_raw = inputs.read(workspace_path).decode("utf-8")
@@ -455,16 +849,17 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
                 actual_names.append(name)
                 actual_roots.append(canonical(resolved))
                 workspace_folders[name] = resolved
+            workspace_folder_roots = list(actual_roots)
             expected_canonical = canonical_list(declared_order)
-            compare(report, "workspace_root_order", actual_roots, expected_canonical, "resolved workspace roots match exact manifest order")
+            compare(report, "workspace_root_order", actual_roots, expected_canonical, "the workspace folders resolve to the manifest's roots, in its order")
             authorized = canonical_set(expected_roots)
             unexpected = [value for value in actual_roots if value not in authorized]
             if unexpected:
-                report.fail("workspace_authorized_roots", f"workspace contains unauthorized roots: {unexpected}")
+                report.fail("workspace_authorized_roots", f"the workspace has roots the manifest does not approve: {unexpected}")
             elif len(actual_roots) != len(expected_roots):
-                report.fail("workspace_authorized_roots", "workspace root count differs from the explicit approved root count")
+                report.fail("workspace_authorized_roots", "the workspace has a different number of roots than the manifest approves")
             else:
-                report.pass_("workspace_authorized_roots", "workspace contains only context, distinct source and approved auxiliary roots")
+                report.pass_("workspace_authorized_roots", "the workspace holds only the context root, a separate source root and the approved auxiliary roots")
             compare(
                 report,
                 "workspace_folder_names",
@@ -493,7 +888,7 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
                 terminal_expected = workspace_contract.get("terminal_cwd_resolved")
                 if not isinstance(terminal_expected, str) or not terminal_expected:
                     raise ValueError("workspace.terminal_cwd_resolved must be a nonempty path")
-                compare(report, "terminal_cwd_resolved", canonical(terminal_resolved), canonical(terminal_expected), "terminal cwd resolves to the explicit manifest path")
+                compare(report, "terminal_cwd_resolved", canonical(terminal_resolved), canonical(terminal_expected), "the terminal folder resolves to the manifest's path")
             except ValueError as exc:
                 report.fail("terminal_cwd_resolved", str(exc))
             python_expected = workspace_contract.get("python_interpreter")
@@ -511,7 +906,7 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
                         "python_path_resolved",
                         canonical(python_resolved),
                         canonical(python_expected),
-                        "workspace Python path resolves to the explicit interpreter",
+                        "the workspace's Python path resolves to the manifest's interpreter",
                     )
                     if Path(python_resolved).is_file():
                         report.pass_("python_interpreter_exists", f"configured interpreter exists: {python_resolved}")
@@ -541,7 +936,21 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
             if missing_exclusions:
                 report.fail("search_exclusions", f"required search exclusions are absent or false: {missing_exclusions}")
             else:
-                report.pass_("search_exclusions", "all project-specific search exclusions are enabled")
+                report.pass_("search_exclusions", "every search exclusion the manifest requires is on")
+            try:
+                terminal_settings = render_terminal(workspace_contract.get("terminal"), workspace_contract.get("terminal_cwd"))
+            except ValueError as exc:
+                report.fail("workspace_terminal", str(exc))
+            else:
+                if terminal_settings is None:
+                    report.skip("workspace_terminal", "manifest declares no Windows terminal profile")
+                elif problems := terminal_problems(settings, terminal_settings):
+                    report.fail("workspace_terminal", "; ".join(problems))
+                else:
+                    report.pass_(
+                        "workspace_terminal",
+                        f"Windows terminal profile {terminal_settings[WINDOWS_DEFAULT_PROFILE]!r} matches the manifest",
+                    )
         except (KeyError, TypeError, ValueError) as exc:
             report.fail("workspace_folder_names" if "workspace folder names" in str(exc) else "workspace_contract", str(exc))
 
@@ -553,20 +962,44 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
             env = require_mapping(claude.get("env"), "Claude env")
             actual_roots = require_list(permissions.get("additionalDirectories"), "Claude additionalDirectories")
             expected_access = require_list(claude_contract.get("access_roots"), "Claude manifest access_roots")
-            compare_unique_path_set(report, "claude_access", actual_roots, expected_access, "Claude access set matches its explicit provider matrix")
+            compare_unique_path_set(report, "claude_access", actual_roots, expected_access, "Claude's access roots match providers.claude")
+            if workspace_folder_roots:
+                outside_workspace = [
+                    str(value)
+                    for value in actual_roots
+                    if not any(is_within(folder, str(value)) for folder in workspace_folder_roots)
+                ]
+                if outside_workspace:
+                    report.fail(
+                        "claude_workspace_folders",
+                        "Claude Edit and Write reach only VS Code workspace folders; these access roots are not "
+                        f"workspace folders or inside one: {outside_workspace}",
+                    )
+                else:
+                    report.pass_("claude_workspace_folders", "every Claude access root is a workspace folder or inside one")
+            else:
+                report.not_run("claude_workspace_folders", "workspace folders were not resolved, so Claude roots were not compared with them")
             actual_temp = env.get("CLAUDE_CODE_TMPDIR")
             expected_temp = claude_contract.get("temp_dir")
             if not isinstance(actual_temp, str) or not actual_temp.strip() or not isinstance(expected_temp, str) or not expected_temp.strip():
-                raise ValueError("Claude configured and manifest temp directories must be nonempty strings")
+                raise ValueError("Claude's temp folder must be set in its settings and in the manifest")
             compare(report, "claude_temp", canonical(actual_temp), canonical(expected_temp), "Claude temp directory matches the manifest")
-            compare(report, "claude_write_block", permissions.get("blockWritesOutsideWorkingDirectories"), claude_contract.get("block_writes_outside"), "Claude outside-write blocking matches the manifest")
+            compare(report, "claude_write_block", permissions.get("blockWritesOutsideWorkingDirectories"), claude_contract.get("block_writes_outside"), "whether Claude blocks writes outside its access roots matches the manifest")
             actual_denials = require_list(permissions.get("deny"), "Claude deny")
             required_denials = require_list(claude_contract.get("required_denials"), "Claude required_denials")
             missing_denials = [item for item in required_denials if item not in actual_denials]
             if missing_denials:
-                report.fail("claude_git_denials", f"required Claude denials are missing: {missing_denials}")
+                report.fail("claude_git_denials", f"Claude's settings lack denials the manifest requires: {missing_denials}")
             else:
-                report.pass_("claude_git_denials", "all manifest-required Claude Git and metadata denials are present")
+                report.pass_("claude_git_denials", "Claude's settings hold every Git and metadata denial the manifest requires")
+            try:
+                claude_settings = settings_contract(claude_contract.get("settings"), "providers.claude.settings", MANAGED_CLAUDE_SETTINGS)
+                if claude_settings is None:
+                    report.skip("claude_settings_values", "manifest declares no additional Claude settings")
+                else:
+                    check_settings(report, "claude_settings_values", claude, claude_settings, "Claude")
+            except ValueError as exc:
+                report.fail("claude_settings_values", str(exc))
         except (TypeError, ValueError) as exc:
             report.fail("claude_contract", str(exc))
     elif claude is not None:
@@ -583,7 +1016,7 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
             )
             actual_roots = require_list(sandbox.get("writable_roots"), "Codex writable_roots")
             expected_access = require_list(codex_contract.get("access_roots"), "Codex manifest access_roots")
-            compare_unique_path_set(report, "codex_access", actual_roots, expected_access, "Codex writable-root set matches its explicit provider matrix")
+            compare_unique_path_set(report, "codex_access", actual_roots, expected_access, "Codex's writable roots match providers.codex")
             exclude_tmpdir_expected = codex_contract.get("exclude_tmpdir_env_var")
             if not isinstance(exclude_tmpdir_expected, bool):
                 raise ValueError("Codex manifest exclude_tmpdir_env_var must be a boolean")
@@ -592,7 +1025,7 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
                 "codex_exclude_tmpdir_env",
                 sandbox.get("exclude_tmpdir_env_var"),
                 exclude_tmpdir_expected,
-                "Codex temporary-directory inheritance policy matches the manifest",
+                "Codex's exclude_tmpdir_env_var matches the manifest",
             )
             configured_temp = shell_set.get("TEMP")
             configured_tmp = shell_set.get("TMP")
@@ -605,7 +1038,7 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
                 or not isinstance(manifest_temp, str)
                 or not manifest_temp.strip()
             ):
-                raise ValueError("Codex configured TEMP/TMP and manifest temp directory must be nonempty strings")
+                raise ValueError("Codex's TEMP and TMP settings and the manifest's temp folder must be set")
             expected_temp = canonical(manifest_temp)
             compare(report, "codex_temp", canonical(configured_temp), expected_temp, "Codex TEMP matches the manifest")
             compare(report, "codex_tmp", canonical(configured_tmp), expected_temp, "Codex TMP matches the manifest")
@@ -614,6 +1047,14 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
                 report.skip("codex_network", "manifest leaves Codex network access as a project decision")
             else:
                 compare(report, "codex_network", sandbox.get("network_access"), network_expected, "Codex network decision matches the manifest")
+            try:
+                codex_settings = settings_contract(codex_contract.get("settings"), "providers.codex.settings", MANAGED_CODEX_SETTINGS)
+                if codex_settings is None:
+                    report.skip("codex_settings_values", "manifest declares no additional Codex settings")
+                else:
+                    check_settings(report, "codex_settings_values", codex, codex_settings, "Codex")
+            except ValueError as exc:
+                report.fail("codex_settings_values", str(exc))
         except (TypeError, ValueError) as exc:
             report.fail("codex_contract", str(exc))
     elif codex is not None:
@@ -625,115 +1066,53 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
         if missing_folders:
             report.fail("required_folders", f"required folders are missing: {missing_folders}")
         else:
-            report.pass_("required_folders", "all manifest-required folders exist")
+            report.pass_("required_folders", "every folder the manifest requires exists")
     except ValueError as exc:
         report.fail("required_folders", str(exc))
 
     required_documents: list[Any] = []
     try:
         required_documents = require_list(context.get("required_documents"), "context.required_documents")
-        features_index_value = context.get("features_index")
-        if not isinstance(features_index_value, str) or not features_index_value.strip():
-            raise ValueError("context.features_index must be a nonempty project-relative path")
-        features_index_path = project_path(root, features_index_value)
-        if features_index_path.name == "FEATURES.md":
-            report.pass_("feature_index_name", "expanded-feature index uses the fixed FEATURES.md name")
-        else:
-            report.fail("feature_index_name", f"expanded-feature index must be named FEATURES.md: {features_index_value}")
-        if features_index_path.is_file():
-            report.pass_("feature_index_exists", f"feature index exists: {features_index_value}")
-        else:
-            report.fail("feature_index_exists", f"feature index is missing: {features_index_value}")
-        required_paths = {canonical(project_path(root, str(item))) for item in required_documents}
-        if canonical(features_index_path) in required_paths:
-            report.pass_("feature_index_membership", "FEATURES.md is included in required context documents")
-        else:
-            report.fail("feature_index_membership", "context.features_index must also appear in context.required_documents")
+    except ValueError as exc:
+        report.fail("required_context_documents", str(exc))
+    check_main_documents(root, context, inputs, report)
 
-        raw_feature_documents = require_list(context.get("feature_documents"), "context.feature_documents")
-        if any(not isinstance(item, str) or not item.strip() for item in raw_feature_documents):
-            raise ValueError("context.feature_documents must contain only nonempty project-relative paths")
-        feature_documents = [str(item) for item in raw_feature_documents]
-        feature_paths = [project_path(root, item) for item in feature_documents]
-        canonical_features = [canonical(path) for path in feature_paths]
-        duplicate_features = sorted({path for path in canonical_features if canonical_features.count(path) > 1})
-        if duplicate_features:
-            report.fail("feature_document_duplicates", f"expanded feature documents must be unique: {duplicate_features}")
-        else:
-            report.pass_("feature_document_duplicates", "expanded feature document paths are unique")
-
-        invalid_names = []
-        wrong_locations = []
-        missing_membership = []
-        missing_files = []
-        for relative, path in zip(feature_documents, feature_paths, strict=True):
-            name = path.name
-            subject = name[len("FEATURE_") : -len(".md")] if name.startswith("FEATURE_") and name.endswith(".md") else ""
-            subject_is_resolved = bool(subject) and re.fullmatch(r"[^\s{}]+", subject) is not None
-            retains_suffix_convention = subject.casefold().endswith("_feature")
-            if not subject_is_resolved or retains_suffix_convention:
-                invalid_names.append(relative)
-            if canonical(path.parent) != canonical(features_index_path.parent):
-                wrong_locations.append(relative)
-            if canonical(path) not in required_paths:
-                missing_membership.append(relative)
-            if not path.is_file():
-                missing_files.append(relative)
-        if invalid_names:
-            report.fail(
-                "feature_document_names",
-                "expanded features must use FEATURE_<subject>.md with a resolved nonwhitespace subject "
-                f"that does not retain an _FEATURE suffix: {invalid_names}",
-            )
-        else:
-            report.pass_("feature_document_names", "all expanded features use the fixed FEATURE_<subject>.md convention")
-        if wrong_locations:
-            report.fail("feature_document_location", f"expanded features must be siblings of FEATURES.md: {wrong_locations}")
-        else:
-            report.pass_("feature_document_location", "all expanded features are siblings of FEATURES.md")
-        if missing_membership:
-            report.fail("feature_document_membership", f"expanded features are absent from required_documents: {missing_membership}")
-        else:
-            report.pass_("feature_document_membership", "all expanded features are required context documents")
-        if missing_files:
-            report.fail("feature_document_files", f"expanded feature documents are missing: {missing_files}")
-        else:
-            report.pass_("feature_document_files", "all declared expanded feature documents exist")
-
-        missing_index_links: list[str] = []
-        if features_index_path.is_file():
-            features_text = inputs.read(features_index_path).decode("utf-8")
-            linked_features = markdown_link_targets(features_text, features_index_path, root)
-            missing_index_links = [
-                relative
-                for relative, path in zip(feature_documents, feature_paths, strict=True)
-                if canonical(path) not in linked_features
-            ]
-        if missing_index_links:
-            report.fail("feature_document_links", f"FEATURES.md lacks actual Markdown links to: {missing_index_links}")
-        elif features_index_path.is_file():
-            report.pass_("feature_document_links", "FEATURES.md links every declared expanded feature")
-    except (OSError, UnicodeDecodeError, TypeError, ValueError) as exc:
-        report.fail("feature_contract", str(exc))
+    for code, role in (("work_root", "task folders and their recycle folders"), ("session_log_copies", "append-only session log copies"), ("tools_root", "the project's own tools")):
+        try:
+            folder_value = context.get(code)
+            if folder_value is None:
+                report.skip(code, f"manifest declares no folder for {role}")
+                continue
+            if not isinstance(folder_value, str) or not folder_value.strip() or os.path.isabs(folder_value):
+                raise ValueError(f"context.{code} must be a nonempty path relative to the context root")
+            folder = project_path(root, folder_value)
+            if not lexically_within(root, folder) or canonical(folder) == canonical(root):
+                raise ValueError(f"context.{code} must be a folder inside the context root")
+            if folder.is_dir():
+                report.pass_(code, f"{role} go under {folder_value}")
+            else:
+                report.fail(code, f"declared folder for {role} is missing: {folder_value}")
+        except (TypeError, ValueError) as exc:
+            report.fail(code, str(exc))
 
     try:
         router_ownership = context.get("router_ownership")
         if router_ownership not in {"generated", "hand-maintained"}:
             raise ValueError("context.router_ownership must be 'generated' or 'hand-maintained'")
-        report.pass_("router_ownership", f"router ownership mode is explicit: {router_ownership}")
+        report.pass_("router_ownership", f"context.router_ownership is {router_ownership}")
         router_source_value = context.get("router_source")
         if router_ownership == "generated":
             if not isinstance(router_source_value, str) or not router_source_value.strip():
-                raise ValueError("generated router ownership requires a nonempty context.router_source")
+                raise ValueError("generated routers need context.router_source, the file they are generated from")
             router_source = project_path(root, router_source_value)
             if router_source.is_file():
-                report.pass_("router_source", f"generated-router authority/source exists: {router_source}")
+                report.pass_("router_source", f"the routers' source file exists: {router_source}")
             else:
-                report.fail("router_source", f"generated-router authority/source is missing: {router_source}")
+                report.fail("router_source", f"the routers' source file is missing: {router_source}")
         elif router_source_value is None:
-            report.skip("router_source", "hand-maintained routers have no generated source")
+            report.skip("router_source", "the routers are kept by hand and have no source file")
         else:
-            raise ValueError("hand-maintained router ownership requires context.router_source to be null")
+            raise ValueError("context.router_source must be null when the routers are kept by hand")
         missing_documents = [item for item in required_documents if not project_path(root, str(item)).is_file()]
         if missing_documents:
             report.fail("required_context_documents", f"required context documents are missing: {missing_documents}")
@@ -755,13 +1134,141 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
                 if not target_path.is_file():
                     absent.append(f"{target_name} (target file missing)")
                 elif canonical(target_path) not in linked_targets:
-                    absent.append(f"{target_name} (actual Markdown link missing)")
+                    absent.append(f"{target_name} (no Markdown link to it)")
             if absent:
                 missing_targets[str(router_name)] = absent
         if missing_targets:
             report.fail("router_targets", f"router targets are missing: {missing_targets}")
         else:
-            report.pass_("router_targets", "all routers contain actual links to their manifest-required targets")
+            report.pass_("router_targets", "every router links each file the manifest requires")
+
+        parity_value = context.get("router_parity")
+        if parity_value is None:
+            report.skip("router_parity", "manifest declares no shared router sections")
+        else:
+            parity = require_mapping(parity_value, "context.router_parity")
+            parity_routers = [str(item) for item in require_list(parity.get("routers"), "context.router_parity.routers")]
+            harness_sections = [
+                str(item) for item in require_list(parity.get("harness_sections"), "context.router_parity.harness_sections")
+            ]
+            if len(parity_routers) < 2 or len(set(parity_routers)) != len(parity_routers):
+                raise ValueError("context.router_parity.routers must name at least two distinct routers")
+            parity_problems: list[str] = []
+            parsed: dict[str, list[tuple[str, str]]] = {}
+            for router_name in parity_routers:
+                router = project_path(root, router_name)
+                if not router.is_file():
+                    parity_problems.append(f"{router_name} is missing")
+                    continue
+                parsed[router_name] = router_sections(inputs.read(router).decode("utf-8"))
+            if parsed:
+                first_name = next(iter(parsed))
+                first_headings = [name for name, _ in parsed[first_name]]
+                if len(set(first_headings)) != len(first_headings):
+                    parity_problems.append(f"{first_name} repeats a section heading")
+                for section in harness_sections:
+                    for router_name, sections in parsed.items():
+                        if section not in [name for name, _ in sections]:
+                            parity_problems.append(f"{router_name} lacks harness section {section!r}")
+                for router_name, sections in parsed.items():
+                    if router_name == first_name:
+                        continue
+                    headings = [name for name, _ in sections]
+                    if headings != first_headings:
+                        parity_problems.append(f"{router_name} sections {headings} differ from {first_name} sections {first_headings}")
+                        continue
+                    drifted = [
+                        name
+                        for (name, body), (_, first_body) in zip(sections, parsed[first_name], strict=True)
+                        if name not in harness_sections and body != first_body
+                    ]
+                    if drifted:
+                        parity_problems.append(f"{router_name} shared sections differ from {first_name}: {drifted}")
+            if parity_problems:
+                report.fail("router_parity", f"routers do not share their common sections: {parity_problems}")
+            else:
+                report.pass_(
+                    "router_parity",
+                    f"routers share every section except their own {harness_sections}",
+                )
+
+        checkpoints_value = context.get("checkpoints")
+        if checkpoints_value is None:
+            report.skip("router_checkpoints", "manifest declares no per-harness checkpoints")
+        else:
+            checkpoints = require_mapping(checkpoints_value, "context.checkpoints")
+            checkpoint_problems: list[str] = []
+            owners: dict[str, str] = {}
+            for router_name, checkpoint_value in checkpoints.items():
+                if not isinstance(checkpoint_value, str) or not checkpoint_value.strip():
+                    raise ValueError(f"context.checkpoints entry for {router_name} must be a nonempty path")
+                checkpoint = project_path(root, checkpoint_value)
+                key = canonical(checkpoint)
+                if key in owners:
+                    checkpoint_problems.append(f"{router_name} and {owners[key]} share {checkpoint_value}")
+                owners.setdefault(key, str(router_name))
+                if not checkpoint.is_file():
+                    checkpoint_problems.append(f"{checkpoint_value} is missing")
+                router = project_path(root, str(router_name))
+                if not router.is_file():
+                    checkpoint_problems.append(f"{router_name} is missing")
+                elif key not in markdown_link_targets(inputs.read(router).decode("utf-8"), router, root):
+                    checkpoint_problems.append(f"{router_name} does not link its checkpoint {checkpoint_value}")
+            if checkpoint_problems:
+                report.fail("router_checkpoints", f"each router needs its own linked checkpoint: {checkpoint_problems}")
+            else:
+                report.pass_("router_checkpoints", "each router links its own checkpoint, and no two routers share one")
+
+        scanned: dict[str, Path] = {}
+        for item in [*router_targets.keys(), *required_documents, *(checkpoints_value or {}).values()]:
+            document = project_path(root, str(item))
+            if document.is_file():
+                scanned.setdefault(canonical(document), document)
+        unfilled: dict[str, list[str]] = {}
+        for document in scanned.values():
+            found = unresolved_placeholders(inputs.read(document).decode("utf-8"))
+            if found:
+                unfilled[os.path.relpath(document, root).replace(os.sep, "/")] = found
+        if unfilled:
+            report.fail("context_placeholders", f"template placeholders remain unfilled: {unfilled}")
+        else:
+            report.pass_("context_placeholders", f"no template placeholders remain in {len(scanned)} context documents")
+
+        check_document_frontmatter(root, context, inputs, report)
+
+        documents_value = context.get("documents")
+        tools_value = documents_value.get("tools") if isinstance(documents_value, dict) else None
+        tools_root_value = context.get("tools_root")
+        if not isinstance(tools_value, str) or not tools_value.strip():
+            report.skip("tool_map", "manifest declares no tool map")
+        elif not isinstance(tools_root_value, str) or not tools_root_value.strip():
+            report.fail("tool_map", "context.documents.tools needs context.tools_root, the folder the map lists")
+        elif not project_path(root, tools_root_value).is_dir():
+            report.fail("tool_map", f"the tool folder for {tools_value} is missing: {tools_root_value}")
+        else:
+            map_problems = TOOL_MAP_MODULE.check(root, project_path(root, tools_root_value), project_path(root, tools_value))
+            if map_problems:
+                report.fail("tool_map", f"{tools_value} does not match {tools_root_value}: {map_problems[:4]}")
+            else:
+                report.pass_("tool_map", f"{tools_value} matches every tool in {tools_root_value}")
+        decisions_value = documents_value.get("decisions") if isinstance(documents_value, dict) else None
+        if not isinstance(decisions_value, str) or not decisions_value.strip():
+            report.skip("decision_record", "manifest declares no decision record")
+        else:
+            record = project_path(root, decisions_value)
+            if not record.is_file():
+                report.fail("decision_record", f"declared decision record is missing: {decisions_value}")
+            else:
+                rules, problems = OWNER_DECISIONS.record_problems(inputs.read(record).decode("utf-8"))
+                if problems:
+                    shown = [f"{item.code} at line {item.where.rsplit(':', 1)[-1]}" for item in problems[:8]]
+                    more = f" and {len(problems) - 8} more" if len(problems) > 8 else ""
+                    report.fail("decision_record", f"{decisions_value} is not up to the record standard: {shown}{more}")
+                else:
+                    report.pass_(
+                        "decision_record",
+                        f"{decisions_value} holds {len(rules)} rules, each with its metadata block, and no quotations or review notes",
+                    )
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         report.fail("context_contract", str(exc))
 
@@ -797,7 +1304,7 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
                 raise ValueError("launcher.temp_relative must be a nonempty relative path")
             launcher_temp_target = project_path(launcher_path.parent, temp_relative_value)
             if not isinstance(claude_contract, dict):
-                raise ValueError("launcher temp alignment requires providers.claude")
+                raise ValueError("checking the launcher's temp folder needs providers.claude")
             claude_temp_target = claude_contract.get("temp_dir")
             if not isinstance(claude_temp_target, str) or not claude_temp_target.strip():
                 raise ValueError("providers.claude.temp_dir must be a nonempty path")
@@ -814,21 +1321,21 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
             try:
                 launcher_bytes = inputs.read(launcher_path)
                 launcher_raw = launcher_bytes.decode("utf-8")
-                report.pass_("launcher_utf8", "launcher is UTF-8 decodable")
+                report.pass_("launcher_utf8", "the launcher is valid UTF-8")
             except (OSError, UnicodeDecodeError) as exc:
                 report.fail("launcher_utf8", str(exc))
         else:
             report.fail("launcher_exists", f"launcher is missing: {launcher_path}")
         if launcher_bytes:
             if launcher_contract.get("require_bomless") is not True:
-                report.fail("launcher_bom_policy", "manifest must require a BOM-less launcher")
+                report.fail("launcher_bom_policy", "the manifest must require a launcher without a BOM")
             elif launcher_bytes.startswith(b"\xef\xbb\xbf"):
                 report.fail("launcher_bom", "launcher has a UTF-8 byte order mark")
             else:
-                report.pass_("launcher_bom", "launcher is BOM-less")
+                report.pass_("launcher_bom", "the launcher has no BOM")
             lf_ok = b"\n" in launcher_bytes and b"\r" not in launcher_bytes
             if launcher_contract.get("line_endings") != "lf":
-                report.fail("launcher_lf_policy", "manifest must require LF launcher line endings")
+                report.fail("launcher_lf_policy", "the manifest must require LF line endings in the launcher")
             elif not lf_ok:
                 report.fail("launcher_lf", "launcher must use LF line endings without carriage returns")
             else:
@@ -849,7 +1356,7 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
                 f'set "CLAUDE_CODE_TMPDIR=%~dp0{relative_temp}"',
                 'if not exist "%CLAUDE_CODE_TMPDIR%\\" mkdir "%CLAUDE_CODE_TMPDIR%"',
                 'set "VSCODE_EXE="',
-                'start "" "%VSCODE_EXE%" "%WS%"',
+                'start "" "%VSCODE_EXE%" --preserve-env "%WS%"',
                 'start "" "%WS%"',
                 "endlocal",
             ]
@@ -869,38 +1376,42 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
             )
             folded_executable = [line.casefold() for line in executable_lines]
             if folded_executable[: len(expected_prefix)] != [line.casefold() for line in expected_prefix]:
-                absent.append("exact launcher command prefix")
+                absent.append("the launcher's opening commands")
             if launcher_contract.get("resolve_code_from_code_cmd") is not True:
                 absent.append("manifest resolve_code_from_code_cmd=true")
             elif (
                 len(executable_lines) <= len(expected_prefix)
                 or executable_lines[len(expected_prefix)].casefold() != expected_resolver.casefold()
             ):
-                absent.append("exact executable for /f resolver assigning VSCODE_EXE from where code.cmd")
+                absent.append("the for /f line that sets VSCODE_EXE from where code.cmd")
             expected_tail = [
                 "if defined VSCODE_EXE (",
-                'start "" "%VSCODE_EXE%" "%WS%"',
+                'start "" "%VSCODE_EXE%" --preserve-env "%WS%"',
                 ") else (",
                 'start "" "%WS%"',
                 ")",
                 "endlocal",
             ]
             if folded_executable[-len(expected_tail) :] != [line.casefold() for line in expected_tail]:
-                absent.append("exact conditional Code.exe/fallback control-flow tail")
+                absent.append("the closing if/else that starts Code.exe with --preserve-env, or the workspace file without it")
             expected_line_count = len(expected_prefix) + 1 + len(expected_tail)
             if len(executable_lines) != expected_line_count:
-                absent.append(f"exactly {expected_line_count} executable launcher lines; found {len(executable_lines)}")
+                absent.append(f"{expected_line_count} command lines in the launcher; found {len(executable_lines)}")
             start_count = sum(line.casefold().startswith("start ") for line in executable_lines)
-            if start_count != 2:
-                absent.append(f"exactly two conditional start commands; found {start_count}")
+            call_count = sum(line.casefold().startswith("call ") for line in executable_lines)
+            if start_count != 2 or call_count:
+                absent.append(
+                    f"exactly two conditional start commands and no call, which would hold the console open; "
+                    f"found {start_count} start and {call_count} call"
+                )
             if absent:
-                report.fail("launcher_behavior", f"launcher is missing required executable lines: {absent}")
+                report.fail("launcher_behavior", f"the launcher lacks required command lines: {absent}")
             else:
-                report.pass_("launcher_behavior", "launcher contains all manifest-required executable lines")
+                report.pass_("launcher_behavior", "the launcher has every command line the manifest requires")
         if launcher_contract.get("launch_during_validation") is False:
-            report.skip("gui_launch", "manifest forbids GUI launch during validation")
+            report.skip("gui_launch", "the manifest keeps validation from opening a window")
         else:
-            report.fail("gui_launch_policy", "validator refuses to launch a GUI; set launch_during_validation to false")
+            report.fail("gui_launch_policy", "validation never opens a window; set launch_during_validation to false")
     else:
         report.skip("launcher_extension", "launcher validation is disabled by the manifest")
         report.skip("launcher_root", "launcher validation is disabled by the manifest")
@@ -911,31 +1422,31 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
         report.skip("launcher_lf", "launcher validation is disabled by the manifest")
         report.skip("launcher_behavior", "launcher validation is disabled by the manifest")
         report.skip("gui_launch", "no launcher is configured")
-    report.not_run("terminal_runtime", "provider terminal and Developer PowerShell runtime were not launched")
+    report.not_run("terminal_runtime", "the harness terminals and Developer PowerShell were not started")
 
     approved_mutations: dict[str, str] = {}
     try:
         approval_entries = require_list(
             path_policy.get("approved_existing_process_mutations", []),
-            "approved existing process mutations",
+            "approved_existing_process_mutations",
         )
         for value in approval_entries:
-            entry = require_mapping(value, "approved process mutation")
+            entry = require_mapping(value, "an approved_existing_process_mutations entry")
             relative = str(entry.get("file", "")).replace("\\", "/").casefold()
             expected_hash = str(entry.get("sha256", "")).casefold()
             if not relative or not re.fullmatch(r"[a-f0-9]{64}", expected_hash):
-                raise ValueError("approved process mutation requires file and lowercase SHA-256")
+                raise ValueError("an approved process PATH change needs its file and a lowercase SHA-256")
             if relative in approved_mutations:
-                raise ValueError(f"duplicate approved process mutation file: {relative}")
+                raise ValueError(f"two approved process PATH changes name the same file: {relative}")
             project_path(root, relative)
             approved_mutations[relative] = expected_hash
-        report.pass_("process_path_approval_shape", "process PATH exceptions are file-and-SHA-256 bound")
+        report.pass_("process_path_approval_shape", "each approved process PATH change names its file and SHA-256")
     except (TypeError, ValueError) as exc:
         report.fail("process_path_approval_shape", str(exc))
     if path_policy.get("allow_persistent_mutation") is not False:
-        report.fail("persistent_path_policy", "broad persistent PATH authorization is unsupported; exact project authority is required")
+        report.fail("persistent_path_policy", "allow_persistent_mutation must be false: a manifest cannot approve persistent PATH changes, the owner authorizes each one")
     else:
-        report.pass_("persistent_path_policy", "manifest forbids persistent PATH mutation")
+        report.pass_("persistent_path_policy", "the manifest forbids persistent PATH changes")
     path_sources = {
         str(paths.get("workspace", "")).replace("\\", "/"): workspace_raw,
         str(paths.get("claude_settings", "")).replace("\\", "/"): claude_raw,
@@ -981,43 +1492,71 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
     for relative, text in path_sources.items():
         persistent = matching_patterns(text, PERSISTENT_PATH_PATTERNS)
         if persistent:
-            report.fail("persistent_path_mutation", f"persistent PATH mutation detected in {relative}: {persistent}")
+            report.fail("persistent_path_mutation", f"{relative} changes PATH persistently: {persistent}")
         else:
-            report.pass_(f"persistent_path_absent_{Path(relative).name}", f"no persistent PATH mutation detected in {relative}")
+            report.pass_(f"persistent_path_absent_{Path(relative).name}", f"{relative} makes no persistent PATH change")
         process = matching_patterns(text, PROCESS_PATH_PATTERNS) + configured_path_keys.get(relative, [])
         normalized_relative = relative.casefold()
         if process and launcher_path is not None and same_path(project_path(root, relative), launcher_path):
-            report.fail("launcher_path_mutation", f"launcher mutates process PATH: {process}")
+            report.fail("launcher_path_mutation", f"the launcher changes PATH for its process: {process}")
         elif process and normalized_relative in approved_mutations:
             actual_hash = sha256(inputs.read(project_path(root, relative)))
             if actual_hash == approved_mutations[normalized_relative]:
                 used_approvals.add(normalized_relative)
-                report.pass_("approved_existing_process_path", f"preserved process PATH mutation matches the reviewed SHA-256 for {relative}")
+                report.pass_("approved_existing_process_path", f"{relative} still matches the reviewed SHA-256 of its approved process PATH change")
             else:
                 report.fail(
                     "changed_process_path_approval",
-                    f"process PATH mutation file changed since review: {relative}; expected={approved_mutations[normalized_relative]}, actual={actual_hash}",
+                    f"{relative}, which changes PATH for its process, changed since it was reviewed; expected={approved_mutations[normalized_relative]}, actual={actual_hash}",
                 )
         elif process:
-            report.fail("unapproved_process_path_mutation", f"unapproved process PATH mutation detected in {relative}: {process}")
+            report.fail("unapproved_process_path_mutation", f"{relative} changes PATH for its process without approval: {process}")
         else:
-            report.pass_(f"process_path_absent_{Path(relative).name}", f"no process PATH mutation detected in {relative}")
+            report.pass_(f"process_path_absent_{Path(relative).name}", f"{relative} does not change PATH for its process")
     stale_approvals = sorted(set(approved_mutations) - used_approvals)
     if stale_approvals:
-        report.fail("stale_process_path_approval", f"manifested process PATH exceptions do not match a current mutation: {stale_approvals}")
+        report.fail("stale_process_path_approval", f"approved process PATH changes that no file makes any more: {stale_approvals}")
 
     try:
-        compare(report, "preserve_unlisted_content", preservation.get("preserve_unlisted_content"), True, "manifest requires preservation of unlisted content")
-        compare(report, "idempotence_expectation", preservation.get("setup_is_idempotent"), True, "manifest requires idempotent setup")
+        compare(report, "preserve_unlisted_content", preservation.get("preserve_unlisted_content"), True, "the manifest requires setup to keep content it does not list")
+        compare(report, "idempotence_expectation", preservation.get("setup_is_idempotent"), True, "the manifest requires a second setup run to change nothing")
         must_exist = require_list(preservation.get("must_exist", []), "preservation.must_exist")
         missing_preserved = [item for item in must_exist if not project_path(root, str(item)).exists()]
         if missing_preserved:
-            report.fail("preserved_paths", f"manifest-preserved paths are missing: {missing_preserved}")
+            report.fail("preserved_paths", f"paths the manifest keeps are missing: {missing_preserved}")
         else:
-            report.pass_("preserved_paths", "all manifest-preserved paths remain present")
+            report.pass_("preserved_paths", "every path the manifest keeps is still there")
     except ValueError as exc:
         report.fail("preservation_contract", str(exc))
-    report.not_run("setup_idempotence", "no setup generator was executed twice; only its declared expectation was checked")
+
+    try:
+        links_value = manifest.get("skill_links")
+        if links_value is None or links_value == []:
+            report.skip("skill_links", "manifest declares no project skill links")
+        else:
+            link_problems: list[str] = []
+            for value in require_list(links_value, "skill_links"):
+                entry = require_mapping(value, "skill link")
+                link_value = entry.get("link")
+                target_value = entry.get("target")
+                if not isinstance(link_value, str) or not isinstance(target_value, str) or not target_value.strip():
+                    raise ValueError("each skill link needs string link and target fields")
+                location = skill_link_location(root, link_value)
+                if not Path(target_value).is_absolute():
+                    raise ValueError(f"skill link target must be absolute: {target_value}")
+                if not (Path(target_value) / "SKILL.md").is_file():
+                    link_problems.append(f"{target_value} has no SKILL.md")
+                if not os.path.lexists(location):
+                    link_problems.append(f"{link_value} is missing")
+                elif canonical(location) != canonical(target_value):
+                    link_problems.append(f"{link_value} resolves to {os.path.realpath(location)}, not {target_value}")
+            if link_problems:
+                report.fail("skill_links", f"project skill links do not match the manifest: {link_problems}")
+            else:
+                report.pass_("skill_links", "every manifest skill link resolves to its skill folder")
+    except ValueError as exc:
+        report.fail("skill_links", str(exc))
+    report.not_run("setup_idempotence", "setup was not run a second time; only the manifest's statement that a second run changes nothing was checked")
 
     inputs.unchanged(report)
     return report
@@ -1057,12 +1596,16 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
     fixture_folders = [
         project / ".claude",
         project / ".codex",
-        project / "docs",
+        project / "context",
         project / "_workspace",
         project / "keep",
         claude_temp,
         codex_temp,
     ]
+    if mutation != "work-root-missing":
+        fixture_folders.append(project / "work")
+        if mutation != "session-log-copies-missing":
+            fixture_folders.append(project / "work" / "codex_sessions")
     if source != project and mutation != "missing-source-root":
         fixture_folders.append(source)
     if mutation != "missing-auxiliary-root":
@@ -1131,6 +1674,17 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
                 ],
             }
         }
+    fixture_terminal = None
+    if mutation in {"terminal-profile", "terminal-profile-drift"}:
+        fixture_terminal = {
+            "profile_name": "Fixture Developer PowerShell",
+            "developer_shell": True,
+            "python_venv": str(Path(sys.executable).parent.parent),
+            "environment": {"FIXTURE_PROJECT_ROOT": "${workspaceFolder:Fixture}"},
+        }
+        workspace["settings"].update(json.loads(json.dumps(render_terminal(fixture_terminal, "${workspaceFolder:Fixture}"))))
+        if mutation == "terminal-profile-drift":
+            workspace["settings"][WINDOWS_PROFILES]["Fixture Developer PowerShell"]["args"][-1] += "; Write-Host drift"
     workspace_relative = "_workspace/project.code-workspace"
     workspace_path = project / "_workspace" / "project.code-workspace"
     if mutation == "invalid-json":
@@ -1145,21 +1699,34 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
     configured_provider_roots = (
         [*provider_roots, provider_roots[0]] if mutation == "duplicate-provider-root" else provider_roots
     )
+    claude_roots = list(configured_provider_roots)
+    codex_roots = list(configured_provider_roots)
+    outside_root = container / "outside-workspace"
+    if mutation == "claude-root-not-workspace":
+        outside_root.mkdir(parents=True, exist_ok=True)
+        claude_roots.append(outside_root)
+    if mutation == "valid-claude-subfolder-root":
+        claude_roots.append(project / "keep")
+    if mutation == "valid-codex-root-not-workspace":
+        outside_root.mkdir(parents=True, exist_ok=True)
+        codex_roots.append(outside_root)
     write_json(
         project / ".claude" / "settings.json",
         {
+            "idleCompaction": mutation == "claude-setting-mismatch",
             "env": claude_env,
             "permissions": {
-                "additionalDirectories": [str(path) for path in configured_provider_roots],
+                "additionalDirectories": [str(path) for path in claude_roots],
                 "blockWritesOutsideWorkingDirectories": True,
                 "deny": [] if mutation == "single-root" else DENIALS,
             },
         },
     )
-    quoted_roots = ", ".join(json.dumps(str(item)) for item in configured_provider_roots)
+    quoted_roots = ", ".join(json.dumps(str(item)) for item in codex_roots)
     exclude_tmpdir = "false" if mutation == "codex-tmpdir-inheritance" else "true"
     codex_text = (
-        "[sandbox_workspace_write]\n"
+        ("" if mutation == "codex-setting-missing" else 'personality = "pragmatic"\n\n')
+        + "[sandbox_workspace_write]\n"
         f"exclude_tmpdir_env_var = {exclude_tmpdir}\n"
         "network_access = true\n"
         f"writable_roots = [{quoted_roots}]\n\n"
@@ -1174,7 +1741,7 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
     if launcher_enabled:
         resolver_line = "for /f \"delims=\" %%I in ('where code.cmd 2^>nul') do if exist \"%%~dpI..\\Code.exe\" set \"VSCODE_EXE=%%~dpI..\\Code.exe\""
         if mutation == "inert-launcher-behavior":
-            resolver_line = "rem where code.cmd ..\\Code.exe"
+            resolver_line = "rem where code.cmd"
         if mutation == "launcher-resolver-injection":
             resolver_line += " & echo injected"
         launcher_lines = [
@@ -1194,46 +1761,76 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
             launcher_lines.append("path C:\\unapproved")
         if mutation == "inert-launcher-behavior":
             launcher_lines.append('start "" "C:\\Windows\\notepad.exe"')
-        else:
+        elif mutation == "launcher-without-preserve-env":
+            # Without the flag, a running VS Code drops the launcher's variables for the window it opens.
             launcher_lines.append('start "" "%VSCODE_EXE%" "%WS%"')
+        else:
+            launcher_lines.append('start "" "%VSCODE_EXE%" --preserve-env "%WS%"')
         launcher_lines.extend((") else (", 'start "" "%WS%"', ")"))
         if mutation == "launcher-double-start":
             launcher_lines.append('start "" "%WS%"')
         launcher_lines.append("endlocal")
+        if mutation == "launcher-call-code-cmd":
+            # Calling code.cmd from the launcher keeps the launcher's console window open.
+            launcher_lines[6] = 'set "CODE_CMD="'
+            launcher_lines[7] = "for /f \"delims=\" %%I in ('where code.cmd 2^>nul') do if not defined CODE_CMD set \"CODE_CMD=%%I\""
+            launcher_lines[8] = "if defined CODE_CMD ("
+            launcher_lines[9] = 'call "%CODE_CMD%" "%WS%"'
         newline = "\r\n" if mutation == "launcher-crlf" else "\n"
         (project / launcher_filename).write_bytes((newline.join(launcher_lines) + newline).encode("utf-8"))
 
-    feature_relative = "FEATURE_context-management.md"
-    if mutation == "feature-suffix-name":
-        feature_relative = "context-management_FEATURE.md"
-    if mutation == "feature-dual-direction-name":
-        feature_relative = "FEATURE_context-management_FEATURE.md"
-    if mutation == "feature-unrendered-placeholder":
-        feature_relative = "FEATURE_{subject}.md"
-    if mutation == "feature-nested":
-        feature_relative = "docs/FEATURE_context-management.md"
-    feature_documents = [] if mutation == "zero-features" else [feature_relative]
+    tree_documents = [f"context/{main_name(lint)}" for lint in TREE_LINTS.values()]
+    if mutation == "trees-missing-gotcha":
+        tree_documents.remove("context/GOTCHA.md")
+    routed_trees = [item for item in tree_documents if not (mutation == "trees-unrouted" and item == "context/BLOCKERS.md")]
     context_documents = (
         "PROJECT_BRIEF.md",
-        "FEATURES.md",
-        *feature_documents,
-        "docs/DECISIONS.md",
-        "CHECKPOINT.md",
+        *routed_trees,
+        "context/OWNER_DECISIONS.md",
     )
-    for relative in context_documents:
+    checkpoints = {"AGENTS.md": "context/CHECKPOINT_CODEX.md", "CLAUDE.md": "context/CHECKPOINT_CLAUDE.md"}
+    if mutation == "shared-checkpoint":
+        checkpoints["CLAUDE.md"] = checkpoints["AGENTS.md"]
+    for relative in (*context_documents, *checkpoints.values()):
+        if relative in tree_documents:
+            continue
         path = project / Path(relative)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f"# {Path(relative).stem}\n", encoding="utf-8", newline="\n")
-    if feature_documents and mutation != "feature-missing-index-link":
-        feature_links = "\n".join(
-            f"- [{Path(relative).stem}]({Path(relative).as_posix()})" for relative in feature_documents
-        )
-        (project / "FEATURES.md").write_text(
-            f"# FEATURES\n\n{feature_links}\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-    (project / "docs" / "ROUTER_SOURCE.md").write_text("# Router source\n", encoding="utf-8", newline="\n")
+    brief_body = "Inline code such as `__NOT_A_PLACEHOLDER__` is not template text.\n"
+    if mutation == "unfilled-placeholder":
+        brief_body += "\n__PURPOSE_AND_NON_GOALS__\n"
+    (project / "PROJECT_BRIEF.md").write_text(f"# PROJECT_BRIEF\n\n{brief_body}", encoding="utf-8", newline="\n")
+    for lint in TREE_LINTS.values():
+        if f"context/{main_name(lint)}" in tree_documents:
+            reply = lint.tool.run(create_call(lint), project, project / "context")
+            if not reply["ok"]:
+                raise RuntimeError(f"{lint.TOOL_FILE} could not create the fixture's main document: {reply}")
+    if mutation == "trees-features-hand-edit":
+        path = project / "context" / "FEATURES.md"
+        text = path.read_text(encoding="utf-8")
+        if text.count('description: "Open when') != 1:
+            raise RuntimeError("the fixture's FEATURES.md description changed form")
+        path.write_text(text.replace('description: "Open when', 'description: "Read when'), encoding="utf-8", newline="\n")
+    if mutation == "trees-blockers-bad-name":
+        (project / "context" / "Blockers_list.md").write_text('---\nDocument Type: "blockers"\n---\n\n# Blockers list\n',
+                                                              encoding="utf-8", newline="\n")
+    if mutation == "trees-vulnerabilities-hand-edit":
+        path = project / "context" / "VULNERABILITIES.md"
+        text = path.read_text(encoding="utf-8")
+        if text.count('Document Type: "vulnerabilities"\n') != 1:
+            raise RuntimeError("the fixture's VULNERABILITIES.md Document Type changed form")
+        path.write_text(text.replace('Document Type: "vulnerabilities"\n', 'Document Type: "vulnerabilities"\nproject: "example"\n'),
+                        encoding="utf-8", newline="\n")
+    if mutation == "trees-universal-prefixed":
+        (project / "context" / "Example_UNIVERSAL.md").write_text(
+            '---\nDocument Type: "universal"\n---\n\n# Example universal rules\n', encoding="utf-8", newline="\n")
+    router_source = "context/ROUTER_SOURCE.md"
+    if mutation == "frontmatter-generated-router":
+        router_source = "context/ROUTER_SOURCE.json"
+        write_json(project / router_source, {"title": "Router source"})
+    else:
+        (project / router_source).write_text("# Router source\n", encoding="utf-8", newline="\n")
     router_text = "\n".join(f"- [{Path(item).stem}]({item})" for item in context_documents) + "\n"
     if mutation == "router-comment-only":
         router_text = f"<!-- [{Path(context_documents[0]).stem}]({context_documents[0]}) -->\n" + "\n".join(
@@ -1257,8 +1854,29 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
             + "\n".join(f"- [{Path(item).stem}]({item})" for item in context_documents[1:])
             + "\n"
         )
-    (project / "AGENTS.md").write_text(router_text, encoding="utf-8", newline="\n")
-    (project / "CLAUDE.md").write_text(router_text, encoding="utf-8", newline="\n")
+    for router_name, harness in (("AGENTS.md", "Codex"), ("CLAUDE.md", "Claude Code")):
+        shared_body = router_text
+        if mutation == "router-shared-drift" and router_name == "CLAUDE.md":
+            shared_body += "- An extra rule only one harness has.\n"
+        objectives = "" if mutation == "router-missing-harness-section" else (
+            f"## Current Objectives\n\n- {harness} owns this objective.\n\n"
+        )
+        checkpoint = checkpoints[router_name]
+        (project / router_name).write_text(
+            f"# Fixture {harness} instructions\n\n## Shared Routes\n\n{shared_body}\n{objectives}"
+            f"## Resume State\n\n- [{harness} checkpoint]({checkpoint}): {harness} resume state.\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+    skill_target = container / "skills" / "fixture-skill"
+    skill_target.mkdir(parents=True, exist_ok=True)
+    (skill_target / "SKILL.md").write_text("---\nname: fixture-skill\n---\n", encoding="utf-8", newline="\n")
+    other_target = container / "skills" / "other-skill"
+    other_target.mkdir(parents=True, exist_ok=True)
+    (other_target / "SKILL.md").write_text("---\nname: other-skill\n---\n", encoding="utf-8", newline="\n")
+    if mutation != "skill-link-missing":
+        linked = other_target if mutation == "skill-link-wrong-target" else skill_target
+        create_directory_link(project / ".claude" / "skills" / "fixture-skill", linked)
 
     workspace_roots = [str(project)]
     workspace_names = ["Fixture"]
@@ -1269,16 +1887,15 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
     workspace_names.append("auxiliary")
     fixture_denials = [] if mutation == "single-root" else DENIALS
     required_context_documents = list(context_documents)
-    if mutation == "feature-not-required":
-        required_context_documents.remove(feature_relative)
-    manifested_features = list(feature_documents)
-    if mutation == "feature-duplicate" and feature_documents:
-        manifested_features.append(feature_documents[0])
+    router_targets = {
+        router_name: [*required_context_documents, checkpoint] for router_name, checkpoint in checkpoints.items()
+    }
+    required_context_documents.extend(dict.fromkeys(checkpoints.values()))
     manifest = {
         "schema_version": 3 if mutation == "legacy-schema-3" else 4,
         "project": {
             "identity": "fixture",
-            "name_prefix": "" if mutation != "invalid-name-prefix" else None,
+            "name_prefix": {"invalid-name-prefix": None, "name-prefix-not-on-folder": "Kaizen_"}.get(mutation, ""),
             "context_root": str(project),
             "source_root": str(source),
             "auxiliary_roots": [str(source)] if mutation == "duplicate-auxiliary-root" else [str(auxiliary)],
@@ -1302,29 +1919,35 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
         },
         "providers": {
             "claude": {
-                "access_roots": [str(path) for path in provider_roots],
+                "access_roots": [str(path) for path in dict.fromkeys(claude_roots)],
                 "temp_dir": str(claude_temp),
                 "block_writes_outside": True,
                 "required_denials": fixture_denials,
+                "settings": {"idleCompaction": False},
             },
             "codex": {
-                "access_roots": [str(path) for path in provider_roots],
+                "access_roots": [str(path) for path in dict.fromkeys(codex_roots)],
                 "temp_dir": str(codex_temp),
                 "exclude_tmpdir_env_var": True,
                 "network_access": True,
+                "settings": {"personality": "pragmatic"},
             },
         },
-        "required_folders": [".claude", ".codex", "docs", "_workspace", ".agent-temp/claude", ".agent-temp/codex"],
+        "skill_links": [{"link": ".claude/skills/fixture-skill", "target": str(skill_target)}],
+        "required_folders": [".claude", ".codex", "context", "_workspace", ".agent-temp/claude", ".agent-temp/codex"],
         "context": {
             "router_ownership": "hand-maintained" if mutation == "hand-maintained-router" else "generated",
-            "router_source": None if mutation == "hand-maintained-router" else "docs/ROUTER_SOURCE.md",
-            "features_index": "FEATURES.md",
-            "feature_documents": manifested_features,
+            "router_source": None if mutation == "hand-maintained-router" else router_source,
+            "work_root": "../outside-work" if mutation == "work-root-outside" else "work",
+            "session_log_copies": None if mutation == "work-root-missing" else "work/codex_sessions",
+            "docs_folder": "context",
             "required_documents": required_context_documents,
-            "router_targets": {
-                "AGENTS.md": list(required_context_documents),
-                "CLAUDE.md": list(required_context_documents),
+            "router_targets": router_targets,
+            "router_parity": {
+                "routers": ["AGENTS.md", "CLAUDE.md"],
+                "harness_sections": ["Current Objectives", "Resume State"],
             },
+            "checkpoints": checkpoints,
         },
         "launcher": {
             "enabled": False if mutation == "launcher-disabled" else True,
@@ -1352,12 +1975,70 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
     if mutation == "launcher-temp-traversal":
         manifest["launcher"]["temp_relative"] = "..\\outside-temp"
     if mutation == "router-missing-target":
-        manifest["context"]["router_targets"]["AGENTS.md"].append("FEATURE_missing.md")
+        manifest["context"]["router_targets"]["AGENTS.md"].append("context/MISSING.md")
+    if mutation == "trees-missing-docs-folder":
+        del manifest["context"]["docs_folder"]
+    if mutation == "trees-retired-keys":
+        manifest["context"]["features_index"] = "FEATURES.md"
+    if mutation == "trees-retired-issue-records":
+        manifest["context"]["issue_records"] = {"context/VULNERABILITIES.md": []}
     if mutation == "missing-provider-matrix":
         del manifest["providers"]["claude"]
+    if mutation == "managed-setting-override":
+        manifest["providers"]["claude"]["settings"]["permissions.deny"] = []
+    if fixture_terminal is not None:
+        manifest["workspace"]["terminal"] = fixture_terminal
+    if mutation in DECISION_RECORDS:
+        manifest["context"]["documents"] = {"decisions": "context/OWNER_DECISIONS.md"}
+        (project / "context" / "OWNER_DECISIONS.md").write_text(DECISION_RECORDS[mutation], encoding="utf-8", newline="\n")
+    if mutation == "frontmatter-generated-router":
+        manifest["context"]["document_frontmatter"] = True
+        document_types = {
+            **dict.fromkeys((item for item in required_context_documents if item not in tree_documents), "context-document"),
+            **dict.fromkeys(router_targets, "router"),
+            **dict.fromkeys(checkpoints.values(), "checkpoint"),
+        }
+        stamp = FRONTMATTER.now()
+        for relative, kind in document_types.items():
+            path = project / relative
+            text = FRONTMATTER.render(path.read_text(encoding="utf-8"), stamp, kind, f"Context for {path.stem}.")
+            path.write_text(text, encoding="utf-8", newline="\n")
+    if mutation in {"tool-map", "tool-map-stale"}:
+        manifest["context"]["tools_root"] = "tools"
+        manifest["context"].setdefault("documents", {})["tools"] = "context/TOOLS.yaml"
+        (project / "tools").mkdir(parents=True, exist_ok=True)
+        (project / "tools" / "fixture_tool.py").write_text(FIXTURE_TOOL, encoding="utf-8", newline="\n")
+        text, _ = TOOL_MAP_MODULE.build(TOOL_MAP_MODULE.folder_items(project, project / "tools"), False)
+        if mutation == "tool-map-stale":
+            text = text.replace("[--apply]", "--apply")
+        (project / "context" / "TOOLS.yaml").write_text(text, encoding="utf-8", newline="\n")
     manifest_path = container / "manifest.json"
     write_json(manifest_path, manifest)
     return manifest_path, project
+
+
+FIXTURE_TOOL = (
+    '"""Fixture project tool."""\nimport argparse\n\n'
+    'TOOL_MAP = {"tags": ["implementation"], "lint": "none", "usage": "references/fixture.md", "skill": "fixture-skill", "project": True}\n\n\n'
+    "def main(argv=None):\n    parser = argparse.ArgumentParser()\n    parser.add_argument(\"--apply\", action=\"store_true\")\n"
+    "    parser.parse_args(argv)\n\n\nif __name__ == \"__main__\":\n    main()\n"
+)
+
+
+DECISION_RECORD_HEAD = (
+    "# Owner decisions\n\nThis record holds the owner's rules.\n\n## Build files\n\n- Makefiles indent with tabs.\n"
+    "  ```yaml\n  id: 4dc67b6eea2a\n  type: duty\n  tags: [implementation]\n  edited: 2026-11-24\n"
+    "  origin: {log: D:/logs/11111111-aaaa.jsonl, line: 3, words: \"Use tabs in Makefiles\"}\n  lint: none\n  ```\n"
+    "- Shell scripts start with a shebang line.\n"
+    "  ```yaml\n  id: 9b1e5c0d7a23\n  strength: SHOULD\n  type: duty\n  tags: [implementation, runtime]\n  edited: 2026-10-02\n"
+    "  origin: {log: not on disk, words: \"shebang first\"}\n  lint: none\n  ```\n"
+)
+DECISION_RECORDS = {
+    "decision-record": DECISION_RECORD_HEAD,
+    "decision-record-quoted": DECISION_RECORD_HEAD + "\n> Use tabs in Makefiles please, i keep fixing this\n",
+    "decision-record-unsourced": DECISION_RECORD_HEAD + "- Every script has a self-test.\n",
+    "decision-record-old-sources": DECISION_RECORD_HEAD + "- Every script has a self-test.\n  - 2026-11-24: [11111111-aaaa.jsonl, line 5](file:///D:/logs/11111111-aaaa.jsonl#L5), `self-test please`\n",
+}
 
 
 def physical_containment_fixture(root: Path) -> bool:
@@ -1375,7 +2056,7 @@ def physical_containment_fixture(root: Path) -> bool:
         try:
             project_path(root, "linked-config/project.code-workspace")
         except ValueError as exc:
-            return "escapes root" in str(exc)
+            return "leads outside the root" in str(exc)
     return False
 
 
@@ -1384,34 +2065,37 @@ def run_self_test(work: Path) -> int:
     work.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix="project-setup-fixtures-", dir=work))
     if os.path.commonpath((canonical(work), canonical(temporary))) != canonical(work):
-        raise RuntimeError("fixture directory escaped explicit work root")
+        raise RuntimeError("a sample folder is outside the --work folder")
     summary = Report()
     if physical_containment_fixture(temporary):
         summary.pass_(
             "fixture_configured_path_link_escape",
-            "a physically resolved path outside the context root was rejected",
+            "a path that resolves outside the context root was refused",
         )
     else:
         summary.fail(
             "fixture_configured_path_link_escape",
-            "a simulated junction or symlink escape was not rejected",
+            "a junction or symbolic link that leads outside the context root was not refused",
         )
     cases = [
         ("valid", None, None),
+        ("valid-frontmatter-generated-router", "frontmatter-generated-router", None),
         ("valid-single-root", "single-root", None),
         ("valid-launcher-disabled", "launcher-disabled", None),
         ("valid-hand-maintained-router", "hand-maintained-router", None),
-        ("valid-zero-features", "zero-features", None),
         ("legacy-schema-3", "legacy-schema-3", "manifest_schema"),
-        ("feature-suffix-name", "feature-suffix-name", "feature_document_names"),
-        ("feature-dual-direction-name", "feature-dual-direction-name", "feature_document_names"),
-        ("feature-unrendered-placeholder", "feature-unrendered-placeholder", "feature_document_names"),
-        ("feature-nested", "feature-nested", "feature_document_location"),
-        ("feature-missing-index-link", "feature-missing-index-link", "feature_document_links"),
-        ("feature-not-required", "feature-not-required", "feature_document_membership"),
-        ("feature-duplicate", "feature-duplicate", "feature_document_duplicates"),
+        ("trees-missing-docs-folder", "trees-missing-docs-folder", "docs_folder"),
+        ("trees-retired-keys", "trees-retired-keys", "docs_folder"),
+        ("trees-missing-gotcha", "trees-missing-gotcha", "gotcha_documents"),
+        ("trees-features-hand-edit", "trees-features-hand-edit", "features_documents"),
+        ("trees-blockers-bad-name", "trees-blockers-bad-name", "blockers_documents"),
+        ("trees-unrouted", "trees-unrouted", "main_document_routes"),
+        ("trees-vulnerabilities-hand-edit", "trees-vulnerabilities-hand-edit", "vulnerabilities_documents"),
+        ("trees-universal-prefixed", "trees-universal-prefixed", "universal_documents"),
+        ("trees-retired-issue-records", "trees-retired-issue-records", "docs_folder"),
         ("invalid-json", "invalid-json", "workspace_json"),
         ("invalid-name-prefix", "invalid-name-prefix", "project_name_prefix"),
+        ("name-prefix-not-on-folder", "name-prefix-not-on-folder", "project_name_prefix"),
         ("wrong-root-order", "wrong-root-order", "workspace_root_order"),
         ("unauthorized-root", "unauthorized-root", "workspace_authorized_roots"),
         ("missing-source-root", "missing-source-root", "topology_roots_exist"),
@@ -1426,6 +2110,8 @@ def run_self_test(work: Path) -> int:
         ("launcher-workspace-mismatch", "launcher-workspace-mismatch", "launcher_workspace_target"),
         ("launcher-temp-traversal", "launcher-temp-traversal", "launcher_temp_target"),
         ("launcher-double-start", "launcher-double-start", "launcher_behavior"),
+        ("launcher-without-preserve-env", "launcher-without-preserve-env", "launcher_behavior"),
+        ("launcher-call-code-cmd", "launcher-call-code-cmd", "launcher_behavior"),
         ("launcher-resolver-injection", "launcher-resolver-injection", "launcher_behavior"),
         ("launcher-path-mutation", "launcher-path-mutation", "launcher_path_mutation"),
         ("launcher-cmd-path-mutation", "launcher-cmd-path-mutation", "launcher_path_mutation"),
@@ -1447,17 +2133,61 @@ def run_self_test(work: Path) -> int:
         ("router-nested-fence-length", "router-nested-fence-length", "router_targets"),
         ("codex-tmpdir-inheritance", "codex-tmpdir-inheritance", "codex_exclude_tmpdir_env"),
         ("missing-provider-matrix", "missing-provider-matrix", "manifest_provider_contracts"),
+        ("valid-claude-subfolder-root", "valid-claude-subfolder-root", None),
+        ("valid-codex-root-not-workspace", "valid-codex-root-not-workspace", None),
+        ("claude-root-not-workspace", "claude-root-not-workspace", "claude_workspace_folders"),
+        ("router-shared-drift", "router-shared-drift", "router_parity"),
+        ("router-missing-harness-section", "router-missing-harness-section", "router_parity"),
+        ("shared-checkpoint", "shared-checkpoint", "router_checkpoints"),
+        ("unfilled-placeholder", "unfilled-placeholder", "context_placeholders"),
+        ("claude-setting-mismatch", "claude-setting-mismatch", "claude_settings_values"),
+        ("codex-setting-missing", "codex-setting-missing", "codex_settings_values"),
+        ("managed-setting-override", "managed-setting-override", "claude_settings_values"),
+        ("skill-link-missing", "skill-link-missing", "skill_links"),
+        ("skill-link-wrong-target", "skill-link-wrong-target", "skill_links"),
+        ("valid-terminal-profile", "terminal-profile", None),
+        ("terminal-profile-drift", "terminal-profile-drift", "workspace_terminal"),
+        ("valid-decision-record", "decision-record", None),
+        ("decision-record-quoted", "decision-record-quoted", "decision_record"),
+        ("decision-record-unsourced", "decision-record-unsourced", "decision_record"),
+        ("decision-record-old-sources", "decision-record-old-sources", "decision_record"),
+        ("work-root-missing", "work-root-missing", "work_root"),
+        ("work-root-outside", "work-root-outside", "work_root"),
+        ("session-log-copies-missing", "session-log-copies-missing", "session_log_copies"),
+        ("valid-tool-map", "tool-map", None),
+        ("tool-map-stale", "tool-map-stale", "tool_map"),
     ]
     exact_failure_codes = {
+        "work-root-missing": {"work_root"},
+        "work-root-outside": {"work_root"},
+        "session-log-copies-missing": {"session_log_copies"},
+        "tool-map-stale": {"tool_map"},
+        "terminal-profile-drift": {"workspace_terminal"},
+        "decision-record-quoted": {"decision_record"},
+        "decision-record-unsourced": {"decision_record"},
+        "decision-record-old-sources": {"decision_record"},
+        "claude-root-not-workspace": {"claude_workspace_folders"},
+        "router-shared-drift": {"router_parity"},
+        "router-missing-harness-section": {"router_parity"},
+        "shared-checkpoint": {"router_checkpoints"},
+        "unfilled-placeholder": {"context_placeholders"},
+        "claude-setting-mismatch": {"claude_settings_values"},
+        "codex-setting-missing": {"codex_settings_values"},
+        "managed-setting-override": {"claude_settings_values"},
+        "skill-link-missing": {"skill_links"},
+        "skill-link-wrong-target": {"skill_links"},
         "legacy-schema-3": {"manifest_schema"},
-        "feature-suffix-name": {"feature_document_names"},
-        "feature-dual-direction-name": {"feature_document_names"},
-        "feature-unrendered-placeholder": {"feature_document_names"},
-        "feature-nested": {"feature_document_location"},
-        "feature-missing-index-link": {"feature_document_links"},
-        "feature-not-required": {"feature_document_membership"},
-        "feature-duplicate": {"feature_document_duplicates"},
+        "trees-missing-docs-folder": {"docs_folder"},
+        "trees-retired-keys": {"docs_folder"},
+        "trees-missing-gotcha": {"gotcha_documents"},
+        "trees-features-hand-edit": {"features_documents"},
+        "trees-blockers-bad-name": {"blockers_documents"},
+        "trees-unrouted": {"main_document_routes"},
+        "trees-vulnerabilities-hand-edit": {"vulnerabilities_documents"},
+        "trees-universal-prefixed": {"universal_documents"},
+        "trees-retired-issue-records": {"docs_folder"},
     }
+    tree_codes = {"docs_folder", "main_document_routes", *(f"{kind}_documents" for kind in TREE_LINTS)}
     try:
         for name, mutation, expected_failure in cases:
             case_root = temporary / name
@@ -1466,9 +2196,11 @@ def run_self_test(work: Path) -> int:
             failures = [check for check in result.checks if check.status == "failed"]
             if expected_failure is None:
                 if failures:
-                    summary.fail(f"fixture_{name}", f"valid fixture failed: {[check.code for check in failures]}")
+                    summary.fail(f"fixture_{name}", f"the valid sample failed: {[check.code for check in failures]}")
+                elif name == "valid" and not tree_codes <= {check.code for check in result.checks if check.status == "passed"}:
+                    summary.fail(f"fixture_{name}", f"the document tree checks did not all pass: {sorted(tree_codes)}")
                 else:
-                    summary.pass_(f"fixture_{name}", "valid fixture passed")
+                    summary.pass_(f"fixture_{name}", "the valid sample passed")
             elif expected_failure in result.failed_codes:
                 for check in failures:
                     print(f"EXPECTED FAILED {name}/{check.code}: {check.detail}")
@@ -1477,14 +2209,14 @@ def run_self_test(work: Path) -> int:
                 if expected_codes is not None and observed_codes != expected_codes:
                     summary.fail(
                         f"fixture_{name}",
-                        f"expected isolated failures {sorted(expected_codes)}; observed={sorted(observed_codes)}",
+                        f"expected only the failures {sorted(expected_codes)}; got {sorted(observed_codes)}",
                     )
                 else:
-                    summary.pass_(f"fixture_{name}", f"fixture was rejected with required code {expected_failure}")
+                    summary.pass_(f"fixture_{name}", f"the sample was refused with the expected code {expected_failure}")
             else:
                 summary.fail(
                     f"fixture_{name}",
-                    f"required failure {expected_failure} absent; observed={sorted(result.failed_codes)}",
+                    f"the expected failure {expected_failure} did not occur; got {sorted(result.failed_codes)}",
                 )
     finally:
         if os.path.commonpath((canonical(work), canonical(temporary))) == canonical(work):
@@ -1495,10 +2227,10 @@ def run_self_test(work: Path) -> int:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--manifest", type=Path, help="explicit setup manifest")
-    parser.add_argument("--project-root", type=Path, help="project context/configuration root")
-    parser.add_argument("--self-test", action="store_true", help="run bounded positive and negative fixtures")
-    parser.add_argument("--work", type=Path, help="approved fixture work directory for --self-test")
+    parser.add_argument("--manifest", type=Path, help="the setup manifest")
+    parser.add_argument("--project-root", type=Path, help="the project's context root; it must equal project.context_root")
+    parser.add_argument("--self-test", action="store_true", help="run the self-test on sample projects")
+    parser.add_argument("--work", type=Path, help="an approved folder for the self-test's sample files")
     return parser.parse_args()
 
 
@@ -1510,7 +2242,7 @@ def main() -> int:
         return 2
     if args.self_test:
         if args.work is None:
-            print("FAILED   self_test_work: --work is required so fixtures stay under an approved root")
+            print("FAILED   self_test_work: --self-test needs --work, an approved folder for its sample files")
             print("SUMMARY passed=0 failed=1 skipped=0 not-run=0")
             return 2
         try:

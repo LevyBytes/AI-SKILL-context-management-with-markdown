@@ -1,0 +1,192 @@
+{
+  "schema_version": 1,
+  "source": "skill-drafting",
+  "source_repository": "https://github.com/LevyBytes/AI-skill-drafting",
+  "copied_on": "2026-11-25",
+  "license": "Apache-2.0",
+  "note": "Copied files are byte for byte. Adapted files were written from the listed sources and are reviewed again when a source's SHA-256 changes.",
+  "copied": [
+    {
+      "file": "drafting/__init__.py",
+      "from": "scripts/drafting/__init__.py",
+      "sha256": "0a47030b03fdbbee179eec2f31f2ec6f53ef142bb41270e9a9d0670733fd1a20"
+    },
+    {
+      "file": "drafting/ancestor_names.py",
+      "from": "scripts/drafting/ancestor_names.py",
+      "sha256": "55d26ffff598381e899f7e6fc93c7b173806b828ced27176112e9bccf46b9eae"
+    },
+    {
+      "file": "drafting/catalogs.py",
+      "from": "scripts/drafting/catalogs.py",
+      "sha256": "471b212660239d47aab22fc3defcf4f267d862fad37cf793a6770d59bd2c50f9"
+    },
+    {
+      "file": "drafting/markdown.py",
+      "from": "scripts/drafting/markdown.py",
+      "sha256": "339268da32074e96427f86cd3161761289a8bafcd0b024d21e8d8a6b3977f1d0"
+    },
+    {
+      "file": "drafting/path_limits.py",
+      "from": "scripts/drafting/path_limits.py",
+      "sha256": "aced78177220217df65947243ec93abfc0c5bfba9ced607ef9f4a89297f4de0e"
+    },
+    {
+      "file": "drafting/quality.py",
+      "from": "scripts/drafting/quality.py",
+      "sha256": "1dfb5a132626a39e6fd89ea440d08c2c96c83745eca15d22c5e82cbf3c84afdc"
+    },
+    {
+      "file": "drafting/quality_context.py",
+      "from": "scripts/drafting/quality_context.py",
+      "sha256": "3fb55371c966dc6742793324974d196b4a130d4b21ca6594bab065e7cf101da7"
+    },
+    {
+      "file": "drafting/quality_context_routes.py",
+      "from": "scripts/drafting/quality_context_routes.py",
+      "sha256": "86fc33642fd0ecbacc9e09d66a88fad5846147dc81a0625d25c0c8dee86e64b4"
+    },
+    {
+      "file": "drafting/quality_disclosure.py",
+      "from": "scripts/drafting/quality_disclosure.py",
+      "sha256": "d6c37349854d20859f870703aa140d27f10af8a3174468b48c2bf7a050df71a2"
+    },
+    {
+      "file": "drafting/quality_literals.py",
+      "from": "scripts/drafting/quality_literals.py",
+      "sha256": "7f30236e290743b21474b57721d662c89367720d587d22c705cff1e33d3050c6"
+    },
+    {
+      "file": "drafting/quality_navigation.py",
+      "from": "scripts/drafting/quality_navigation.py",
+      "sha256": "3c822f5f2f1243ba6bc9bd578362a92861c0757b2116923d4019bdb212861aeb"
+    },
+    {
+      "file": "drafting/quality_pages.py",
+      "from": "scripts/drafting/quality_pages.py",
+      "sha256": "5c9c060105f5efd99be3370b04bfa1db14f4d8192ce2d8670f2a31c71be2892c"
+    },
+    {
+      "file": "drafting/quality_promises.py",
+      "from": "scripts/drafting/quality_promises.py",
+      "sha256": "6eac8e67781a6e529281502ede828db73d7c41c918ff32e630d39e756b032523"
+    },
+    {
+      "file": "drafting/quality_python.py",
+      "from": "scripts/drafting/quality_python.py",
+      "sha256": "bd384785a768217f99b89c1f4eb449cc23ae7d6b21e2dc7a5eb768cdf700a1c3"
+    },
+    {
+      "file": "drafting/quality_routes.py",
+      "from": "scripts/drafting/quality_routes.py",
+      "sha256": "2eab6b6f240e8873fd644fcdad203cb3bbe525d14900fba43802544a77409ee0"
+    },
+    {
+      "file": "drafting/quality_shell.py",
+      "from": "scripts/drafting/quality_shell.py",
+      "sha256": "22882875fdcfe70ddaef6d154e1535b7b869f14143bfed9f084e9c05d26a590b"
+    },
+    {
+      "file": "drafting/quality_steps.py",
+      "from": "scripts/drafting/quality_steps.py",
+      "sha256": "fb217e041d85fd383bcdac9686411c8ffb293fb54d2e8f87ca60f0bb08c4ae14"
+    },
+    {
+      "file": "drafting/quality_syntax.py",
+      "from": "scripts/drafting/quality_syntax.py",
+      "sha256": "b2737054128b09c0a64d95d9e610a998439e63e2ac1a1ceea89842296593c1f1"
+    },
+    {
+      "file": "drafting/quality_tables.py",
+      "from": "scripts/drafting/quality_tables.py",
+      "sha256": "eab0d4d367261618073c1a02a88132c0d58e472c0eb651c0d2ea1b33233301fc"
+    },
+    {
+      "file": "drafting/quality_topology.py",
+      "from": "scripts/drafting/quality_topology.py",
+      "sha256": "ecd18febabc69fc442d5b79d16f0182d84a0416d654e2129595532daf2b7ad98"
+    },
+    {
+      "file": "drafting/route_uniqueness.py",
+      "from": "scripts/drafting/route_uniqueness.py",
+      "sha256": "45ad3d26b4ad06fe0cb25f6892cf63c5b1ca279d1e2d180d00a7d0d974f0ccdc"
+    },
+    {
+      "file": "drafting/storage.py",
+      "from": "scripts/drafting/storage.py",
+      "sha256": "e725239cb2b99aba760b43b38dccb98175e101739f0068b6ca1b423f5382edfb"
+    }
+  ],
+  "adapted": [
+    {
+      "file": "references/technical-documentation/fetching-documentation.md",
+      "from": "references/authoring/requirements-and-authority.md",
+      "sha256": "85199044152280168d478f878917edb2b6e5bd060c4f79fea09e8f345f10beba"
+    },
+    {
+      "file": "references/technical-documentation/organization-and-naming.md",
+      "from": "references/authoring/organization-and-naming.md",
+      "sha256": "dadbedd5ce805ad97a681c8312a7b52bc5507805b4caa92151227a515e262b9c"
+    },
+    {
+      "file": "references/technical-documentation/complete-units.md",
+      "from": "references/authoring/coherent-reference-units.md",
+      "sha256": "0c1b14f37db4b8f0bf5a06d464d90f1213e29750ecde84f338006948ef642a49"
+    },
+    {
+      "file": "references/technical-documentation/routes-and-catalogs.md",
+      "from": "references/authoring/catalogs.md",
+      "sha256": "ea7cb70683ab7b2aec5f218cc507f1eaffacfda1cf47dc3bb74783c9751dd41d"
+    },
+    {
+      "file": "references/technical-documentation/routes-and-catalogs.md",
+      "from": "references/authoring/frontmatter-and-entrypoint.md",
+      "sha256": "1d55cd666277f610ed0134756bbf3e377456c0494a87cea9b41947441b85bf83"
+    },
+    {
+      "file": "references/technical-documentation/sources-and-code-repairs.md",
+      "from": "references/authoring/sources-and-code-repairs.md",
+      "sha256": "aede114c0f998186419ec9def05bc72629dca2d5954a28ff8fe560f5acdf6f4e"
+    },
+    {
+      "file": "references/technical-documentation/source-maps.md",
+      "from": "references/verification/source-maps-and-preservation.md",
+      "sha256": "fcbf88ade63fe8251bb24ec5a92c282d138569f384d5bbf5e6c9073d3f832873"
+    },
+    {
+      "file": "references/technical-documentation/structural-lints.md",
+      "from": "references/verification/structural-checks.md",
+      "sha256": "a4478c818b2b8a6ebe4210f8805cc71e46742443c170d32ae25964158ad8b960"
+    },
+    {
+      "file": "references/technical-documentation/audit-lints.md",
+      "from": "references/verification/reference-quality.md",
+      "sha256": "0588f80745e62c27053286a5a63dcc17aab39cd62c6fda1d465db8dd5137aeba"
+    },
+    {
+      "file": "references/technical-documentation/audit-lints.md",
+      "from": "references/evaluation/regression-and-behavior.md",
+      "sha256": "ed6fc8ff46c5c1895fc4a6e4ddd1a650b3b3ac65468d8216a4b4f67403da4ccb"
+    },
+    {
+      "file": "references/technical-documentation/audit-findings.md",
+      "from": "references/verification/reference-quality.md",
+      "sha256": "0588f80745e62c27053286a5a63dcc17aab39cd62c6fda1d465db8dd5137aeba"
+    },
+    {
+      "file": "references/technical-documentation/extraction-findings.md",
+      "from": "references/verification/reference-quality.md",
+      "sha256": "0588f80745e62c27053286a5a63dcc17aab39cd62c6fda1d465db8dd5137aeba"
+    },
+    {
+      "file": "scripts/reference_lints/references_core.py",
+      "from": "scripts/drafting/validation.py",
+      "sha256": "ff42aaddaf485c21da7d7c04a471653daf9abf64d841b471e829aa2c846469d4"
+    },
+    {
+      "file": "scripts/reference_lints/references_core.py",
+      "from": "scripts/drafting/layout.py",
+      "sha256": "2c783aa231b2dbf95afae2f2615791db232885b914656053cd060326ca9f9225"
+    }
+  ]
+}

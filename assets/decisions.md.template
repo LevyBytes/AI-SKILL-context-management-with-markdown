@@ -1,15 +1,23 @@
-# Project decisions
+# Owner decisions
 
-The declared project authority's exact words are retained by subject, newest last, excluding credentials, tokens, private URLs and unrelated personal details.
+This record holds the owner's rules: decisions and corrections whose point holds beyond the message they came in. It is not a transcript of the owner's messages.
 
-When later wording explicitly replaces earlier wording, preserve both quotations and state the supersession after the newer quotation; route derived implications to the relevant subject document.
+Each rule is a short, plain statement that a later session can follow without reading the conversation. It states the point of the message, not its wording: no typos, no venting, no task detail. Labels, names and prose that the owner gave or approved stay word for word. Questions, information, requests to check, review or report, one-time task instructions and one-time exceptions stay in the session logs. A rule the owner says again keeps its one entry and its origin; a rule the owner changes is rewritten to the current rule, and its origin moves to that message.
 
-## __SUBJECT__
+Rules are grouped under subject headings. Under each rule sits its metadata block, written by `owner-decisions.py metadata`: its `id`, a hash of 12 characters that never changes; `strength: SHOULD` only for a rule that is not MUST; its `type`, permission, prohibition or duty; its `tags` from design, implementation and runtime; the local date it was last `edited`; its `origin`, the one message it came from, as the session log's path, the line and the message's first words exactly as typed; and the `lint` it is included in, or `none`. If the session log is no longer on disk, `log` is `not on disk`, the line is left out and the words stay.
 
-### __YYYY_MM_DD__
+<!--
+Entry format:
 
-> __EXACT_AUTHORITATIVE_WORDING__
+## Subject
 
-Supersedes: __EARLIER_DECISION_OR_NONE__.
-
-Derived implications: [__SUBJECT_LABEL__](__SUBJECT_PATH__).
+- Rule statement.
+  ```yaml
+  id: <12 hexadecimal characters>
+  type: duty
+  tags: [design, implementation, runtime]
+  edited: YYYY-MM-DD
+  origin: {log: <session log path and file name>, line: N, words: "first words as typed"}
+  lint: none
+  ```
+-->

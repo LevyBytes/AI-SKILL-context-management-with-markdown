@@ -5,75 +5,68 @@
     {
       "topic": "Context management",
       "file": "references/context-management.md",
-      "summary": "Open when designing concise shared routers, semantic context expansion, project decisions, checkpoint rotation, compaction recovery or stale-context checks.",
-      "keywords": [
-        "progressive disclosure",
-        "AGENTS.md",
-        "CLAUDE.md",
-        "no plugin",
-        "compaction recovery",
-        "FEATURE_<subject>.md",
-        "feature expansion",
-        "context freshness",
-        "project decisions"
-      ]
+      "summary": "Open when writing a project's AGENTS.md and CLAUDE.md routers, placing its definition, universal rule, feature, blocker, gotcha and vulnerability documents, or keeping checkpoints, resuming after compaction and finding stale context.",
+      "keywords": ["progressive disclosure", "AGENTS.md", "CLAUDE.md", "without plugins", "compaction recovery", "FEATURES.md", "BLOCKERS.md", "GOTCHA.md", "VULNERABILITIES.md", "UNIVERSAL.md", "docs_folder", "stale context", "project decisions"]
     },
     {
-      "topic": "Workspace and access",
-      "file": "references/workspace-and-access.md",
-      "summary": "Open when choosing single-root or split-root topology, resolving VS Code folders or configuring Claude and Codex access matrices.",
-      "keywords": [
-        "VS Code workspace",
-        "project initialization",
-        "files.eol",
-        "Claude settings",
-        "Codex config",
-        "context root",
-        "writable roots"
-      ]
+      "topic": "Owner decisions",
+      "file": "references/owner-decisions.md",
+      "summary": "Open when searching, writing, converting or checking the owner's decision record, or citing the Claude Code and Codex session log lines its rules come from.",
+      "keywords": ["OWNER_DECISIONS.md", "owner rules", "decision record", "rule search", "tag filter", "session log citation", "owner-decisions.py", "cleanupPeriodDays", "record migration", "not carried over"]
     },
     {
-      "topic": "Folder layout",
-      "file": "references/folder-layout.md",
-      "summary": "Open when declaring context, evidence, deliverable, workspace or temp destinations without imposing a fixed repository tree.",
-      "keywords": [
-        "folder layout",
-        "evidence directory",
-        "temp directory",
-        "optional prefix"
-      ]
+      "topic": "Tasks",
+      "file": "references/context_management/tasks.md",
+      "summary": "Open when adding, starting, switching, handing over, blocking, verifying or dropping a task in the project's `TASKS.json` list with tasks.py, citing the owner's message that approved it.",
+      "keywords": ["TASKS.json", "tasks.py", "task list", "task state", "task claim", "handover", "verification evidence", "ready list migration"]
     },
     {
-      "topic": "Windows launcher",
-      "file": "references/windows-launcher.md",
-      "summary": "Open when the selected profile includes a CMD launcher and its byte format, workspace resolution, Code discovery or PATH boundary needs review.",
-      "keywords": [
-        "optional launcher",
-        "CMD",
-        "LF",
-        "Code.exe"
-      ]
+      "topic": "Hooks",
+      "file": "references/context_management/hooks.md",
+      "summary": "Open when installing, checking or explaining the Claude Code and Codex hooks that give each session the owner's rules, its task in progress and the runtime universal rules when it starts and after compaction, or when a hook refuses an edit or keeps a turn from ending.",
+      "keywords": ["context_hooks.py", "check_hooks.py", "SessionStart", "compaction recovery", "Stop hook", "settings.local.json", "hooks.json", "compact_prompt"]
     },
     {
-      "topic": "Validation",
-      "file": "references/validation.md",
-      "summary": "Open when preparing the explicit manifest, running deterministic checks, interpreting status classes or exercising bounded fixtures.",
-      "keywords": [
-        "setup manifest",
-        "strict JSON",
-        "tomllib",
-        "negative fixture",
-        "validation status"
-      ]
+      "topic": "Context metadata",
+      "file": "references/metadata-topics.json",
+      "summary": "Open when looking up the fields and tools for project document headers, the owner's rules, or the definition, universal rule, feature, blocker, gotcha and vulnerability entries.",
+      "keywords": ["document frontmatter", "rule metadata", "last_modified", "origin", "features.py", "blockers.py", "gotcha.py", "vulnerabilities.py", "universal.py", "definitions.py", "MAST failure modes"]
     },
     {
-      "topic": "Reference Language Selection",
-      "file": "references/languages.md",
-      "summary": "Open when you need a language version of references other than English.",
-      "keywords": [
-        "reference language",
-        "translated references"
-      ]
+      "topic": "Project setup",
+      "file": "references/topics-setup.json",
+      "summary": "Open when setting up, refreshing or checking a project: its workspace and access, path variables, folder layout and folder prefix, Windows launcher, setup script and validator.",
+      "keywords": ["setup manifest", "initialize-project.py", "workspace", "access", "path variables", "folder layout", "launcher", "validation", "--name-prefix"]
+    },
+    {
+      "topic": "Recycling",
+      "file": "references/recycling.md",
+      "summary": "Open when about to remove, replace or rename a file in any project root, when restoring or checking a recycled file, or when checking that no route still names one.",
+      "keywords": ["recycle", "recycle.py", "recycle.sha256", "removed files", "no deletion", "task folder", "restore", "SHA-256", "custom_lint_recycle.py", "stale routes"]
+    },
+    {
+      "topic": "Session log copies",
+      "file": "references/session-log-copies.md",
+      "summary": "Open when copying the active Claude Code or Codex session log at the reconcile step before compaction, adding only its new lines, or reading a cited log line from a copy.",
+      "keywords": ["session log backup", "session-log-copy.py", "codex_sessions", "CLAUDE_CODE_SESSION_ID", "appended lines", "reconcile before compaction", "cleanupPeriodDays", "--copies"]
+    },
+    {
+      "topic": "Tool map standard",
+      "file": "references/tool-map.md",
+      "summary": "Open when adding or changing a tool, declaring its TOOL_MAP, or writing or checking the skill's or a project's tool map.",
+      "keywords": ["tool map", "tools.yaml", "TOOL_MAP", "tool_map.py", "custom_lint_tools.py", "context/TOOLS.yaml", "tools_root", "project tools"]
+    },
+    {
+      "topic": "Research",
+      "file": "references/topics-research.json",
+      "summary": "Open when researching talks, articles or studies to improve a project's context, or keeping studies, opinions, documentation and transcripts in the project's research store and naming its folders.",
+      "keywords": ["research", "self-improvement", "research store", "studies", "transcripts", "folder names"]
+    },
+    {
+      "topic": "Technical documentation",
+      "file": "references/technical-documentation/INDEX.md",
+      "summary": "Open when a project keeps outside documentation for its languages, libraries, tools or formats in `references/` or a related skill, and it needs fetching, organizing, routing or checking with the reference lints.",
+      "keywords": ["technical documentation", "references folder", "INDEX.md", "custom_lint_paths", "custom_lint_units", "custom_lint_routes", "custom_lint_catalog", "custom_lint_extraction", "custom_lint_wording", "skill-drafting", "name collisions", "100 lines"]
     }
   ]
 }

@@ -1,0 +1,1846 @@
+#!/usr/bin/env python3
+"""Write a project's vulnerability documents, one JSON call at a time.
+
+Usage:
+  vulnerabilities.py --project-root <home project> [--docs context] [--input <call.json>]   the call on stdin or in the file
+  vulnerabilities.py --schema                                                               every action's fields
+  vulnerabilities.py --self-test --work <folder>
+
+A vulnerability entry records a suspected weakness in a project's code for later review: what raised the concern, which
+files are involved and what remains to check. A call is one JSON object with an "action": create, add, update,
+frontmatter or adopt. The reply is one JSON object on stdout: {"ok": true, ...} with exit status 0, or {"ok": false,
+"error": <code>, "field": ..., "message": ..., "fix": ...} with exit status 1. A call the script refuses changes nothing
+except the hand edits it records first. The script does not list entries or run other checks: an agent reads the
+Markdown to see what is recorded, and custom_lint_vulnerabilities.py catches what gets past the script.
+
+Each entry's metadata starts with a CRC-32 of the rest of its line, and each document holds a CRC-32 of its whole text
+and a count of its entries. With these, each call first finds what was edited by hand since a script last wrote: an
+edited entry takes a manual edit as its source, a line added by hand waits for an adopt call, and the reply reports
+both.
+
+The home project's vulnerabilities live in <docs>/VULNERABILITIES.md. Another project is the root folder of its own
+repository, outside the home project or inside it, and every call names it by a path at or inside that folder. Its
+documents are named <Noun1>_<Noun2>_<Noun3>_VULNERABILITIES.md, from up to three nouns of the folder's name, and routed
+from VULNERABILITIES.md. Every entry is one line, its metadata first in an HTML comment and its prose after it. It names
+the related files of the project's codebase and cites the session log record that raised the concern, by its line and an
+exact excerpt that finds the record again. No document reaches 100 lines: when an add would bring one to 100, its
+entries break out by topic and subtopic into <name>_<topic>.md, <name>_<topic>_<sub>.md and deeper documents, each
+routed from its parent with a trigger sentence.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import hashlib
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+import zlib
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any, Callable, Iterator
+
+sys.dont_write_bytecode = True
+
+TOOL_MAP = {
+    "tags": ["design", "implementation", "runtime"],
+    "lint": "custom_lint_vulnerabilities",
+    "usage": "references/context_management/vulnerabilities.md",
+    "skill": "context-management-with-markdown",
+    "project": True,
+}
+
+HERE = Path(__file__).resolve().parent
+KIND = "VULNERABILITIES"
+LABEL = "vulnerabilities"
+DOCUMENT_TYPE = "vulnerabilities"
+TYPE_FIELD = "Document Type"
+COUNT = "vulnerabilities"
+MAX_LINES = 99
+PATH_LIMIT = 259
+NAME_LIMIT = 255
+LOCK_WAIT = 10.0
+LOCK_STALE = 120.0
+EXCERPT_LIMIT = 200
+STATUSES = ("open", "solved", "deferred")
+PRIORITIES = ("low", "medium", "high", "critical")
+META_KEYS = ("id", "path", "status", "priority", "date", "source", "topic", "subtopic", "codebase", "tests")
+UPDATABLE = ("status", "priority", "subtopic", "codebase", "tests", "text")
+WORD = re.compile(r"[a-z][a-z0-9]*")
+NOUN = re.compile(r"[A-Za-z][A-Za-z0-9]*")
+DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+ID = re.compile(r"[0-9a-f]{12}")
+ENTRY_HEAD = "- <!-- "
+ENTRY_TAIL = " --> "
+SECTIONS = ("## Projects", "## Topics", "## Entries")
+ROUTE = re.compile(r"^- \[(?P<label>[^\]]+)\]\((?P<target>[^)\s]+)\): (?P<trigger>.+)$")
+EM_DASH = chr(0x2014)
+ESCAPES = {"<": "\\u003c", ">": "\\u003e", EM_DASH: "\\u2014"}
+HASH = re.compile(r"[0-9a-f]{8}")
+HASH_HEAD = ENTRY_HEAD + '{"hash": "'
+MANUAL_EDIT = {"manual edit": {"time stamp": "research to discover"}}
+LOG_COPIES = Path("work") / "codex_sessions"   # the session log copies folder session-log-copy.py keeps, project-relative
+
+
+class Refusal(Exception):
+    """A call the script refuses: its reply names the error, the field and how to send the call again."""
+
+    def __init__(self, error: str, message: str, field: str | None = None, fix: str | None = None) -> None:
+        super().__init__(message)
+        self.error, self.message, self.field, self.fix = error, message, field, fix
+
+    def reply(self, action: Any) -> dict[str, Any]:
+        reply: dict[str, Any] = {"ok": False, "action": action, "error": self.error, "message": self.message}
+        if self.field is not None:
+            reply["field"] = self.field
+        if self.fix is not None:
+            reply["fix"] = self.fix
+        return reply
+
+
+# Nouns: a heuristic part-of-speech pass over a folder name, with no dependencies. Closed word classes end a phrase; the
+# last content word of a phrase is its head and counts as a noun; other words count as nouns unless their suffix or a
+# short list of common adjectives marks them as modifiers. Unknown words, such as product names, count as nouns.
+
+DETERMINERS = set("a an the this that these those my your our their its his her every each some any no all both either "
+                  "neither another such what which whose".split())
+PREPOSITIONS = set("about above across after against along among around as at before behind below beneath beside between "
+                   "beyond by despite down during except for from in inside into like near of off on onto out outside over "
+                   "past per since than through throughout till to toward towards under underneath until unto up upon via "
+                   "with within without".split())
+CONJUNCTIONS = set("and or but nor so yet if because although though while whereas unless whether".split())
+PRONOUNS = set("i me you he him she it we us they them myself yourself itself ourselves themselves who whom".split())
+AUXILIARIES = set("am is are was were be been being have has had do does did can could shall should will would may might "
+                  "must not".split())
+ADVERBS = set("very too also just only even still already almost always never often again here there now then soon "
+              "quite rather really".split())
+CLOSED = DETERMINERS | PREPOSITIONS | CONJUNCTIONS | PRONOUNS | AUXILIARIES | ADVERBS
+ADJECTIVES = set("new old modern young big small large little great good bad best better worst high low long short full "
+                 "empty open free basic simple easy hard fast quick slow smart safe secure main major minor general common "
+                 "special generic custom local global public private internal external legacy dynamic static visual "
+                 "digital virtual mobile native live real raw deep wide final early late next last first second third "
+                 "primary secondary temporary necessary ordinary arbitrary elementary preliminary auxiliary various "
+                 "proper certain likely ready busy clean clear dark light hot cold warm cool rich poor true false whole "
+                 "same different other own original official critical".split())
+AL_NOUNS = set("terminal portal manual journal signal tutorial credential material capital hospital animal interval festival "
+               "proposal approval rental arrival trial total metal crystal pedal petal channel panel model level label "
+               "tunnel hotel novel vessel kernel pixel".split())
+IC_NOUNS = set("music logic topic graphic traffic clinic comic mechanic magic tactic panic rubric metric fabric plastic "
+               "relic critic epic".split())
+IVE_NOUNS = set("archive directive executive initiative objective perspective detective alternative narrative motive "
+                "incentive explosive adhesive drive hive olive".split())
+ABLE_NOUNS = set("table cable variable vegetable timetable deliverable fable".split())
+LY_NOUNS = set("family supply assembly anomaly rally reply ally belly jelly bully lily".split())
+NOUN_SUFFIXES = ("tion", "sion", "ment", "ness", "ity", "ance", "ence", "ship", "ism", "ist", "ure", "age", "ery", "dom",
+                 "hood", "ing", "er", "or", "ee", "ics", "ogy", "ware", "ary")
+ADJECTIVE_SUFFIXES = ("ous", "ful", "less", "ive", "able", "ible", "ical", "ial", "ic", "ish", "al")
+VERB_SUFFIXES = ("ize", "ise", "ify")
+
+
+def name_tokens(name: str) -> list[str]:
+    """Split a folder name on separators and camel case into lowercase words and numbers."""
+    tokens: list[str] = []
+    for part in re.split(r"[^A-Za-z0-9]+", name):
+        tokens += [token.lower() for token in re.findall(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+", part)]
+    return tokens
+
+
+def word_class(word: str, head: bool) -> str:
+    """Classify one content word as noun or modifier, the phrase head counting as a noun unless it is plainly not."""
+    match word:
+        case _ if word.endswith("ly") and len(word) > 4 and word not in LY_NOUNS:
+            return "adverb"
+        case _ if word.endswith("ed") and len(word) > 4:
+            return "participle"
+        case _ if word.endswith(VERB_SUFFIXES) and len(word) > 5:
+            return "verb"
+        case _ if head:
+            return "noun"
+        case _ if word in ADJECTIVES:
+            return "adjective"
+        case _ if word in AL_NOUNS | IC_NOUNS | IVE_NOUNS | ABLE_NOUNS:
+            return "noun"
+        case _ if word.endswith(NOUN_SUFFIXES) and len(word) > 4:
+            return "noun"
+        case _ if word.endswith(ADJECTIVE_SUFFIXES) and len(word) > 4:
+            return "adjective"
+        case _:
+            return "noun"
+
+
+def folder_nouns(name: str) -> list[str]:
+    """Up to the first three nouns of a folder name, title case, in their order; [] when it has none."""
+    phrases: list[list[str]] = [[]]
+    for token in name_tokens(name):
+        if token.isdigit() or token in CLOSED:
+            phrases.append([])
+        else:
+            phrases[-1].append(token)
+    nouns = []
+    for phrase in phrases:
+        for index, word in enumerate(phrase):
+            if word_class(word, head=index == len(phrase) - 1) == "noun":
+                nouns.append(word[0].upper() + word[1:])
+    return nouns[:3]
+
+
+# Paths: every path a call gives is read the same way, so a subfolder, a junction or another spelling of a project's
+# folder always finds that project.
+
+def env_value(name: str, field: str) -> str:
+    value = os.environ.get(name)
+    if not value:
+        raise Refusal("unknown_variable", f"{field} names ${name}, which is not set", field,
+                      "give the path as an absolute path or with a variable that is set")
+    return value
+
+
+def expand_text(value: str, field: str) -> Path:
+    """A path with $NAME, ${NAME}, $env:NAME, %NAME% and ~ expanded."""
+    text = re.sub(r"\$env:([A-Za-z_]\w*)", lambda match: env_value(match[1], field), value.strip())
+    text = re.sub(r"\$\{([A-Za-z_]\w*)\}", lambda match: env_value(match[1], field), text)
+    text = re.sub(r"\$([A-Za-z_]\w*)", lambda match: env_value(match[1], field), text)
+    text = re.sub(r"%([A-Za-z_]\w*)%", lambda match: env_value(match[1], field), text)
+    return Path(os.path.expanduser(text))
+
+
+def expand(value: Any, home: Path, field: str = "path") -> Path:
+    """A path value as an existing folder: variables expanded, relative paths read against home, links resolved."""
+    if not isinstance(value, str) or not value.strip() or "\n" in value:
+        raise Refusal("invalid_value", f"{field} must be a folder path on one line", field)
+    path = expand_text(value, field)
+    if not path.is_absolute():
+        path = home / path
+    real = Path(os.path.realpath(path))
+    if not real.exists():
+        raise Refusal("path_missing", f"{value} does not exist", field, "give an existing folder")
+    if not real.is_dir():
+        raise Refusal("path_not_folder", f"{value} is a file", field, "give the folder that holds the project")
+    return real
+
+
+def same(first: Path, second: Path) -> bool:
+    return os.path.normcase(str(first)) == os.path.normcase(str(second))
+
+
+def inside(child: Path, parent: Path) -> bool:
+    try:
+        return os.path.normcase(os.path.commonpath([str(child), str(parent)])) == os.path.normcase(str(parent))
+    except ValueError:
+        return False
+
+
+def portable(real: Path, home: Path) -> str:
+    """How a folder is written in documents: relative to home with forward slashes, '.' for home itself, or absolute
+    when the folder is on another drive."""
+    try:
+        relative = os.path.relpath(real, home).replace(os.sep, "/")
+    except ValueError:
+        return real.as_posix()
+    return relative
+
+
+def repository_root(folder: Path, home: Path) -> Path | None:
+    """The nearest folder at or above this one that holds a .git entry, short of the folders that hold the home project,
+    whose repository is the home project's own; checking for the entry runs no Git command."""
+    for candidate in [folder, *folder.parents]:
+        if inside(home, candidate) and not same(candidate, folder):
+            return None
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+# Documents: frontmatter keys, script-managed sections and entry lines, edited in place so text a model improved by
+# hand, such as a trigger sentence, stays as it is.
+
+@dataclass
+class Doc:
+    path: Path
+    lines: list[str]
+    changed: bool = False
+    text: str = ""
+
+    @property
+    def name(self) -> str:
+        return self.path.name
+
+
+def read_doc(path: Path) -> Doc:
+    text = path.read_bytes().decode("utf-8")
+    if "\r" in text:
+        raise Refusal("document_line_endings", f"{path.name} has carriage returns", fix="convert it to LF line endings")
+    return Doc(path, text.splitlines(), text=text)
+
+
+def frontmatter_end(lines: list[str]) -> int | None:
+    if lines and lines[0] == "---":
+        for index in range(1, len(lines)):
+            if lines[index] == "---":
+                return index
+    return None
+
+
+def get_field(doc: Doc, key: str) -> str | None:
+    end = frontmatter_end(doc.lines)
+    for line in doc.lines[1:end] if end else []:
+        if line.startswith(key + ": "):
+            raw = line[len(key) + 2:]
+            try:
+                value = json.loads(raw) if raw.startswith('"') else raw
+            except ValueError:
+                return None
+            return value if isinstance(value, str) else None
+    return None
+
+
+def has_field(doc: Doc, key: str) -> bool:
+    end = frontmatter_end(doc.lines)
+    return any(line.startswith(key + ":") for line in doc.lines[1:end]) if end else False
+
+
+def set_field(doc: Doc, key: str, value: str) -> None:
+    end = frontmatter_end(doc.lines)
+    rendered = f"{key}: {json.dumps(value, ensure_ascii=False)}"
+    if end is None:
+        doc.lines[0:0] = ["---", rendered, "---", ""]
+    else:
+        for index in range(1, end):
+            if doc.lines[index].startswith(key + ": "):
+                doc.lines[index] = rendered
+                break
+        else:
+            doc.lines.insert(end, rendered)
+    doc.changed = True
+
+
+def section_bounds(lines: list[str], heading: str) -> tuple[int, int] | None:
+    starts = [index for index, line in enumerate(lines) if line == heading]
+    if not starts:
+        return None
+    start = starts[0]
+    end = next((index for index in range(start + 1, len(lines)) if lines[index].startswith("## ")), len(lines))
+    return start, end
+
+
+def section_items(doc: Doc, heading: str) -> list[int]:
+    bounds = section_bounds(doc.lines, heading)
+    if bounds is None:
+        return []
+    return [index for index in range(bounds[0] + 1, bounds[1]) if doc.lines[index].startswith("- ")]
+
+
+def append_item(doc: Doc, heading: str, line: str) -> None:
+    """Add a list item at the end of a managed section, creating the section in its place when missing."""
+    lines = doc.lines
+    bounds = section_bounds(lines, heading)
+    if bounds is None:
+        later = [section_bounds(lines, other) for other in SECTIONS[SECTIONS.index(heading) + 1:]]
+        position = min((bound[0] for bound in later if bound), default=len(lines))
+        block = [heading, "", line, ""] if position < len(lines) else [heading, "", line]
+        if position > 0 and lines[position - 1] != "":
+            block.insert(0, "")
+        lines[position:position] = block
+    else:
+        items = section_items(doc, heading)
+        position = items[-1] + 1 if items else bounds[0] + 2
+        if not items and (bounds[0] + 1 >= len(lines) or lines[bounds[0] + 1] != ""):
+            lines.insert(bounds[0] + 1, "")
+        lines.insert(position, line)
+    doc.changed = True
+
+
+def drop_empty_section(doc: Doc, heading: str) -> None:
+    bounds = section_bounds(doc.lines, heading)
+    if bounds is None or section_items(doc, heading):
+        return
+    start, end = bounds
+    del doc.lines[start:end]
+    while 0 < start < len(doc.lines) and doc.lines[start - 1] == "" and doc.lines[start] == "":
+        del doc.lines[start]
+    while doc.lines and doc.lines[-1] == "":
+        doc.lines.pop()
+    doc.changed = True
+
+
+def entry_line(meta: dict[str, Any], text: str) -> str:
+    """One entry: its metadata as JSON in an HTML comment, then its prose. JSON holds < and > only inside strings, so
+    escaping them there keeps the comment closed at the first -->, whatever the values and the prose contain. The
+    metadata opens with the hash of the rest of the line, so any later change to the line shows."""
+    raw = json.dumps({key: value for key, value in meta.items() if key != "hash"}, ensure_ascii=False,
+                     separators=(", ", ": "))
+    for character, escape in ESCAPES.items():
+        raw = raw.replace(character, escape)
+    line = ENTRY_HEAD + raw + ENTRY_TAIL + text
+    return HASH_HEAD + crc(line) + '", ' + line[len(ENTRY_HEAD) + 1:]
+
+
+# Hashes: a CRC-32 of each entry's line without its hash, and of each document's text without its hash line, written
+# with every script write beside the document's count of entries. A hash that no longer matches shows a hand edit.
+
+def crc(text: str) -> str:
+    return f"{zlib.crc32(text.encode('utf-8')):08x}"
+
+
+def split_hash(line: str) -> tuple[str | None, str]:
+    """An entry line's hash and the line without it, or None and the line when no hash opens its metadata."""
+    if line.startswith(HASH_HEAD):
+        value, rest = line[len(HASH_HEAD):len(HASH_HEAD) + 8], line[len(HASH_HEAD) + 8:]
+        if HASH.fullmatch(value) and rest.startswith('", '):
+            return value, ENTRY_HEAD + "{" + rest[3:]
+    return None, line
+
+
+def entry_edited(line: str) -> bool:
+    recorded, bare = split_hash(line)
+    return recorded != crc(bare)
+
+
+def is_entry(line: str) -> bool:
+    """An entry line, well formed or not; a list item under ## Entries without one was added by hand."""
+    return line.startswith(ENTRY_HEAD.rstrip())
+
+
+def doc_hash(text: str) -> str:
+    """The hash of a document's whole text without its hash line."""
+    lines = text.split("\n")
+    end = frontmatter_end(lines)
+    return crc("\n".join(line for index, line in enumerate(lines)
+                         if not (end and 0 < index < end and line.startswith("hash: "))))
+
+
+def entry_count(doc: Doc) -> int:
+    return sum(1 for index in section_items(doc, "## Entries") if is_entry(doc.lines[index]))
+
+
+def recorded_count(doc: Doc) -> int | None:
+    end = frontmatter_end(doc.lines)
+    for line in doc.lines[1:end] if end else []:
+        if line.startswith(COUNT + ": "):
+            value = line[len(COUNT) + 2:]
+            return int(value) if value.isdigit() else None
+    return None
+
+
+def finish_document(doc: Doc, stamp: str) -> str:
+    """The text a script writes: last_modified and the count of entries refreshed, then the hash of the rest of the
+    text as the first frontmatter field, as it is first in each entry's metadata."""
+    set_field(doc, "last_modified", stamp)
+    set_field(doc, COUNT, entry_count(doc))
+    end = frontmatter_end(doc.lines)
+    doc.lines[1:end] = [line for line in doc.lines[1:end] if not line.startswith("hash: ")]
+    doc.lines.insert(1, "hash: " + json.dumps(doc_hash("\n".join(doc.lines) + "\n")))
+    doc.text = "\n".join(doc.lines) + "\n"
+    return doc.text
+
+
+def hash_problems(doc: Doc) -> list[tuple[str, int, str]]:
+    """What a hand edit left for the next call to record, as (code, line, detail) findings for the lint."""
+    found = []
+    recorded = get_field(doc, "hash")
+    if recorded is None:
+        found.append(("edited", 1, "no hash; the next call records one"))
+    elif recorded != doc_hash(doc.text):
+        found.append(("edited", 1, "edited by hand since a script last wrote it; the next call records it"))
+    count, held = recorded_count(doc), entry_count(doc)
+    if count != held:
+        found.append(("count", 1, f"{COUNT} is {'missing' if count is None else count}; the document holds {held}"))
+    for index in section_items(doc, "## Entries"):
+        line = doc.lines[index]
+        if not is_entry(line):
+            found.append(("unrecorded", index + 1, "added by hand; record it with an adopt call"))
+        elif recorded is not None and entry_edited(line):
+            found.append(("edited", index + 1, "edited by hand; the next call records it as a manual edit"))
+    return found
+
+
+def parse_entry(line: str, where: str) -> tuple[dict[str, Any], str]:
+    line = split_hash(line)[1]
+    if not line.startswith(ENTRY_HEAD) or ENTRY_TAIL not in line:
+        raise Refusal("malformed_entry", f"{where} is not an entry line", fix="repair the line by hand; see the manual")
+    raw, text = line[len(ENTRY_HEAD):].split(ENTRY_TAIL, 1)
+    try:
+        meta = json.loads(raw)
+    except ValueError as exc:
+        raise Refusal("malformed_entry", f"{where} has metadata that is not JSON: {exc}",
+                      fix="repair the line by hand; see the manual") from exc
+    if not isinstance(meta, dict) or tuple(meta) != META_KEYS:
+        raise Refusal("malformed_entry", f"{where} metadata must hold {', '.join(META_KEYS)} in that order",
+                      fix="repair the line by hand; see the manual")
+    return meta, text
+
+
+def entries(doc: Doc) -> Iterator[tuple[int, dict[str, Any], str]]:
+    """Every entry, leaving a line added by hand for an adopt call."""
+    for index in section_items(doc, "## Entries"):
+        if is_entry(doc.lines[index]):
+            meta, text = parse_entry(doc.lines[index], f"{doc.name} line {index + 1}")
+            yield index, meta, text
+
+
+# Document names: a project's documents in the docs folder, named
+# <prefix>_VULNERABILITIES[_<topic>[_<subtopic>...]].md.
+
+def doc_name(prefix: str, chain: list[str]) -> str:
+    return "_".join([*([prefix] if prefix else []), KIND, *chain]) + ".md"
+
+
+def parse_name(name: str) -> tuple[str, list[str]] | None:
+    """The project prefix and topic chain a document name encodes, or None when it is not a valid name."""
+    if not name.endswith(".md"):
+        return None
+    tokens = name[:-3].split("_")
+    if KIND not in tokens:
+        return None
+    index = tokens.index(KIND)
+    prefix, chain = tokens[:index], tokens[index + 1:]
+    if not all(NOUN.fullmatch(token) and token[0].isupper() for token in prefix) or len(prefix) > 3:
+        return None
+    if not all(WORD.fullmatch(token) for token in chain):
+        return None
+    return "_".join(prefix), chain
+
+
+def place(chain: list[str], prefix: str = "") -> dict[str, str]:
+    """The fields naming where a document sits, in frontmatter order: its Document Type, then project for a project's
+    document, topic for a topic document and subtopic below the topic, each left out where it does not apply."""
+    values = {TYPE_FIELD: DOCUMENT_TYPE, "project": prefix.replace("_", " ").lower(),
+              "topic": chain[0] if chain else "", "subtopic": " ".join(chain[1:])}
+    return {key: value for key, value in values.items() if value}
+
+
+def place_lines(chain: list[str], prefix: str = "") -> list[str]:
+    return [f"{key}: {json.dumps(value)}" for key, value in place(chain, prefix).items()]
+
+
+def place_problems(doc: Doc, chain: list[str], prefix: str = "") -> list[str]:
+    """Each field naming the document's place that differs from what its name gives, or that does not apply to it."""
+    expected, found = place(chain, prefix), []
+    for key in (TYPE_FIELD, "project", "topic", "subtopic"):
+        if key in expected and get_field(doc, key) != expected[key]:
+            found.append(f"{key} must be {expected[key]!r}, found {get_field(doc, key)!r}")
+        elif key not in expected and has_field(doc, key):
+            found.append(f"{key} does not apply to this document; remove it")
+    return found
+
+
+@dataclass
+class Project:
+    prefix: str
+    real: Path
+    portable: str
+    words: str
+
+
+def home_words(home: Path) -> str:
+    return " ".join(folder_nouns(home.name)) or home.name
+
+
+class Workspace:
+    def __init__(self, home: Path, docs: Path) -> None:
+        self.home, self.docs = home, docs
+        self.cache: dict[str, Doc] = {}
+
+    def doc(self, name: str) -> Doc | None:
+        if name not in self.cache:
+            path = self.docs / name
+            if not path.is_file():
+                return None
+            self.cache[name] = read_doc(path)
+        return self.cache[name]
+
+    def new_doc(self, name: str, lines: list[str]) -> Doc:
+        path = self.docs / name
+        if len(str(path)) > PATH_LIMIT or len(name) > NAME_LIMIT:
+            raise Refusal("path_limit", f"{name} would pass the file system's path limit of {PATH_LIMIT} characters",
+                          fix="stop and work out a new structure with the owner, suggesting more main topics and "
+                              "first subtopics; see the manual")
+        doc = Doc(path, lines, changed=True)
+        self.cache[name] = doc
+        return doc
+
+    def home_name(self) -> str:
+        return self.relative_path(self.docs / doc_name("", []))
+
+    def home_project(self) -> Project | None:
+        if self.doc(doc_name("", [])) is None:
+            return None
+        return Project("", self.home, ".", home_words(self.home))
+
+    def projects(self) -> list[Project]:
+        found = [project for project in [self.home_project()] if project]
+        for path in sorted(self.docs.glob(f"*_{KIND}.md")) if self.docs.is_dir() else []:
+            parsed = parse_name(path.name)
+            if parsed is None or parsed[1] or not parsed[0]:
+                continue
+            doc = self.doc(path.name)
+            value = get_field(doc, "path") if doc else None
+            if not value:
+                raise Refusal("malformed_document", f"{path.name} has no path in its frontmatter",
+                              fix="restore the path field by hand; see the manual")
+            real = expand(value, self.home, f"{path.name} path")
+            found.append(Project(parsed[0], real, value, parsed[0].replace("_", " ")))
+        return found
+
+    def resolve(self, value: Any) -> Project:
+        """The project a path belongs to: the deepest known project folder at or above it."""
+        real = expand(value, self.home)
+        owners = [project for project in self.projects() if inside(real, project.real)]
+        if not owners:
+            raise Refusal("unknown_project", f"{value} belongs to no project with {LABEL} documents", "path",
+                          "create the project's document first: {\"action\": \"create\", \"path\": <project folder>}")
+        return max(owners, key=lambda project: len(str(project.real)))
+
+    def tree(self, project: Project) -> dict[str, Doc]:
+        names = [path.name for path in self.docs.glob("*.md")] + list(self.cache)
+        tree = {}
+        for name in dict.fromkeys(names):
+            parsed = parse_name(name)
+            if parsed and parsed[0] == project.prefix:
+                doc = self.doc(name)
+                if doc is not None:
+                    tree[name] = doc
+        return tree
+
+    def write(self) -> list[str]:
+        """Stage every changed document beside its target, then swap them all in, so a failure while staging leaves
+        every document as it was."""
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        changed = [doc for doc in self.cache.values() if doc.changed]
+        staged = []
+        try:
+            for doc in changed:
+                text = finish_document(doc, stamp)
+                if "\r" in text or EM_DASH in text:
+                    raise Refusal("document_text", f"{doc.name} would hold a carriage return or an em dash",
+                                  fix="repair the document by hand; see the manual")
+                temporary = doc.path.with_name(doc.path.name + ".writing")
+                temporary.write_bytes(text.encode("utf-8"))
+                staged.append((temporary, doc.path))
+        except BaseException:
+            for temporary, _ in staged:
+                with contextlib.suppress(OSError):
+                    temporary.unlink()
+            raise
+        for temporary, target in staged:
+            os.replace(temporary, target)
+        return [doc.name for doc in changed]
+
+    def relative_path(self, path: Path) -> str:
+        return portable(path, self.home)
+
+    def relative(self, doc: Doc) -> str:
+        return self.relative_path(doc.path)
+
+
+def trigger(project: Project, chain: list[str]) -> str:
+    return "Open when working on " + " ".join([project.words, *chain]) + " vulnerabilities."
+
+
+def new_document(workspace: Workspace, project: Project, chain: list[str]) -> Doc:
+    name = doc_name(project.prefix, chain)
+    title = f"# {project.words} {LABEL}" + (f": {' '.join(chain)}" if chain else "")
+    lines = ["---", *place_lines(chain, project.prefix), f"description: {json.dumps(trigger(project, chain))}",
+             f"path: {json.dumps(project.portable)}", "---", "", title]
+    return workspace.new_doc(name, lines)
+
+
+# Fields: every field is required, unknown fields are refused, and text is one line without characters the entry
+# format or the project's text rules forbid. The same checks serve the calls and custom_lint_vulnerabilities.py.
+
+SCHEMA = {
+    "create": {"action": "create", "path": "the project's folder; '.' or the home folder for the home VULNERABILITIES.md",
+               "nouns": "only when a reply asks for it: 1 to 3 words naming the project"},
+    "add": {"action": "add", "path": "a folder in the project", "status": list(STATUSES), "priority": list(PRIORITIES),
+            "date": "YYYY-MM-DD, the local date of the cited record, or the day a skill default is written",
+            "source": [{"log": "the session log's absolute path, or one starting with an environment variable or ~",
+                        "line": "the line of the record that raised the concern, counting from 1",
+                        "words": f"an exact excerpt of that record's text, one line of at most {EXCERPT_LIMIT} characters"},
+                       {"path": "the skill's defaults file's absolute path, or one starting with an environment "
+                                "variable or ~", "line": "the line the default is written on, counting from 1",
+                        "words": "the line's first six words exactly as written, or all of a shorter line"}],
+            "topic": "one lowercase word, always given",
+            "subtopic": ["lowercase words, one per level; [] only while no other entry has this topic"],
+            "codebase": ["the related files, relative to the project folder with forward slashes; [] when none"],
+            "tests": ["commands of one line each that reproduce or check it, or none"], "text": "the entry prose, one line"},
+    "update": {"action": "update", "path": "a folder in the project", "id": "the entry's id of 12 characters",
+               "set": {"status": list(STATUSES), "priority": list(PRIORITIES), "codebase": ["the related files"],
+                       "subtopic": ["the new subtopic levels; the entry moves to the deepest document of its topics"],
+                       "tests": ["commands of one line each"],
+                       "text": "the new prose; give one or more of these six, the rest stay as recorded"}},
+    "frontmatter": {"action": "frontmatter", "path": "a folder in the project",
+                    "topic": "the document's topic, or null for the project's main document",
+                    "subtopic": ["the document's subtopics, [] for a topic document"],
+                    "description": "the trigger sentence, starting with Open and ending with a period"},
+}
+
+
+def require(call: dict[str, Any], required: tuple[str, ...], optional: tuple[str, ...] = ()) -> None:
+    unknown = sorted(set(call) - set(required) - set(optional))
+    if unknown:
+        raise Refusal("unknown_field", f"unknown field {unknown[0]}", unknown[0], f"use only {', '.join(required)}")
+    missing = [field for field in required if field not in call]
+    if missing:
+        raise Refusal("missing_field", f"missing field {missing[0]}", missing[0], f"give every one of {', '.join(required)}")
+
+
+def one_line(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
+        raise Refusal("invalid_value", f"{field} must be nonempty text without surrounding spaces", field)
+    if "\n" in value or "\r" in value:
+        raise Refusal("invalid_value", f"{field} must be one line", field)
+    if EM_DASH in value:
+        raise Refusal("invalid_value", f"{field} has an em dash, which the project's text rules forbid", field,
+                      "use a comma, colon, semicolon or parentheses instead")
+    return value
+
+
+def word(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not WORD.fullmatch(value):
+        raise Refusal("invalid_value", f"{field} must be one lowercase word of letters and digits, starting with a letter",
+                      field, "no spaces, hyphens or underscores; one word per level")
+    return value
+
+
+def subtopics(value: Any, field: str = "subtopic") -> list[str]:
+    """Subtopic levels: [] while no other entry of the tree has the same topic, which topic_shared checks."""
+    if not isinstance(value, list):
+        raise Refusal("invalid_value", f"{field} must be a list of words, one per level, [] for none", field)
+    return [word(item, f"{field}[{n}]") for n, item in enumerate(value)]
+
+
+def tests_of(value: Any, field: str = "tests") -> list[str]:
+    if not isinstance(value, list):
+        raise Refusal("invalid_value", f"{field} must be a list of commands of one line each, [] when there are none", field)
+    return [one_line(item, f"{field}[{n}]") for n, item in enumerate(value)]
+
+
+def choice(value: Any, options: tuple[str, ...], field: str) -> str:
+    if value not in options:
+        raise Refusal("invalid_value", f"{field} must be one of {', '.join(options)}", field)
+    return value
+
+
+def calendar_date(value: Any, field: str = "date") -> str:
+    try:
+        if not isinstance(value, str) or not DATE.fullmatch(value):
+            raise ValueError
+        dt.date.fromisoformat(value)
+    except ValueError:
+        raise Refusal("invalid_value", f"{field} must be a calendar date written YYYY-MM-DD", field) from None
+    return value
+
+
+def identifier_of(value: Any, field: str = "id") -> str:
+    if not isinstance(value, str) or not ID.fullmatch(value):
+        raise Refusal("invalid_value", f"{field} must be the entry's 12 lowercase hexadecimal characters", field)
+    return value
+
+
+def source_shape(value: Any, field: str = "source") -> str:
+    """Which of the three sources a value is, once its fields check out: "session" for the session log line it came
+    from, "default" for the line of a skill's defaults file it was written from, "manual" for a hand edit a call found."""
+    keys = sorted(value) if isinstance(value, dict) else None
+    if keys == ["manual edit"]:
+        if value["manual edit"] != MANUAL_EDIT["manual edit"]:
+            raise Refusal("invalid_value", f'{field}["manual edit"] must be {json.dumps(MANUAL_EDIT["manual edit"])}',
+                          f"{field}.manual edit")
+        return "manual"
+    if keys not in (["line", "log", "words"], ["line", "path", "words"]):
+        raise Refusal("invalid_value", f"{field} must hold exactly log, line and words; path, line and words for a skill "
+                      'default; or "manual edit" for a hand edit', field)
+    place = "log" if "log" in value else "path"
+    if type(value["line"]) is not int or value["line"] < 1:
+        raise Refusal("invalid_value", f"{field}.line must be a positive integer", f"{field}.line")
+    words = value["words"]
+    if not isinstance(words, str) or not words.strip() or words != words.strip() or "\n" in words or "\r" in words \
+            or len(words) > EXCERPT_LIMIT:
+        raise Refusal("invalid_value", f"{field}.words must be an exact excerpt of one line of the record, without "
+                      f"surrounding spaces, of at most {EXCERPT_LIMIT} characters", f"{field}.words")
+    if not isinstance(value[place], str) or not value[place].strip() or "\n" in value[place]:
+        what = "the session log's path" if place == "log" else "the defaults file's path"
+        raise Refusal("invalid_value", f"{field}.{place} must be {what}", f"{field}.{place}")
+    return "session" if place == "log" else "default"
+
+
+def codebase_shape(value: Any, field: str = "codebase") -> list[str]:
+    """The related files as written: paths relative to the project folder, with forward slashes, each named once."""
+    if not isinstance(value, list):
+        raise Refusal("invalid_value", f"{field} must be a list of the related files, [] when no file is implicated", field)
+    seen = set()
+    for n, item in enumerate(value):
+        name = f"{field}[{n}]"
+        one_line(item, name)
+        if "\\" in item or item.startswith("/") or re.match(r"[A-Za-z]:", item) or \
+                any(part in ("", ".", "..") for part in item.split("/")):
+            raise Refusal("invalid_value", f"{name} must be a path relative to the project folder, with forward slashes",
+                          name, "write it like src/module.py, without .., a drive or a leading slash")
+        key = os.path.normcase(item)
+        if key in seen:
+            raise Refusal("invalid_value", f"{name} repeats {item}", name, "name each file once")
+        seen.add(key)
+    return value
+
+
+def missing_files(files: list[str], project: Path) -> list[tuple[int, str]]:
+    problems = []
+    for n, item in enumerate(files):
+        real = Path(os.path.realpath(project / item))
+        if not inside(real, project):
+            problems.append((n, f"{item} leads outside the project folder"))
+        elif not real.is_file():
+            problems.append((n, f"{item} is not a file in the project folder"))
+    return problems
+
+
+def codebase_of(value: Any, project: Path, field: str = "codebase") -> list[str]:
+    files = codebase_shape(value, field)
+    for n, problem in missing_files(files, project):
+        raise Refusal("codebase_missing", problem, f"{field}[{n}]", "name files that exist in the project folder")
+    return files
+
+
+def live_problems(meta: dict[str, Any], project: Path) -> list[str]:
+    """What an entry's related files say against the project folder now: a file moved or removed since."""
+    files = meta.get("codebase")
+    if not isinstance(files, list) or not all(isinstance(item, str) for item in files):
+        return []
+    return [problem for _, problem in missing_files(files, project)]
+
+
+VALIDATORS: dict[str, Callable[[Any, str], Any]] = {
+    "id": identifier_of,
+    "path": lambda value, field: one_line(value, field),
+    "status": lambda value, field: choice(value, STATUSES, field),
+    "priority": lambda value, field: choice(value, PRIORITIES, field),
+    "date": calendar_date,
+    "source": source_shape,
+    "topic": word,
+    "subtopic": subtopics,
+    "codebase": codebase_shape,
+    "tests": tests_of,
+}
+
+
+def meta_problems(meta: dict[str, Any], text: str) -> list[str]:
+    """What is wrong with an entry's recorded values, by the same checks a call's values pass."""
+    problems = []
+    for key, check in VALIDATORS.items():
+        try:
+            check(meta[key], key)
+        except Refusal as refusal:
+            problems.append(refusal.message)
+    try:
+        one_line(text, "text")
+    except Refusal as refusal:
+        problems.append(refusal.message)
+    if isinstance(meta.get("source"), dict) and isinstance(meta["source"].get("log"), str):
+        log = meta["source"]["log"]
+        absolute = PurePosixPath(log).is_absolute() or PureWindowsPath(log).is_absolute()
+        if not absolute or not log.lower().endswith(".jsonl"):
+            problems.append("source.log must be an absolute path to a .jsonl session log")
+    if isinstance(meta.get("source"), dict) and isinstance(meta["source"].get("path"), str):
+        path = meta["source"]["path"]
+        if not (PurePosixPath(path).is_absolute() or PureWindowsPath(path).is_absolute()):
+            problems.append("source.path must be an absolute path to the defaults file")
+    return problems
+
+
+# Skill defaults and manual edits: two sources every document kind shares. An entry written from a skill's defaults
+# file cites that file's path, the line and that line's first six words. An entry a call found edited by hand cites
+# the manual edit, whose time stamp waits for research; only the script writes one, when it records the edit or adopts
+# a line added by hand, so a call that gives one is refused.
+
+ADOPTING = False
+
+
+def opening(text: str, words: int = 6) -> str:
+    """A line's first six words exactly as written, or all of a shorter line."""
+    first = text.lstrip()
+    runs = list(re.finditer(r"\S+", first))
+    return first[: runs[min(words, len(runs)) - 1].end()] if runs else ""
+
+
+def check_default(source: dict[str, Any]) -> dict[str, Any]:
+    path = expand_text(source["path"], "source.path")
+    if not path.is_absolute():
+        raise Refusal("invalid_value", "source.path must be an absolute path to the defaults file", "source.path")
+    if not path.is_file():
+        raise Refusal("source_missing", f"{source['path']} does not exist", "source.path",
+                      "cite the skill's defaults file on disk")
+    lines = path.read_text(encoding="utf-8").split("\n")
+    line = source["line"]
+    if line > len(lines) or not lines[line - 1].strip():
+        raise Refusal("source_line", f"line {line} of {path.name} holds no default", "source.line",
+                      "cite the line the default is written on")
+    expected = opening(lines[line - 1])
+    if source["words"] != expected:
+        raise Refusal("source_words", f"line {line} of {path.name} opens with {expected!r}", "source.words",
+                      f"use words {json.dumps(expected, ensure_ascii=False)}")
+    return {"path": Path(os.path.realpath(path)).as_posix(), "line": line, "words": source["words"]}
+
+
+def check_shared(source: Any, kind: str, by_hand: bool) -> dict[str, Any] | None:
+    """The recorded form of a skill default or a manual edit, or None for a session source, which each kind checks."""
+    if kind == "manual":
+        if not (by_hand or ADOPTING):
+            raise Refusal("source_manual", "a manual edit is recorded by the script when it finds a hand edit, never "
+                          "given in a call", "source", "give the session record or the skill default it comes from")
+        return json.loads(json.dumps(MANUAL_EDIT))
+    if kind == "default":
+        return check_default(source)
+    return None
+
+
+# Sources: an entry's source is the session log record that raised the concern, such as a tool's output, the
+# assistant's text or an owner's message: its log, its line and an exact excerpt of its text, which finds the record
+# again if the line number ever changes.
+
+def log_path(value: str) -> Path:
+    path = expand_text(value, "source.log")
+    if not path.is_absolute() or path.suffix.lower() != ".jsonl":
+        raise Refusal("invalid_value", "source.log must be an absolute path to a .jsonl session log", "source.log")
+    if not path.is_file():
+        raise Refusal("source_missing", f"{value} does not exist", "source.log", "cite a session log on disk")
+    return Path(os.path.realpath(path))
+
+
+def record_texts(record: Any) -> list[str]:
+    """Every string value in a decoded log record, which holds its text wherever the harness put it."""
+    found, stack = [], [record]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            found.append(item)
+        elif isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return found
+
+
+def holds(record: Any, words: str) -> bool:
+    return any(words in text for text in record_texts(record))
+
+
+def record_at(path: Path, line: int) -> dict[str, Any] | None:
+    with path.open("rb") as handle:
+        for number, raw in enumerate(handle, 1):
+            if number == line:
+                try:
+                    record = json.loads(raw)
+                except ValueError:
+                    return None
+                return record if isinstance(record, dict) else None
+    return None
+
+
+def excerpt_lines(path: Path, words: str, limit: int = 3) -> list[int]:
+    """The first lines whose record holds the excerpt, which locate a record whose line number changed."""
+    probe = max(re.findall(r"[A-Za-z0-9 ]+", words), key=len, default="").strip().encode("utf-8")
+    found = []
+    with path.open("rb") as handle:
+        for number, raw in enumerate(handle, 1):
+            if len(probe) >= 4 and probe not in raw:
+                continue
+            try:
+                record = json.loads(raw)
+            except ValueError:
+                continue
+            if holds(record, words):
+                found.append(number)
+                if len(found) == limit:
+                    break
+    return found
+
+
+def check_source(source: Any, date: str, by_hand: bool = False, copies: Path | None = None) -> dict[str, Any]:
+    """The source as it is recorded, once checked against what it cites; by_hand accepts a manual edit, for the lint.
+    copies, for the lint, is the session log copies folder: when the live log no longer holds the cited record at its
+    line, because the log was rewritten after the source cited it, the copy of the same name there may hold it."""
+    shared = check_shared(source, source_shape(source), by_hand)
+    if shared is not None:
+        return shared
+    log, line, words = source["log"], source["line"], source["words"]
+    path = log_path(log)
+    try:
+        check_record(path, line, words, date)
+    except Refusal:
+        copy = log_copy(path, copies)
+        if copy is None or Path(os.path.realpath(copy)) == path or not copy_holds(copy, line, words, date):
+            raise
+    return {"log": path.as_posix(), "line": line, "words": words}
+
+
+def log_copy(path: Path, copies: Path | None) -> Path | None:
+    """The copy of a session log in the copies folder: the first file of the same name under it, or None."""
+    if copies is None or not copies.is_dir():
+        return None
+    return next(iter(sorted(found for found in copies.rglob(path.name) if found.is_file())), None)
+
+
+def copy_holds(copy: Path, line: int, words: str, date: str) -> bool:
+    """Whether a session log copy holds the cited record where the source says."""
+    try:
+        check_record(copy, line, words, date)
+    except Refusal:
+        return False
+    return True
+
+
+def check_record(path: Path, line: int, words: str, date: str) -> None:
+    """Refuse unless line `line` of the log at path is a record that holds words and was written on date."""
+    record = record_at(path, line)
+    if record is None or not holds(record, words):
+        where = excerpt_lines(path, words)
+        found = f"the excerpt is at line {', '.join(map(str, where))}" if where else "the excerpt is in no record"
+        raise Refusal("source_words", f"line {line} of {path.name} does not hold {words!r}", "source.words",
+                      f"{found}; cite the line of the record that raised the concern, with an exact excerpt of its text")
+    try:
+        moment = dt.datetime.fromisoformat(str(record.get("timestamp")).replace("Z", "+00:00"))
+    except ValueError:
+        raise Refusal("source_time", f"the record at line {line} of {path.name} has no timestamp", "source.line",
+                      "cite a record that has one") from None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=dt.timezone.utc)
+    sent = moment.astimezone().date().isoformat()
+    if sent != date:
+        raise Refusal("source_date", f"the record was written on {sent}, not {date}", "date", f"use date {sent}")
+
+
+# Actions.
+
+def find_entry(tree: dict[str, Doc], identifier: str) -> tuple[Doc, int, dict[str, Any], str] | None:
+    for doc in tree.values():
+        for index, meta, text in entries(doc):
+            if meta["id"] == identifier:
+                return doc, index, meta, text
+    return None
+
+
+def topic_shared(tree: dict[str, Doc], meta: dict[str, Any]) -> None:
+    """Refuse an entry that shares its topic with another entry of the tree unless every entry with that topic names a
+    subtopic: an entry alone in its topic needs none."""
+    others = [found for doc in tree.values() for _, found, _ in entries(doc)
+              if found["topic"] == meta["topic"] and found["id"] != meta["id"]]
+    if others and not meta["subtopic"]:
+        raise Refusal("subtopic_required", f"topic {meta['topic']} is also the topic of "
+                      f"{', '.join(found['id'] for found in others)}", "subtopic",
+                      "give this entry a subtopic; every entry that shares a topic names one")
+    bare = [found["id"] for found in others if not found["subtopic"]]
+    if bare:
+        raise Refusal("subtopic_required", f"{', '.join(bare)} share topic {meta['topic']} without a subtopic",
+                      "subtopic", "give each of them a subtopic with update first, then send this call again")
+
+
+def rebalance(workspace: Workspace, project: Project, tree: dict[str, Doc], start: Doc) -> tuple[list[str], int]:
+    """Break out every document that passes the limit by the next level of its entries' topics, as often as needed."""
+    queue, created, moved = [start], [], 0
+    while queue:
+        doc = queue.pop(0)
+        if len(doc.lines) <= MAX_LINES:
+            continue
+        chain = parse_name(doc.name)[1]
+        depth = len(chain)
+        groups: dict[str, list[int]] = {}
+        for index, meta, _ in entries(doc):
+            path = [meta["topic"], *meta["subtopic"]]
+            if len(path) > depth and path[:depth] == chain:
+                groups.setdefault(path[depth], []).append(index)
+        if not groups:
+            raise Refusal("document_full", f"{doc.name} would reach 100 lines and its entries go no deeper", "subtopic",
+                          "give this entry a deeper subtopic, or work out a new structure with the owner; see the manual")
+        lines_by_group = {key: [doc.lines[index] for index in indexes] for key, indexes in groups.items()}
+        for index in sorted((index for indexes in groups.values() for index in indexes), reverse=True):
+            del doc.lines[index]
+        for key, lines in lines_by_group.items():
+            name = doc_name(project.prefix, [*chain, key])
+            child = tree.get(name)
+            if child is None:
+                child = tree[name] = new_document(workspace, project, [*chain, key])
+                append_item(doc, "## Topics", f"- [{key}]({name}): {trigger(project, [*chain, key])}")
+                created.append(workspace.relative(child))
+            for line in lines:
+                append_item(child, "## Entries", line)
+            moved += len(lines)
+            queue.append(child)
+        drop_empty_section(doc, "## Entries")
+        doc.changed = True
+        if len(doc.lines) > MAX_LINES:
+            raise Refusal("document_full", f"{doc.name} would still reach 100 lines with its topics broken out",
+                          "topic", "work out a new structure with the owner; see the manual")
+    return created, moved
+
+
+def tool_documents(workspace: Workspace) -> list[Doc]:
+    """Every document of this kind in the docs folder, whichever project it belongs to."""
+    names = sorted(path.name for path in workspace.docs.glob("*.md")) if workspace.docs.is_dir() else []
+    return [doc for name in names if parse_name(name) is not None and (doc := workspace.doc(name)) is not None]
+
+
+def record_hand_edits(workspace: Workspace) -> list[dict[str, Any]]:
+    """Record what was edited by hand since a script last wrote, before a call does anything else. In a document whose
+    hash no longer matches, each entry whose hash no longer matches takes the manual edit as its source and the day it
+    was found as its date; a line added by hand waits for an adopt call; and the report gives the count of entries the
+    document recorded beside the count it holds. A document without a hash was last written before hashes: it gets its
+    hashes and count, and no edit is recorded."""
+    found, today = [], dt.date.today().isoformat()
+    for doc in tool_documents(workspace):
+        recorded = get_field(doc, "hash")
+        if recorded is not None and recorded == doc_hash(doc.text):
+            continue
+        report: dict[str, Any] = {"document": workspace.relative(doc), "count": [recorded_count(doc), entry_count(doc)],
+                                  "edited": [], "added": [], "malformed": []}
+        for index in section_items(doc, "## Entries"):
+            line = doc.lines[index]
+            if not is_entry(line):
+                report["added"].append({"line": index + 1, "text": line[2:]})
+                continue
+            if not entry_edited(line):
+                continue
+            try:
+                meta, text = parse_entry(line, f"{doc.name} line {index + 1}")
+            except Refusal:
+                report["malformed"].append(index + 1)
+                continue
+            if recorded is not None:
+                meta["source"], meta["date"] = json.loads(json.dumps(MANUAL_EDIT)), today
+                report["edited"].append(meta["id"])
+            doc.lines[index] = entry_line(meta, text)
+        doc.changed = True
+        if recorded is not None:
+            found.append(report)
+    if any(doc.changed for doc in workspace.cache.values()):
+        workspace.write()
+    return found
+
+
+def do_adopt(workspace: Workspace, call: dict[str, Any]) -> dict[str, Any]:
+    """Record a line added by hand under ## Entries as an entry. The call gives the line's text and every other field
+    add takes except date and source; the entry cites the manual edit, dated the day it is adopted."""
+    global ADOPTING
+    for field in ("date", "source"):
+        if field in call:
+            raise Refusal("unknown_field", f"unknown field {field}", field, "adopt records the manual edit itself")
+    if "text" not in call:
+        raise Refusal("missing_field", "missing field text", "text", "give the text of the line added by hand")
+    text = one_line(call["text"], "text")
+    found = [(doc, index) for doc in tool_documents(workspace) for index in section_items(doc, "## Entries")
+             if doc.lines[index] == "- " + text]
+    if len(found) != 1:
+        raise Refusal("unknown_line", f"{len(found)} lines added by hand read '- {text}'", "text",
+                      "give the text of one line added by hand, as the reply's hand_edits or the lint shows it")
+    doc, index = found[0]
+    del doc.lines[index]
+    doc.changed = True
+    ADOPTING = True
+    try:
+        reply = ACTIONS["add"](workspace, {**call, "action": "add", "date": dt.date.today().isoformat(),
+                                           "source": json.loads(json.dumps(MANUAL_EDIT))})
+    finally:
+        ADOPTING = False
+    return {**reply, "action": "adopt"}
+
+
+def do_create(workspace: Workspace, call: dict[str, Any]) -> dict[str, Any]:
+    require(call, ("action", "path"), ("nouns",))
+    real = expand(call["path"], workspace.home)
+    home_doc_name = doc_name("", [])
+    if same(real, workspace.home):
+        if "nouns" in call:
+            raise Refusal("nouns_not_needed", f"the home project's document is {home_doc_name}", "nouns", "leave out nouns")
+        if workspace.doc(home_doc_name) is not None:
+            raise Refusal("exists", f"the home project already has {workspace.home_name()}", "path",
+                          "add entries with {\"action\": \"add\", \"path\": \".\", ...}")
+        doc = new_document(workspace, Project("", workspace.home, ".", home_words(workspace.home)), [])
+        workspace.write()
+        return {"ok": True, "action": "create", "document": workspace.relative(doc), "path": ".", "lines": len(doc.lines)}
+    projects = workspace.projects()
+    owners = [project for project in projects if inside(real, project.real)]
+    owner = max(owners, key=lambda project: len(str(project.real))) if owners else None
+    if owner is not None and same(owner.real, real):
+        raise Refusal("exists", f"{owner.portable} already has {doc_name(owner.prefix, [])}", "path",
+                      "add entries with this path")
+    if owner is not None and owner.prefix:
+        raise Refusal("inside_project", f"this folder is inside the project at {owner.portable}", "path",
+                      f"send the call again with path {owner.portable}")
+    repository = repository_root(real, workspace.home)
+    if repository is not None and not same(repository, real):
+        root = portable(repository, workspace.home)
+        raise Refusal("inside_repository", f"this folder is inside the repository at {root}", "path",
+                      f"send the call again with path {root}")
+    if repository is None and inside(real, workspace.home):
+        raise Refusal("inside_home", f"{portable(real, workspace.home)} is part of the home project", "path",
+                      "add its entries with {\"path\": \".\"}")
+    if workspace.home_project() is None:
+        raise Refusal("no_home", f"the home project has no {workspace.home_name()} yet", "path",
+                      "create it first with {\"action\": \"create\", \"path\": \".\"}")
+    nouns = folder_nouns(real.name)
+    taken = {project.prefix.casefold(): project for project in projects}
+    reason = "no_nouns" if not nouns else "name_taken" if "_".join(nouns).casefold() in taken else None
+    if "nouns" in call:
+        if reason is None:
+            raise Refusal("nouns_not_needed", f"the folder name gives {'_'.join(nouns)}", "nouns", "leave out nouns")
+        given = call["nouns"]
+        if not isinstance(given, list) or not 1 <= len(given) <= 3 or not all(isinstance(item, str) and NOUN.fullmatch(item)
+                                                                           for item in given):
+            raise Refusal("invalid_value", "nouns must be 1 to 3 words of letters and digits", "nouns")
+        nouns = [item[0].upper() + item[1:] for item in given]
+        if "_".join(nouns).casefold() in taken:
+            raise Refusal("name_taken", f"{'_'.join(nouns)} already names another project", "nouns", "choose other nouns")
+    elif reason == "no_nouns":
+        raise Refusal("no_nouns", f"the folder name {real.name!r} gives no noun", "nouns",
+                      "send the call again with nouns: 1 to 3 words that say what the project is")
+    elif reason == "name_taken":
+        other = taken["_".join(nouns).casefold()]
+        raise Refusal("name_taken", f"{'_'.join(nouns)} already names the project at {other.portable}", "nouns",
+                      "send the call again with nouns: 1 to 3 words that tell this project apart")
+    project = Project("_".join(nouns), real, portable(real, workspace.home), " ".join(nouns))
+    doc = new_document(workspace, project, [])
+    home_doc = workspace.doc(home_doc_name)
+    append_item(home_doc, "## Projects", f"- [{project.words}]({doc.name}): {trigger(project, [])}")
+    if len(home_doc.lines) > MAX_LINES:
+        raise Refusal("document_full", f"{workspace.home_name()} would reach 100 lines with this project's route", "path",
+                      "work out a new structure with the owner; see the manual")
+    workspace.write()
+    return {"ok": True, "action": "create", "document": workspace.relative(doc), "path": project.portable,
+            "lines": len(doc.lines)}
+
+
+def source_origin(source: dict[str, Any]) -> list[str]:
+    """What an id is made from besides the wording: the session log or defaults file and its line, or the manual edit."""
+    if "manual edit" in source:
+        return ["manual edit"]
+    return [source["log"] if "log" in source else source["path"], str(source["line"])]
+
+
+def entry_id(project: Project, source: dict[str, Any], text: str) -> str:
+    return hashlib.sha256("\n".join([project.portable, *source_origin(source), text])
+                          .encode("utf-8")).hexdigest()[:12]
+
+
+def add_entry(workspace: Workspace, project: Project, meta: dict[str, Any], text: str) -> dict[str, Any]:
+    """Place a new entry in the deepest existing document of its topic chain, then break out what passes the limit."""
+    tree = workspace.tree(project)
+    found = find_entry(tree, meta["id"])
+    if found is not None:
+        raise Refusal("duplicate", f"this entry is already recorded as {meta['id']} in {found[0].name}", "text",
+                      "use update with this id to change it")
+    topic_shared(tree, meta)
+    chain = [meta["topic"], *meta["subtopic"]]
+    target = tree[doc_name(project.prefix, [])]
+    for depth in range(1, len(chain) + 1):
+        deeper = tree.get(doc_name(project.prefix, chain[:depth]))
+        if deeper is None:
+            break
+        target = deeper
+    append_item(target, "## Entries", entry_line(meta, text))
+    created, moved = rebalance(workspace, project, tree, target)
+    doc, index, _, _ = find_entry(tree, meta["id"])
+    workspace.write()
+    return {"ok": True, "action": "add", "id": meta["id"], "path": project.portable, "document": workspace.relative(doc),
+            "line": index + 1, "lines": len(doc.lines), "created": created, "moved": moved}
+
+
+def do_add(workspace: Workspace, call: dict[str, Any]) -> dict[str, Any]:
+    require(call, ("action", "path", "status", "priority", "date", "source", "topic", "subtopic", "codebase", "tests",
+                   "text"))
+    project = workspace.resolve(call["path"])
+    status = choice(call["status"], STATUSES, "status")
+    priority = choice(call["priority"], PRIORITIES, "priority")
+    date = calendar_date(call["date"])
+    chain = [word(call["topic"], "topic"), *subtopics(call["subtopic"])]
+    codebase = codebase_of(call["codebase"], project.real)
+    tests = tests_of(call["tests"])
+    text = one_line(call["text"], "text")
+    source = check_source(call["source"], date)
+    meta = {"id": entry_id(project, source, text), "path": project.portable, "status": status, "priority": priority,
+            "date": date, "source": source, "topic": chain[0], "subtopic": chain[1:], "codebase": codebase,
+            "tests": tests}
+    return add_entry(workspace, project, meta, text)
+
+
+def do_update(workspace: Workspace, call: dict[str, Any]) -> dict[str, Any]:
+    require(call, ("action", "path", "id", "set"))
+    project = workspace.resolve(call["path"])
+    identifier = identifier_of(call["id"])
+    changes = call["set"]
+    if not isinstance(changes, dict) or not changes:
+        raise Refusal("invalid_value", f"set must hold one or more of {', '.join(UPDATABLE)}", "set")
+    unknown = sorted(set(changes) - set(UPDATABLE))
+    if unknown:
+        raise Refusal("not_updatable", f"{unknown[0]} cannot be updated", f"set.{unknown[0]}",
+                      f"update only {', '.join(UPDATABLE)}; the other fields stay as recorded")
+    tree = workspace.tree(project)
+    found = find_entry(tree, identifier)
+    if found is None:
+        raise Refusal("unknown_id", f"no entry {identifier} in the {LABEL} documents of {project.portable}", "id",
+                      f"read the {LABEL} documents for the entry's id")
+    doc, index, meta, text = found
+    if "status" in changes:
+        meta["status"] = choice(changes["status"], STATUSES, "set.status")
+    if "priority" in changes:
+        meta["priority"] = choice(changes["priority"], PRIORITIES, "set.priority")
+    if "subtopic" in changes:
+        meta["subtopic"] = subtopics(changes["subtopic"], "set.subtopic")
+        topic_shared(tree, meta)
+    if "codebase" in changes:
+        meta["codebase"] = codebase_of(changes["codebase"], project.real, "set.codebase")
+    if "tests" in changes:
+        meta["tests"] = tests_of(changes["tests"], "set.tests")
+    if "text" in changes:
+        text = one_line(changes["text"], "set.text")
+    chain = [meta["topic"], *meta["subtopic"]]
+    line = entry_line(meta, text)
+    target = doc
+    if "subtopic" in changes:
+        target = tree[doc_name(project.prefix, [])]
+        for depth in range(1, len(chain) + 1):
+            deeper = tree.get(doc_name(project.prefix, chain[:depth]))
+            if deeper is None:
+                break
+            target = deeper
+    doc.changed = True
+    if target is doc:
+        doc.lines[index] = line
+    else:
+        del doc.lines[index]
+        drop_empty_section(doc, "## Entries")
+        append_item(target, "## Entries", line)
+        rebalance(workspace, project, tree, target)
+        doc, index, _, _ = find_entry(tree, identifier)
+    workspace.write()
+    return {"ok": True, "action": "update", "id": identifier, "document": workspace.relative(doc), "line": index + 1}
+
+
+def do_frontmatter(workspace: Workspace, call: dict[str, Any]) -> dict[str, Any]:
+    require(call, ("action", "path", "topic", "subtopic", "description"))
+    project = workspace.resolve(call["path"])
+    if call["topic"] is None:
+        if call["subtopic"] != []:
+            raise Refusal("invalid_value", "subtopic must be [] when topic is null", "subtopic")
+        chain: list[str] = []
+    else:
+        if not isinstance(call["subtopic"], list):
+            raise Refusal("invalid_value", "subtopic must be a list of words, [] for a topic document", "subtopic")
+        chain = [word(call["topic"], "topic"), *(subtopics(call["subtopic"]) if call["subtopic"] else [])]
+    description = one_line(call["description"], "description")
+    if not description.startswith("Open ") or not description.endswith(".") or len(description) >= 1024:
+        raise Refusal("invalid_value", "description must start with Open, end with a period and stay under 1024 "
+                      "characters", "description")
+    name = doc_name(project.prefix, chain)
+    doc = workspace.doc(name)
+    if doc is None:
+        raise Refusal("unknown_document", f"{name} does not exist", "topic", "name a document that exists")
+    parent = workspace.doc(doc_name(project.prefix, chain[:-1])) if chain else (
+        workspace.doc(doc_name("", [])) if project.prefix else None)
+    if parent is not None:
+        heading = "## Topics" if chain else "## Projects"
+        routes = [index for index in section_items(parent, heading)
+                  if (match := ROUTE.match(parent.lines[index])) and match["target"] == name]
+        if len(routes) != 1:
+            raise Refusal("route_missing", f"{parent.name} has {len(routes)} routes to {name}", "topic",
+                          "repair the route by hand; see the manual")
+        match = ROUTE.match(parent.lines[routes[0]])
+        parent.lines[routes[0]] = f"- [{match['label']}]({name}): {description}"
+        parent.changed = True
+    set_field(doc, "description", description)
+    workspace.write()
+    return {"ok": True, "action": "frontmatter", "document": workspace.relative(doc),
+            "route": parent.name if parent is not None else None}
+
+
+ACTIONS = {"create": do_create, "add": do_add, "update": do_update, "frontmatter": do_frontmatter}
+ACTIONS["adopt"] = do_adopt
+SCHEMA["adopt"] = {"action": "adopt", **{key: value for key, value in SCHEMA["add"].items()
+                                         if key not in ("action", "date", "source", "text")},
+                   "text": "the text of a line added by hand under ## Entries, without its leading '- '"}
+
+
+@contextlib.contextmanager
+def locked(docs: Path) -> Iterator[None]:
+    """One call at a time per docs folder, so Claude Code and Codex never write the same documents at once."""
+    lock = docs / f".{LABEL}.lock"
+    deadline = time.monotonic() + LOCK_WAIT
+    while True:
+        try:
+            handle = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            with contextlib.suppress(OSError):
+                if time.time() - lock.stat().st_mtime > LOCK_STALE:
+                    lock.unlink()
+                    continue
+            if time.monotonic() > deadline:
+                raise Refusal("busy", f"another call is writing these {LABEL} documents", fix="send the call again") from None
+            time.sleep(0.1)
+    try:
+        os.write(handle, str(os.getpid()).encode())
+        os.close(handle)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            lock.unlink()
+
+
+def run(call: Any, home: Path, docs: Path) -> dict[str, Any]:
+    action = call.get("action") if isinstance(call, dict) else None
+    try:
+        if not isinstance(call, dict):
+            raise Refusal("invalid_call", "the call must be one JSON object", fix="send {\"action\": ..., ...}")
+        if action not in ACTIONS:
+            raise Refusal("unknown_action", f"action must be one of {', '.join(ACTIONS)}", "action",
+                          f"run {Path(__file__).name} --schema for every action's fields")
+        if not docs.is_dir():
+            raise Refusal("no_docs", f"{docs} does not exist", fix="run the project initialization first")
+        with locked(docs):
+            workspace = Workspace(home, docs)
+            edits = record_hand_edits(workspace)
+            try:
+                reply = ACTIONS[action](workspace, call)
+            except Refusal as refusal:
+                reply = refusal.reply(action)
+            if edits:
+                reply["hand_edits"] = edits
+            return reply
+    except Refusal as refusal:
+        return refusal.reply(action)
+    except Exception as exc:
+        return Refusal("internal_error", f"{type(exc).__name__}: {exc}",
+                       fix="report this reply to the owner and read the documents before another call").reply(action)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--project-root", type=Path, help="the home project's folder")
+    parser.add_argument("--docs", default="context", help=f"the {LABEL} documents' folder, relative to the project root")
+    parser.add_argument("--input", type=Path, help="a file holding the JSON call, instead of stdin")
+    parser.add_argument("--schema", action="store_true", help="print every action's fields")
+    parser.add_argument("--self-test", action="store_true", help="run the self-test on sample projects")
+    parser.add_argument("--work", type=Path, help="an approved folder for the self-test's sample files")
+    args = parser.parse_args(argv)
+    if args.schema:
+        print(json.dumps(SCHEMA, indent=2, ensure_ascii=False))
+        return 0
+    if args.self_test:
+        if args.work is None:
+            parser.error("--self-test needs --work")
+        return self_test(args.work)
+    if args.project_root is None:
+        parser.error("--project-root is required")
+    home = Path(os.path.realpath(args.project_root))
+    try:
+        raw = args.input.read_bytes().decode("utf-8") if args.input else sys.stdin.read()
+        call = json.loads(raw)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        reply = Refusal("invalid_json", f"the call is not readable JSON: {exc}",
+                        fix="send one JSON object on stdin or with --input").reply(None)
+    else:
+        reply = run(call, home, home / args.docs)
+    print(json.dumps(reply, ensure_ascii=False))
+    return 0 if reply["ok"] else 1
+
+
+# Self-test: isolated fixtures under --work.
+
+def self_test(work: Path) -> int:
+    global MAX_LINES, PATH_LIMIT, LOCK_WAIT
+    from unittest import TestCase
+
+    work.mkdir(parents=True, exist_ok=True)
+    checks = TestCase()
+    checks.maxDiff = None
+    saved = (MAX_LINES, PATH_LIMIT, LOCK_WAIT, os.environ.get("FIXTURE_ROOT"))
+    results = []
+    try:
+        for name, expected in [("inventory-tracking-with-sqlite", ["Inventory", "Tracking", "Sqlite"]),
+                               ("critical-path-planner", ["Path", "Planner"]), ("release-3-14", ["Release"]),
+                               ("MyServicePlanner", ["Service", "Planner"]), ("the-of-and", [])]:
+            checks.assertEqual(folder_nouns(name), expected, name)
+        results.append("nouns")
+
+        with tempfile.TemporaryDirectory(prefix="vulnerabilities-", dir=work) as folder:
+            base = Path(os.path.realpath(folder))
+            os.environ["FIXTURE_ROOT"] = str(base)
+            home = base / "hub" / "Example_HUB"
+            docs = home / "context"
+            docs.mkdir(parents=True)
+            (home / ".git").mkdir()
+            (home / "support").mkdir()
+            (home / "support" / "tool.py").write_text("print(1)\n", encoding="utf-8")
+            (home / "vendor" / "lib" / ".git").mkdir(parents=True)
+            (home / "vendor" / "lib" / "src").mkdir()
+            inventory = base / "repos" / "inventory-tracking-with-sqlite"
+            (inventory / "scripts" / "deep").mkdir(parents=True)
+            (inventory / ".git").mkdir()
+            (inventory / "src").mkdir()
+            (inventory / "tests").mkdir()
+            (inventory / "src" / "store.py").write_text("STORE = {}\n", encoding="utf-8")
+            (inventory / "tests" / "test_store.py").write_text("import store\n", encoding="utf-8")
+            outside = base / "repos" / "outside.py"
+            outside.write_text("x = 1\n", encoding="utf-8")
+            other = base / "repos" / "release-3-14"
+            (other / ".git").mkdir(parents=True)
+            twin = base / "repos" / "release-3-15"
+            (twin / ".git").mkdir(parents=True)
+            loose = base / "loose"
+            loose.mkdir()
+            log = base / "session.jsonl"
+            stamp = "2026-11-28T12:00:00.000Z"
+            day = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone().date().isoformat()
+            records: list[dict[str, Any]] = [
+                {"type": "user", "timestamp": stamp, "message": {"role": "user", "content": f"Rule {n} applies."}}
+                for n in range(400)]
+            records[1] = {"type": "assistant", "timestamp": stamp, "message": {"content": [
+                {"type": "text", "text": "The build fails with error E42 in store.py.\nIt fails again after the retry."}]}}
+            records[2] = {"type": "user", "timestamp": stamp, "toolUseResult": {"stdout": "x"}, "message": {"content": [
+                {"type": "tool_result", "content": "Traceback: KeyError 'sku' at store.py line 9"}]}}
+            records[3] = {"type": "summary", "summary": "No timestamp on this record."}
+            records[4] = {"type": "assistant", "timestamp": stamp, "message": {"content": [
+                {"type": "text", "text": "Retry " + EM_DASH + " same failure."}]}}
+            log.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8", newline="\n")
+
+            def call(**fields: Any) -> dict[str, Any]:
+                return run(fields, home, docs)
+
+            def entry(path: str, n: int, topic: str, subtopic: list[str], codebase: list[str] | None = None,
+                      text: str | None = None) -> dict[str, Any]:
+                return call(action="add", path=path, status="open", priority="medium", date=day,
+                            source={"log": log.as_posix(), "line": n + 1, "words": f"Rule {n} applies."}, topic=topic,
+                            subtopic=subtopic, codebase=codebase or [], tests=[],
+                            text=text or f"Vulnerability {n} needs review.")
+
+            def refused(reply: dict[str, Any], error: str) -> None:
+                checks.assertFalse(reply["ok"], reply)
+                checks.assertEqual(reply["error"], error, reply)
+
+            refused(entry(".", 10, "core", ["start"]), "unknown_project")
+            refused(call(action="create", path=str(inventory)), "no_home")
+            home_reply = call(action="create", path=".")
+            checks.assertTrue(home_reply["ok"], home_reply)
+            checks.assertEqual(home_reply["document"], "context/VULNERABILITIES.md")
+            refused(call(action="create", path="."), "exists")
+            refused(call(action="create", path=str(home / "support")), "inside_home")
+            nested = call(action="create", path=str(home / "vendor" / "lib" / "src"))
+            refused(nested, "inside_repository")
+            checks.assertEqual(nested["fix"], "send the call again with path vendor/lib")
+            checks.assertTrue(call(action="create", path="vendor/lib")["ok"])
+            deep = call(action="create", path=str(inventory / "scripts" / "deep"))
+            refused(deep, "inside_repository")
+            checks.assertEqual(deep["fix"], "send the call again with path ../../repos/inventory-tracking-with-sqlite")
+            created = call(action="create", path="$FIXTURE_ROOT/repos/inventory-tracking-with-sqlite")
+            checks.assertTrue(created["ok"], created)
+            checks.assertEqual((created["document"], created["path"]), ("context/Inventory_Tracking_Sqlite_VULNERABILITIES.md",
+                                                                       "../../repos/inventory-tracking-with-sqlite"))
+            checks.assertIn("- [Inventory Tracking Sqlite](Inventory_Tracking_Sqlite_VULNERABILITIES.md): Open when working on "
+                            "Inventory Tracking Sqlite vulnerabilities.", (docs / "VULNERABILITIES.md").read_text(encoding="utf-8"))
+            refused(call(action="create", path=str(inventory)), "exists")
+            refused(call(action="create", path=str(inventory / "scripts")), "inside_project")
+            refused(call(action="create", path=str(other), nouns=["Release"]), "nouns_not_needed")
+            checks.assertTrue(call(action="create", path=str(other))["ok"])
+            refused(call(action="create", path=str(twin)), "name_taken")
+            checks.assertTrue(call(action="create", path=str(twin), nouns=["Release", "Next"])["ok"])
+            refused(call(action="create", path=str(loose / "missing")), "path_missing")
+            refused(call(action="create", path=str(log)), "path_not_folder")
+            ledger = base / "the-of"
+            ledger.mkdir()
+            refused(call(action="create", path=str(ledger)), "no_nouns")
+            checks.assertTrue(call(action="create", path=str(ledger), nouns=["Ledger"])["ok"])
+            results.append("create, project roots and names")
+
+            first = entry(str(inventory / "scripts" / "deep"), 10, "store", ["keys"], ["src/store.py", "tests/test_store.py"])
+            checks.assertTrue(first["ok"], first)
+            checks.assertEqual((first["path"], first["document"]), ("../../repos/inventory-tracking-with-sqlite",
+                                                                   "context/Inventory_Tracking_Sqlite_VULNERABILITIES.md"))
+            first_meta = parse_entry(read_doc(docs / "Inventory_Tracking_Sqlite_VULNERABILITIES.md").lines[first["line"] - 1],
+                                     "")[0]
+            checks.assertEqual(tuple(first_meta), META_KEYS)
+            checks.assertEqual(first_meta["codebase"], ["src/store.py", "tests/test_store.py"])
+            refused(entry(str(inventory), 10, "store", ["keys"], ["src/store.py", "tests/test_store.py"]), "duplicate")
+            refused(entry(str(loose), 11, "core", ["start"]), "unknown_project")
+            checks.assertTrue(entry(".", 11, "home", ["notes"], ["support/tool.py"])["ok"])
+            bad = {"action": "add", "path": str(inventory), "status": "open", "priority": "medium", "date": day,
+                   "source": {"log": log.as_posix(), "line": 2, "words": "error E42 in store.py"}, "topic": "store",
+                   "subtopic": ["keys"], "codebase": ["src/store.py"], "tests": [], "text": "Valid text."}
+            for change, error in [({"extra": 1}, "unknown_field"), ({"status": "planned"}, "invalid_value"),
+                                  ({"topic": "Core"}, "invalid_value"), ({"topic": "core_store"}, "invalid_value"),
+                                  ({"subtopic": ["core_store"]}, "invalid_value"), ({"priority": "urgent"}, "invalid_value"),
+                                  ({"text": "Bad " + EM_DASH + " text."}, "invalid_value"),
+                                  ({"text": "Two\nlines."}, "invalid_value"), ({"date": "2026-02-30"}, "invalid_value"),
+                                  ({"tests": "pytest"}, "invalid_value"), ({"codebase": "src/store.py"}, "invalid_value"),
+                                  ({"codebase": ["../outside.py"]}, "invalid_value"),
+                                  ({"codebase": ["/src/store.py"]}, "invalid_value"),
+                                  ({"codebase": ["src\\store.py"]}, "invalid_value"),
+                                  ({"codebase": ["C:/src/store.py"]}, "invalid_value"),
+                                  ({"codebase": ["src//store.py"]}, "invalid_value"),
+                                  ({"codebase": ["src/store.py", "src/store.py"]}, "invalid_value"),
+                                  ({"codebase": ["src/missing.py"]}, "codebase_missing"),
+                                  ({"codebase": ["src"]}, "codebase_missing"),
+                                  ({"source": {**bad["source"], "words": "E43"}}, "source_words"),
+                                  ({"source": {**bad["source"], "words": "x" * (EXCERPT_LIMIT + 1)}}, "invalid_value"),
+                                  ({"source": {**bad["source"], "words": " error E42"}}, "invalid_value"),
+                                  ({"source": {**bad["source"], "extra": 1}}, "invalid_value"),
+                                  ({"source": {**bad["source"], "line": "2"}}, "invalid_value"),
+                                  ({"source": {**bad["source"], "log": "session.jsonl"}}, "invalid_value"),
+                                  ({"source": {**bad["source"], "log": str(base / "gone.jsonl")}}, "source_missing"),
+                                  ({"source": {**bad["source"], "line": 9999}}, "source_words"),
+                                  ({"source": {"log": log.as_posix(), "line": 4, "words": "No timestamp"}}, "source_time"),
+                                  ({"date": "2001-01-01"}, "source_date")]:
+                refused(run({**bad, **change}, home, docs), error)
+            moved = run({**bad, "source": {**bad["source"], "line": 7}}, home, docs)
+            refused(moved, "source_words")
+            checks.assertTrue(moved["fix"].startswith("the excerpt is at line 2;"), moved)
+            missing = dict(bad)
+            del missing["codebase"]
+            refused(run(missing, home, docs), "missing_field")
+            assistant = run(bad, home, docs)
+            tool_output = run({**bad, "source": {"log": log.as_posix(), "line": 3, "words": "KeyError 'sku' at store.py"},
+                               "text": "The store has no sku key."}, home, docs)
+            dash = run({**bad, "source": {"log": "$FIXTURE_ROOT/session.jsonl", "line": 5,
+                                          "words": "Retry " + EM_DASH + " same failure."}, "text": "Retries fail."}, home, docs)
+            checks.assertTrue(assistant["ok"] and tool_output["ok"] and dash["ok"], (assistant, tool_output, dash))
+            project_doc = docs / "Inventory_Tracking_Sqlite_VULNERABILITIES.md"
+            checks.assertNotIn(EM_DASH.encode("utf-8"), project_doc.read_bytes())
+            dash_meta = parse_entry(read_doc(project_doc).lines[dash["line"] - 1], "")[0]
+            checks.assertEqual(dash_meta["source"]["words"], "Retry " + EM_DASH + " same failure.")
+            marked = run({**bad, "tests": ["tool --check > out.txt"], "text": "Prose may hold --> and <b>."}, home, docs)
+            checks.assertTrue(marked["ok"], marked)
+            marked_line = read_doc(project_doc).lines[marked["line"] - 1]
+            checks.assertNotIn(">", marked_line.split(ENTRY_TAIL, 1)[0][len(ENTRY_HEAD):])
+            marked_meta, marked_text = parse_entry(marked_line, "")
+            checks.assertEqual((marked_meta["tests"], marked_text), (["tool --check > out.txt"],
+                                                                     "Prose may hold --> and <b>."))
+            checks.assertEqual(meta_problems(marked_meta, marked_text), [])
+            for log_text, count in (("/home/user/session.jsonl", 0), ("C:/Users/user/session.jsonl", 0),
+                                    ("session.jsonl", 1), ("/home/user/session.txt", 1)):
+                moved_source = {**marked_meta, "source": {**marked_meta["source"], "log": log_text}}
+                checks.assertEqual(len(meta_problems(moved_source, marked_text)), count, log_text)
+            checks.assertEqual(len(meta_problems({**marked_meta, "status": "planned", "date": "2026-13-01",
+                                                  "codebase": ["../x.py"]}, "")), 4)
+            checks.assertEqual(live_problems(marked_meta, inventory), [])
+            (inventory / "src" / "store.py").rename(inventory / "src" / "kept.py")
+            checks.assertEqual(live_problems(marked_meta, inventory), ["src/store.py is not a file in the project folder"])
+            (inventory / "src" / "kept.py").rename(inventory / "src" / "store.py")
+            refused(run({"action": "remove"}, home, docs), "unknown_action")
+            refused(run([], home, docs), "invalid_call")
+            results.append("add, codebase, sources and field refusals")
+
+            for n in range(10, 100):
+                reply = entry(str(ledger), n, ["alpha", "beta", "gamma"][n % 3], ["one"])
+                checks.assertTrue(reply["ok"], reply)
+            checks.assertEqual(sorted(path.name for path in docs.glob("Ledger_VULNERABILITIES*.md")),
+                               ["Ledger_VULNERABILITIES.md", "Ledger_VULNERABILITIES_alpha.md", "Ledger_VULNERABILITIES_beta.md",
+                                "Ledger_VULNERABILITIES_gamma.md"])
+            root_text = (docs / "Ledger_VULNERABILITIES.md").read_text(encoding="utf-8")
+            checks.assertIn("- [alpha](Ledger_VULNERABILITIES_alpha.md): Open when working on Ledger alpha vulnerabilities.", root_text)
+            checks.assertNotIn("## Entries", root_text)
+            results.append("breakout by topic")
+
+            for n in range(100, 400):
+                reply = entry(str(other), n, "core", [f"s{n % 4}"] + (["deep"] if n % 2 else []))
+                checks.assertTrue(reply["ok"], reply)
+            release_docs = sorted(path.name for path in docs.glob("Release_VULNERABILITIES*.md"))
+            checks.assertIn("Release_VULNERABILITIES_core.md", release_docs)
+            checks.assertIn("Release_VULNERABILITIES_core_s0.md", release_docs)
+            for path in docs.glob("*.md"):
+                checks.assertLessEqual(len(path.read_text(encoding="utf-8").splitlines()), MAX_LINES, path.name)
+                checks.assertNotIn(b"\r", path.read_bytes())
+            results.append("breakout in two steps")
+
+            MAX_LINES = 30
+            full = None
+            for n in range(12, 60):
+                reply = entry(".", n + 300, "flat", ["only"], text=f"Flat vulnerability {n}.")
+                if not reply["ok"]:
+                    full = reply
+                    break
+            checks.assertIsNotNone(full)
+            checks.assertEqual(full["error"], "document_full", full)
+            MAX_LINES = saved[0]
+            results.append("full document refusal")
+
+            identifier = first["id"]
+            updated = call(action="update", path=str(inventory), id=identifier,
+                           set={"status": "solved", "codebase": ["src/store.py"], "tests": ["tool -q"]})
+            checks.assertTrue(updated["ok"], updated)
+            meta, text = parse_entry(read_doc(project_doc).lines[updated["line"] - 1], "")
+            checks.assertEqual((meta["status"], meta["codebase"], meta["tests"], text),
+                               ("solved", ["src/store.py"], ["tool -q"], "Vulnerability 10 needs review."))
+            refused(call(action="update", path=str(inventory), id=identifier, set={"codebase": ["src/gone.py"]}),
+                    "codebase_missing")
+            refused(call(action="update", path=str(inventory), id=identifier, set={"status": "done"}), "invalid_value")
+            refused(call(action="update", path=str(inventory), id=identifier, set={"topic": "other"}), "not_updatable")
+            refused(call(action="update", path=str(inventory), id="0" * 12, set={"status": "solved"}), "unknown_id")
+            refused(call(action="update", path=str(other), id=identifier, set={"status": "solved"}), "unknown_id")
+            results.append("update")
+
+            described = call(action="frontmatter", path=str(ledger), topic="alpha", subtopic=[],
+                             description="Open when reviewing the Ledger alpha import.")
+            checks.assertTrue(described["ok"], described)
+            checks.assertIn("- [alpha](Ledger_VULNERABILITIES_alpha.md): Open when reviewing the Ledger alpha import.",
+                            (docs / "Ledger_VULNERABILITIES.md").read_text(encoding="utf-8"))
+            checks.assertEqual(get_field(read_doc(docs / "Ledger_VULNERABILITIES_alpha.md"), "description"),
+                               "Open when reviewing the Ledger alpha import.")
+            refused(call(action="frontmatter", path=str(ledger), topic="omega", subtopic=[],
+                         description="Open when x."), "unknown_document")
+            checks.assertTrue(call(action="frontmatter", path=str(ledger), topic=None, subtopic=[],
+                                   description="Open when reviewing the Ledger.")["ok"])
+            checks.assertIn("- [Ledger](Ledger_VULNERABILITIES.md): Open when reviewing the Ledger.",
+                            (docs / "VULNERABILITIES.md").read_text(encoding="utf-8"))
+            results.append("frontmatter and routes")
+
+            PATH_LIMIT = len(str(docs / "Ledger_VULNERABILITIES_alpha.md")) + 3
+            MAX_LINES = 20
+            refused(entry(str(ledger), 399, "alpha", ["longword"]), "path_limit")
+            MAX_LINES, PATH_LIMIT = saved[0], saved[1]
+            results.append("path limit")
+
+            LOCK_WAIT = 0.3
+            (docs / f".{LABEL}.lock").write_text("1", encoding="utf-8")
+            refused(entry(str(inventory), 12, "store", ["keys"]), "busy")
+            (docs / f".{LABEL}.lock").unlink()
+            checks.assertTrue(entry(str(inventory), 12, "store", ["keys"])["ok"])
+            saved_update = ACTIONS["update"]
+            ACTIONS["update"] = lambda workspace, call: 1 / 0
+            try:
+                refused(call(action="update", path=".", id="0" * 12, set={"status": "solved"}), "internal_error")
+            finally:
+                ACTIONS["update"] = saved_update
+            checks.assertFalse((docs / f".{LABEL}.lock").exists())
+            results.append("lock and internal errors")
+
+            today = dt.date.today().isoformat()
+            for path in sorted(docs.glob("*.md")):
+                if parse_name(path.name) is not None:
+                    written = read_doc(path)
+                    checks.assertEqual(hash_problems(written), [], path.name)
+                    checks.assertTrue(written.lines[1].startswith("hash: "), path.name)
+                    checks.assertTrue(all(written.lines[index].startswith(HASH_HEAD)
+                                          for index in section_items(written, "## Entries")), path.name)
+            hand = run({**bad, "text": "An entry to edit by hand."}, home, docs)
+            checks.assertTrue(hand["ok"], hand)
+            hand_doc = docs / hand["document"].removeprefix("context/")
+            held = entry_count(read_doc(hand_doc))
+
+            def rewrite(old: str, new: str) -> None:
+                text = hand_doc.read_text(encoding="utf-8")
+                checks.assertEqual(text.count(old), 1, old)
+                hand_doc.write_bytes(text.replace(old, new).encode("utf-8"))
+
+            def hand_line(ending: str) -> str:
+                return next(line for line in hand_doc.read_text(encoding="utf-8").split("\n") if line.endswith(ending))
+
+            def touch() -> dict[str, Any]:
+                return run({"action": "frontmatter"}, home, docs)
+
+            def codes() -> list[str]:
+                return [code for code, _, _ in hash_problems(read_doc(hand_doc))]
+
+            rewrite(" --> An entry to edit by hand.", " --> An entry edited by hand.")
+            checks.assertEqual(codes(), ["edited", "edited"])
+            noted = touch()
+            refused(noted, "missing_field")
+            checks.assertEqual(noted["hand_edits"], [{"document": hand["document"], "count": [held, held],
+                                                      "edited": [hand["id"]], "added": [], "malformed": []}])
+            edited_line = hand_line(" --> An entry edited by hand.")
+            meta, _ = parse_entry(edited_line, "")
+            checks.assertEqual((meta["id"], meta["source"], meta["date"], entry_edited(edited_line)),
+                               (hand["id"], MANUAL_EDIT, today, False))
+            checks.assertEqual(codes(), [])
+            checks.assertNotIn("hand_edits", touch())
+            rewrite(edited_line, edited_line + "\n- A line added by hand.")
+            checks.assertEqual(codes(), ["edited", "unrecorded"])
+            added = touch()["hand_edits"][0]
+            checks.assertEqual((added["count"], added["edited"], [item["text"] for item in added["added"]]),
+                               ([held, held], [], ["A line added by hand."]))
+            checks.assertEqual(codes(), ["unrecorded"])
+            adopt = {key: value for key, value in bad.items() if key not in ("date", "source")}
+            checks.assertEqual(sorted(SCHEMA["adopt"]), sorted(adopt))
+            refused(run({**adopt, "action": "adopt", "text": "A line nobody added."}, home, docs), "unknown_line")
+            refused(run({**adopt, "action": "adopt", "date": day, "text": "A line added by hand."}, home, docs),
+                    "unknown_field")
+            adopted = run({**adopt, "action": "adopt", "text": "A line added by hand."}, home, docs)
+            checks.assertTrue(adopted["ok"], adopted)
+            adopted_doc = read_doc(docs / adopted["document"].removeprefix("context/"))
+            meta, text = parse_entry(adopted_doc.lines[adopted["line"] - 1], "")
+            checks.assertEqual((meta["source"], meta["date"], text), (MANUAL_EDIT, today, "A line added by hand."))
+            checks.assertEqual((codes(), hash_problems(adopted_doc)), ([], []))
+            held = entry_count(read_doc(hand_doc))
+            rewrite(edited_line + "\n", "")
+            checks.assertEqual(codes(), ["edited", "count"])
+            removed = touch()["hand_edits"][0]
+            checks.assertEqual((removed["count"], removed["edited"], removed["added"]), ([held, held - 1], [], []))
+            checks.assertEqual(codes(), [])
+            before = hand_doc.read_text(encoding="utf-8").split("\n")
+            legacy = [split_hash(line)[1] for line in before if not line.startswith(("hash: ", COUNT + ": "))]
+            hand_doc.write_bytes("\n".join(legacy).encode("utf-8"))
+            sources = [parse_entry(line, "")[0]["source"] for line in legacy if is_entry(line)]
+            checks.assertNotIn("hand_edits", touch())
+            after = hand_doc.read_text(encoding="utf-8").split("\n")
+            checks.assertEqual([parse_entry(line, "")[0]["source"] for line in after if is_entry(line)], sources)
+            checks.assertEqual(codes(), [])
+            defaults = base / "defaults.md"
+            defaults.write_text("# Defaults\n\n- Default entry one holds in every project.\n", encoding="utf-8",
+                                newline="\n")
+            default = {"path": defaults.as_posix(), "line": 3, "words": "- Default entry one holds in"}
+            seeded = run({**bad, "source": default, "text": "Default entry one holds in every project."}, home, docs)
+            checks.assertTrue(seeded["ok"], seeded)
+            seeded_doc = read_doc(docs / seeded["document"].removeprefix("context/"))
+            checks.assertEqual(parse_entry(seeded_doc.lines[seeded["line"] - 1], "")[0]["source"],
+                               {**default, "path": Path(os.path.realpath(defaults)).as_posix()})
+            for change, error in [({"words": "- Default entry"}, "source_words"), ({"line": 2}, "source_line"),
+                                  ({"line": 9}, "source_line"), ({"path": "defaults.md"}, "invalid_value"),
+                                  ({"path": str(base / "gone.md")}, "source_missing"),
+                                  ({"log": log.as_posix()}, "invalid_value")]:
+                refused(run({**bad, "source": {**default, **change}, "text": "Another default."}, home, docs), error)
+            refused(run({**bad, "source": MANUAL_EDIT, "text": "A manual entry."}, home, docs), "source_manual")
+            refused(run({**bad, "source": {"manual edit": {"time stamp": "2026-11-28T12:00:00Z"}}, "text": "A manual entry."},
+                        home, docs), "invalid_value")
+            checks.assertEqual(check_source(MANUAL_EDIT, day, by_hand=True), MANUAL_EDIT)
+            moved = base / "moved.jsonl"
+            cited = {"log": moved.as_posix(), "line": 2, "words": "error E42 in store.py"}
+            copies = base / "log_copies"
+            (copies / "claude").mkdir(parents=True)
+            (copies / "claude" / moved.name).write_bytes(log.read_bytes())
+            first, rest = log.read_bytes().split(b"\n", 1)
+            inserted = json.dumps({"type": "summary", "summary": "Inserted when the log was rewritten."}).encode("utf-8")
+            moved.write_bytes(first + b"\n" + inserted + b"\n" + rest)
+            for where in (None, base / "no_copies"):
+                with checks.assertRaises(Refusal) as caught:
+                    check_source(cited, day, by_hand=True, copies=where)
+                checks.assertEqual(caught.exception.error, "source_words")
+            checks.assertEqual(check_source(cited, day, by_hand=True, copies=copies)["line"], 2)
+            (copies / "claude" / moved.name).write_bytes(moved.read_bytes())
+            with checks.assertRaises(Refusal) as caught:
+                check_source(cited, day, by_hand=True, copies=copies)
+            checks.assertEqual(caught.exception.error, "source_words")
+            results.append("hashes, hand edits, adopt and skill defaults")
+
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                status = main(["--project-root", str(home), "--input", str(base / "missing.json")])
+            checks.assertEqual((status, json.loads(output.getvalue())["error"]), (1, "invalid_json"))
+            call_file = base / "call.json"
+            call_file.write_text(json.dumps({"action": "update", "path": ".", "id": "0" * 12, "set": {"status": "solved"}}),
+                                 encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                status = main(["--project-root", str(home), "--input", str(call_file)])
+            checks.assertEqual((status, json.loads(output.getvalue())["error"]), (1, "unknown_id"))
+            results.append("command line")
+    finally:
+        MAX_LINES, PATH_LIMIT, LOCK_WAIT = saved[0], saved[1], saved[2]
+        if saved[3] is None:
+            os.environ.pop("FIXTURE_ROOT", None)
+        else:
+            os.environ["FIXTURE_ROOT"] = saved[3]
+    print("PASS " + ", ".join(results))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

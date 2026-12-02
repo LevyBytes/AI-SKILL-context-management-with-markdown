@@ -3,8 +3,8 @@
 ## Objective and authority
 
 - Current objective: __CURRENT_OBJECTIVE__.
-- Latest authoritative direction: __LATEST_DIRECTION_AND_SOURCE__.
-- Approval boundary: __AUTHORIZED_AND_NOT_AUTHORIZED__.
+- The owner's latest direction and where it was given: __LATEST_DIRECTION_AND_SOURCE__.
+- Approved and not approved: __AUTHORIZED_AND_NOT_AUTHORIZED__.
 
 ## Done
 
@@ -32,8 +32,8 @@
 
 - __GENUINE_BLOCKER_OR_NONE__.
 
-## Recovery coordinates
+## Locations and identifiers
 
 - Work folder: __OWNING_WORK_FOLDER__.
-- Critical identifiers and hashes: __IDENTIFIERS_HASHES_OR_NONE__.
+- Identifiers and hashes that matter: __IDENTIFIERS_HASHES_OR_NONE__.
 - Workflow, plan, rule or task identifiers: __PROJECT_SELECTED_IDENTIFIERS_OR_NONE__.

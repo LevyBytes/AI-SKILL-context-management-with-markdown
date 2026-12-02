@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "owner": ".",
+  "topics": [
+    {
+      "topic": "Workspace and access",
+      "file": "references/workspace-and-access.md",
+      "summary": "Open when choosing a single-root, split-root or hub layout, setting up the VS Code workspace and its terminal, or setting what Claude Code and Codex may read and write.",
+      "keywords": ["VS Code workspace", "project initialization", "files.eol", "Claude settings", "Codex config", "context root", "writable roots", "hub project", "settings.local.json", "Developer PowerShell", "terminal profile", "Python venv activation"]
+    },
+    {
+      "topic": "Path variables",
+      "file": "references/path-variables.md",
+      "summary": "Open when adopting this skill's tools into a project, or writing a path into a router, rule, command or document, so it names folders by environment variables such as DEVROOT and DEVSKILLS instead of one machine's absolute paths.",
+      "keywords": ["environment variables", "path variables", "DEVROOT", "DEVSKILLS", "$env:DEVROOT", "hardcoded paths", "context.path_variables", "SetEnvironmentVariable", "portable paths", "Linux", "environment.d", "~/.profile"]
+    },
+    {
+      "topic": "Folder layout",
+      "file": "references/folder-layout.md",
+      "summary": "Open when declaring where a project keeps its context, evidence, deliverables, workspace file and temp files, or putting a prefix on the project folder, without imposing a fixed repository tree.",
+      "keywords": ["folder layout", "evidence folder", "temp folder", "project folder prefix", "work root", "task folder", "Kaizen_"]
+    },
+    {
+      "topic": "Windows launcher",
+      "file": "references/windows-launcher.md",
+      "summary": "Open when the CMD launcher that setup creates for a project needs its byte format, workspace path, Claude temp folder, VS Code start or PATH rules checked.",
+      "keywords": ["project launcher", "CMD", "LF", "Code.exe", "--preserve-env", "Claude temp folder"]
+    },
+    {
+      "topic": "Initialization",
+      "file": "references/initialization.md",
+      "summary": "Open when creating a new project or completing an existing one from a manifest with the setup script, putting a prefix on the project folder, refreshing the project's copies of the context scripts and manuals, or refusing a manifest of the retired feature or issue record system, including the plan, merging and conflicts.",
+      "keywords": ["initialize project", "setup script", "dry run", "main documents", "retired feature manifest", "hub workspace", "skill links", "provider settings", "copy_tools.py", "context/scripts", "context/manuals", "--name-prefix", "project folder prefix"]
+    },
+    {
+      "topic": "Validation",
+      "file": "references/validation.md",
+      "summary": "Open when preparing the setup manifest, running the validator's checks, reading its results or building its sample projects.",
+      "keywords": ["setup manifest", "strict JSON", "tomllib", "broken sample projects", "validation status", "--self-test", "project_name_prefix"]
+    }
+  ]
+}

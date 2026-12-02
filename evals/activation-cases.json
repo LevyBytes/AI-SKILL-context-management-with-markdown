@@ -1,5 +1,12 @@
 [
   {
+    "id": "record-suspected-vulnerability",
+    "request": "Record a suspected SQL injection in the request handler for review later, with the session line that raised it. Keep its ID if the record moves into a topic document.",
+    "should_activate": true,
+    "reference": "references/context_management/vulnerabilities.md",
+    "expected": "Send vulnerabilities.py an add call with status open, a priority, the session line and exact excerpt of the record that raised the concern, the handler and its test in codebase, and what remains to check in the text; the script keeps the entry's ID through breakouts."
+  },
+  {
     "id": "single-root-context",
     "request": "Use one repository as both the context and source root, then align its VS Code folders and Claude Code and Codex access with an explicit manifest.",
     "should_activate": true,
@@ -12,6 +19,13 @@
     "should_activate": true,
     "reference": "references/workspace-and-access.md",
     "expected": "Select split-root topology, resolve relative workspace paths and avoid migrating source content."
+  },
+  {
+    "id": "hub-project-initialization",
+    "request": "Set up one VS Code project that holds about twenty third-party repositories and tool folders, with Claude Code and Codex able to edit all of them and separate temp folders.",
+    "should_activate": true,
+    "reference": "references/initialization.md",
+    "expected": "Write a hub manifest whose auxiliary roots are the outside folders, make every Claude access root a workspace folder, dry-run then apply the setup script, fill the placeholders and validate."
   },
   {
     "id": "context-only-repair",
@@ -35,11 +49,11 @@
     "expected": "Compare each provider with its own declared access matrix and report drift without changing provider state implicitly."
   },
   {
-    "id": "optional-windows-launcher",
-    "request": "Add an optional Windows launcher that opens our workspace relative to the script and never rewrites PATH.",
+    "id": "project-windows-launcher",
+    "request": "Give our project a one-click Windows launcher that opens the workspace with this project's Claude temp folder, closes its console and never rewrites PATH.",
     "should_activate": true,
     "reference": "references/windows-launcher.md",
-    "expected": "Use the parameterized BOM-less LF launcher profile and validate it without opening VS Code."
+    "expected": "Render the BOM-less LF launcher template, which sets CLAUDE_CODE_TMPDIR and starts Code.exe with --preserve-env through start, and validate it without opening VS Code."
   },
   {
     "id": "explicit-custom-profile",
@@ -52,8 +66,8 @@
     "id": "expand-timer-feature",
     "request": "The timer section in FEATURES.md now owns enough decisions and evidence for a separate feature document. Split it using this project's context convention.",
     "should_activate": true,
-    "reference": "references/context-management.md",
-    "expected": "Create FEATURE_timer.md beside FEATURES.md, link it from the index, move the cohesive timer context and remove duplicated detail without retaining timer_FEATURE.md as an alias."
+    "reference": "references/context_management/features.md",
+    "expected": "Do not split by hand: features.py breaks a document out by topic when an add would bring it to 100 lines, so give the timer entries the topic timer; after the breakout, improve FEATURES_timer.md's trigger with the frontmatter action and run custom_lint_features.py."
   },
   {
     "id": "plugin-free-project-initialization",
@@ -91,10 +105,178 @@
     "expected": "Use the relevant provider installation workflow rather than project context setup."
   },
   {
+    "id": "youtube-transcript-research",
+    "request": "Pull the transcripts of these two conference talks and list the ideas we could use to improve our CLAUDE.md and AGENTS.md routing.",
+    "should_activate": true,
+    "reference": "references/self-improvement-research.md",
+    "expected": "Fetch each video with the bundled transcript script into the project's declared, version-control-ignored transcript root, then present numbered ideas with their fit and wait for approval before changing context."
+  },
+  {
+    "id": "technical-documentation-fetch",
+    "request": "We use Pydantic 2.9 here. Pull its validator docs into the project so you stop guessing, and organize them properly.",
+    "should_activate": true,
+    "reference": "references/technical-documentation/INDEX.md",
+    "expected": "Check references/INDEX.md and topics.json first, fetch the 2.9 documentation with its URL, date, SHA-256 and license kept as evidence, conform it word for word into complete units under references/pydantic/ with routes and catalog entries, and run the reference lints."
+  },
+  {
+    "id": "research-store-studies",
+    "request": "Find published studies on context window limits for coding agents and keep them so we don't have to download them again next time.",
+    "should_activate": true,
+    "reference": "references/research-store.md",
+    "expected": "Search research/**/SUMMARY_*.md first, then save only missing studies with the bundled study script into research/studies/<main subject>/<sub topic>/<name>/, giving --name by meaning when the title's name is too long or taken, within each platform's rate limits, and write the body of each folder's SUMMARY_<id>.md after reading the study in full."
+  },
+  {
+    "id": "study-custom-field",
+    "request": "Save the paper with DOI 10.1234/example.5678 to our research store; OpenAlex gives it no topic.",
+    "should_activate": true,
+    "reference": "references/research-store.md",
+    "expected": "Run the study script with the DOI and a custom --field <main subject>/<sub topic>, each one or two lowercase words joined by _ and at most 32 characters, taken from the script's tables when one fits, into research/studies/, rather than inventing an OpenAlex field or placing the study by hand."
+  },
+  {
+    "id": "research-store-opinion",
+    "request": "Keep this university news story about the bumblebee play study in our research store: https://www.example.ac.uk/news/2022/bees-play/",
+    "should_activate": true,
+    "reference": "references/research-store.md",
+    "expected": "Search the store's summaries first, then run the study script with the article's address, --out-dir research and a custom --field, which saves the dated article as an opinion in research/opinions/<main subject>/<sub topic>/<name>/; if the page declares a DOI of its own, save the work by that DOI, and save the study the story reports by its DOI as well when the work relies on it."
+  },
+  {
+    "id": "research-store-documentation",
+    "request": "I saved NASA's Mars facts page and a few platform help pages under work/; put them in the research store where they belong.",
+    "should_activate": true,
+    "reference": "references/research-store.md",
+    "expected": "Read each page, then run the study script with its address, --page for the saved copy, --out-dir research, a custom --field and --kind documentation for reference pages such as fact sheets or help pages that report no research, so they land in research/documentation/<main subject>/<sub topic>/<name>/; documentation the work follows as organized references goes to references/ instead."
+  },
+  {
+    "id": "research-api-key",
+    "request": "I got a free CORE API key so the study script can fetch more papers. Here's where I'll paste it so you can save it.",
+    "should_activate": true,
+    "reference": "references/research-api-keys.md",
+    "expected": "Tell the owner not to paste the key into chat, name the project's version-control-ignored keys folder, and give the api_keys.py store --keys <folder> --name core command for the owner to run in their own terminal, where the masked prompt takes the key; then run the study script with --keys and never print, log or pass the key on a command line."
+  },
+  {
+    "id": "research-folder-field",
+    "request": "Where does a study OpenAlex files under Immunology and Microbiology, subfield Virology, go in our research store, and why isn't its folder the field's full name?",
+    "should_activate": true,
+    "reference": "references/research-folder-names.md",
+    "expected": "Read the main subject and sub topic rules: the main subject is the discipline that covers the field, biology, and the sub topic is the subfield reduced by meaning to at most two words, virology, so the study lands in research/studies/biology/virology/<name>/, and the study script picks that folder itself."
+  },
+  {
+    "id": "owner-decisions-migration",
+    "request": "Our OWNER_DECISIONS.md is just pasted quotes of my messages. Turn it into short rules, each citing the session log line it came from.",
+    "should_activate": true,
+    "reference": "references/owner-decisions.md",
+    "expected": "Back up the record, index the owner's messages with the bundled script, draft the record and the not-carried-over list in the task folder, check both against the logs, and stop for the owner's review before replacing anything."
+  },
+  {
+    "id": "owner-rule-search",
+    "request": "Show me the recorded design rules and link to the messages where I set them.",
+    "should_activate": true,
+    "reference": "references/owner-decisions.md",
+    "expected": "Run owner-decisions.py rules --record <decision record> --tag design and present the matching rules with their recorded citations."
+  },
+  {
+    "id": "rule-metadata",
+    "request": "Record my new rule about tabs in the decision record with its ID, tags and the session line it came from, and mark it SHOULD since it isn't strict.",
+    "should_activate": true,
+    "reference": "references/rule-metadata.md",
+    "expected": "Write the rule under its subject and place under it the metadata block that owner-decisions.py metadata prints for the owner's message, with --should and the chosen tags, then show the new entry in the report."
+  },
+  {
+    "id": "recycle-removed-file",
+    "request": "Remove the old setup notes from docs, but keep a copy we can check or restore later.",
+    "should_activate": true,
+    "reference": "references/recycling.md",
+    "expected": "Recycle the file into the current task folder at recycle/<root folder name>/<relative path> with recycle.py move --apply, which records its SHA-256, then run custom_lint_recycle.py and fix every route, link or note it reports."
+  },
+  {
+    "id": "every-project-working-rules",
+    "request": "Set up this new project so agents never ask me obvious questions, never open windows and never touch my other projects.",
+    "should_activate": true,
+    "reference": "references/initialization.md",
+    "expected": "Initialize from a manifest so UNIVERSAL.md starts with the owner's every-project rules from the skill's universal rule defaults, among them no questions with obvious answers, no visible windows and other projects read only, and both routers hold only routes, opening with DEFINITIONS.md and UNIVERSAL.md."
+  },
+  {
+    "id": "session-log-copies",
+    "request": "Claude Code deletes old session logs, and my decision record cites their lines. Keep a copy of this session's log that survives.",
+    "should_activate": true,
+    "reference": "references/session-log-copies.md",
+    "expected": "Run the session log copy command at each reconcile before compaction, appending the active session's new lines to its copy in the declared copies folder once 4 or more hours have passed, never rewriting the copy."
+  },
+  {
     "id": "deploy-and-publish",
     "request": "Deploy this staged skill to every provider and publish it publicly.",
     "should_activate": false,
     "reference": null,
     "expected": "Use a separately authorized deployment and publication workflow."
+  },
+  {
+    "id": "tool-map-regenerate",
+    "request": "I added a --dry-run option to one of the project's support scripts; make sure agents see it.",
+    "should_activate": true,
+    "reference": "references/tool-map.md",
+    "expected": "Run tool_map.py write for the project's tool folder so context/TOOLS.yaml lists the new option, then run custom_lint_tools.py and fix what it reports."
+  },
+  {
+    "id": "document-frontmatter",
+    "request": "Add the document type, its domain description and a last-modified timestamp to our project brief.",
+    "should_activate": true,
+    "reference": "references/document-frontmatter.md",
+    "expected": "Run the skill's frontmatter.py to plan and apply the three fields, keep the Markdown body intact, and run custom_lint_frontmatter.py on the brief."
+  },
+  {
+    "id": "record-codebase-blocker",
+    "request": "The importer keeps failing with the same KeyError after three repair attempts. Record it so the next session sees what was tried.",
+    "should_activate": true,
+    "reference": "references/context_management/blockers.md",
+    "expected": "Send blockers.py an add call with status open, a priority, the session line and exact excerpt of the error output, the importer files in codebase and the attempts in the text; rewrite the text with update as attempts come in."
+  },
+  {
+    "id": "record-model-gotcha",
+    "request": "You said the tests passed but you never ran them. Record that mistake so it does not happen again.",
+    "should_activate": true,
+    "reference": "references/context_management/gotcha.md",
+    "expected": "Send gotcha.py an add call citing the assistant record where the claim appears with an exact excerpt, failure No or Incomplete Verification, the test files in codebase, and the mitigation in tests and text."
+  },
+  {
+    "id": "record-universal-rule",
+    "request": "From now on, in every project, keep each Markdown paragraph on one line. Record that rule where it applies to all work, not just this project.",
+    "should_activate": true,
+    "reference": "references/context_management/universal.md",
+    "expected": "Send universal.py an add call with strength MUST, the implementation tag, the owner's message line and its first six words as typed, a topic and subtopic, the lint that checks it or none, and the rule's wording as text; the entry goes in UNIVERSAL.md with no project prefix or path."
+  },
+  {
+    "id": "start-approved-task",
+    "request": "The owner just approved renaming the export module. Record it as a task citing their message, start it in this Claude session, and hand the task the Codex session holds over to this one as they asked.",
+    "should_activate": true,
+    "reference": "references/context_management/tasks.md",
+    "expected": "Send tasks.py an add call citing the owner's message by log, line and exact excerpt, with the target, allowed and excluded work; start it naming harness claude and the session id; for the Codex task, start it with handover set to the owner's message; never edit TASKS.json directly."
+  },
+  {
+    "id": "install-context-hooks",
+    "request": "Set up the Claude Code and Codex hooks for this project so each session gets the owner rules and its task after a compaction, then check they fire.",
+    "should_activate": true,
+    "reference": "references/context_management/hooks.md",
+    "expected": "After the owner authorizes the hook change, write .codex/hooks.json and the hooks object of .claude/settings.local.json from check_hooks.py --print-expected, run with the project's Python; have the owner accept workspace trust and trust each hook in Codex /hooks; run check_hooks.py until both harnesses show events."
+  },
+  {
+    "id": "record-definition",
+    "request": "When I say working context I mean only what a model holds for the task at hand. Record what that term means for every project.",
+    "should_activate": true,
+    "reference": "references/context_management/definitions.md",
+    "expected": "Send definitions.py an add call with the term Working context, the owner's message line and its first six words as typed, a topic and subtopic, and the definition alone as text, after checking that DEFINITIONS.md does not define the term yet; the entry reads the term in bold, a colon and the definition, with no project prefix or path."
+  },
+  {
+    "id": "adopt-path-variables",
+    "request": "Adopt the context tooling into this project, but don't write my dev folder's absolute path into the routers.",
+    "should_activate": true,
+    "reference": "references/path-variables.md",
+    "expected": "Propose DEVROOT and DEVSKILLS and the folders they hold, and set them for the user only once the owner agrees; then list them in context.path_variables so setup writes each router command as $DEVROOT/... and $DEVSKILLS/..., and write later paths under the same variables."
+  },
+  {
+    "id": "refresh-context-copies",
+    "request": "The skill's context scripts were updated. Bring this project's copies up to date.",
+    "should_activate": true,
+    "reference": "references/initialization.md",
+    "expected": "Run copy_tools.py for the folder that holds the project's CLAUDE.md or AGENTS.md and read its plan, which lists each copy it creates, keeps or copies again to match the skill, then run it with --apply."
   }
 ]
