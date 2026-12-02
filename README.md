@@ -13,7 +13,10 @@ Gives Claude Code, Codex and other coding agents the references, templates and s
 
 These commands make a skills folder, copy this skill into it, and link it into the folders Claude Code and Codex load skills from. Linking saves storage space: every agent and project uses the one copy in the skills folder instead of keeping a duplicate of its own, and an update to that copy reaches all of them. The example keeps the skills folder at `D:\dev\SKILLS` on Windows and `~/dev/SKILLS` on Linux, and names it with an environment variable, `DEVSKILLS`; any folder works. Copying the repository needs [Git](https://git-scm.com/downloads).
 
-### Windows (PowerShell)
+<details>
+<summary>Windows directions - expand for commands</summary>
+
+These commands run in PowerShell.
 
 [`install_skill.py`](https://github.com/LevyBytes/AI-skill-drafting/blob/HEAD/scripts/install_skill.py), from the skill-drafting skill, does every step in this section in one run. It needs Python 3.12 or newer and Git. It prints each step as it goes; without `--apply` it prints the plan and changes nothing.
 
@@ -101,7 +104,12 @@ This links the skill into it the same way, so Codex loads the same copy:
 New-Item -ItemType Junction -Path "$HOME\.agents\skills\context-management-with-markdown" -Target "$env:DEVSKILLS\context-management-with-markdown"
 ```
 
-### Linux (bash)
+</details>
+
+<details>
+<summary>Linux directions - expand for commands</summary>
+
+These commands run in bash.
 
 [`install_skill.py`](https://github.com/LevyBytes/AI-skill-drafting/blob/HEAD/scripts/install_skill.py), from the skill-drafting skill, does every step in this section in one run. It needs Python 3.12 or newer and Git. It prints each step as it goes; without `--apply` it prints the plan and changes nothing.
 
@@ -188,6 +196,8 @@ This links the skill into it the same way, so Codex loads the same copy:
 ```sh
 ln -s "$DEVSKILLS/context-management-with-markdown" ~/.agents/skills/context-management-with-markdown
 ```
+
+</details>
 
 ## Use
 
