@@ -6,6 +6,7 @@ maps:
   - references/tools/document_metadata.yaml
   - references/tools/reference_lints.yaml
   - references/tools/self_improvement.yaml
+  - references/tools/testing.yaml
 tools:
   - name: copy_tools
     path: scripts/copy_tools.py

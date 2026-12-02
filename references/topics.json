@@ -57,6 +57,12 @@
       "keywords": ["tool map", "tools.yaml", "TOOL_MAP", "tool_map.py", "custom_lint_tools.py", "context/TOOLS.yaml", "tools_root", "project tools"]
     },
     {
+      "topic": "Self-tests",
+      "file": "references/self-tests.md",
+      "summary": "Open when running a codebase's tests with the self-test runner, all of them or only those that new and modified files affect.",
+      "keywords": ["self_tests.py", "--self-test", "test suite", "--changed", "--files", "git status", "new and modified files", "first deployment"]
+    },
+    {
       "topic": "Research",
       "file": "references/topics-research.json",
       "summary": "Open when researching talks, articles or studies to improve a project's context, or keeping studies, opinions, documentation and transcripts in the project's research store and naming its folders.",

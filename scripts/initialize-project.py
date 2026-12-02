@@ -1030,42 +1030,33 @@ DECISIONS_TRIGGER = (
     "- [context/OWNER_DECISIONS.md](context/OWNER_DECISIONS.md): Open when the owner's intent, authorization or an earlier ruling matters; "
     "it holds the owner's rules as short statements, each with its ID, type, tags, last edited date, origin message and lint."
 )
-DECISIONS_RULE = "For managing owner decisions, see `context/manuals/owner-decisions.md` and use `context/scripts/owner-decisions.py` as that manual's examples show."
+DECISIONS_RULE = "Manage definitions, universal rules, features, blockers, gotchas, vulnerabilities and owner decisions with `context/scripts/<name>.py`, as `context/manuals/<name>.md` shows."
 # The rules from universal-defaults.md, in its order, as a new project's UNIVERSAL.md holds them.
 EVERY_PROJECT_RULES = (
     "Current owner instructions control; preserve settled decisions and concurrent work.",
     "Before acting, state the scope.",
     "Do not make uninformed decisions.",
-    "Before removing something from a codebase, research the project records of why it was in the codebase and use that context to decide whether it stays, goes or is replaced, and how its purpose is still served; when no history is found, inform and ask the owner before acting on the removal.",
-    "A project's context is read and written only inside that project; other projects are always read only unless the owner explicitly asks for edits.",
+    "Before removing anything, find in the project records why it exists and keep its purpose served; with no record, ask the owner first.",
+    "Read and write a project's context only inside that project; other projects stay read only unless the owner asks for edits.",
     "Staging, commits, pushes and publication belong to the owner.",
     "LLM settings, hooks, permissions, configuration and PATH changes require exact owner authorization.",
-    "Unless the owner explicitly asks for a visible window, every child process starts hidden and every browser runs headless.",
-    "Track and close the processes this task started.",
-    "Close no process this task did not start.",
+    "Start child processes hidden and browsers headless unless the owner asks for a window.",
+    "Close every process you started once it is no longer needed.",
     "No subagents unless the owner explicitly asks for them.",
     "Before authorized delegation, define the allowed and forbidden paths, decisions, scope and limits.",
     "After compaction, reopen the project's AGENTS.md or CLAUDE.md, its Resume State and the evidence a summary points to before acting.",
-    "Own every problem you find, whoever caused it and whenever. Fix it when it is inside the scope; otherwise present the fix and make it once the owner approves.",
-    "Before applying or auditing a requirement, verify what the user acts on and where they go to perform the action. Apply the requirement at those entry points. Include subordinate pages or components only when they support the action independently or the owner explicitly includes them.",
-    "Keep working through authorized tasks and fix their failures. When something is broken, find what is wrong and fix it.",
-    "For managing term definitions, see `context/manuals/definitions.md` and use `context/scripts/definitions.py` as that manual's examples show.",
-    "For managing universal rules, see `context/manuals/universal.md` and use `context/scripts/universal.py` as that manual's examples show.",
-    "For managing project features, see `context/manuals/features.md` and use `context/scripts/features.py` as that manual's examples show.",
-    "For managing blockers, see `context/manuals/blockers.md` and use `context/scripts/blockers.py` as that manual's examples show.",
-    "For managing gotchas, see `context/manuals/gotcha.md` and use `context/scripts/gotcha.py` as that manual's examples show.",
-    "For managing suspected vulnerabilities, see `context/manuals/vulnerabilities.md` and use `context/scripts/vulnerabilities.py` as that manual's examples show.",
+    "Own every problem you find and fix its cause: inside the scope, fix it; outside, propose the fix and make it once approved. Keep working through authorized tasks.",
     DECISIONS_RULE,
     "Ask questions directly in chat as numbered complete questions with options and a recommendation.",
-    "Don't ask questions whose answers are obvious from owner's answers, codebase development trajectory, and approved reference materials.",
+    "Don't ask what the owner's answers, the codebase's direction or approved references already settle.",
     "Track work through the project's context routers.",
     "When a router file is stale, say so plainly and update it.",
     "Fix producing generators or source before generated outputs. Preserve exact technical meaning, identifiers, commands, links, numbers and working examples.",
     "Author through file-edit tools.",
-    "Write text files as UTF-8 with LF line endings and no BOM, no em dashes, and check every changed file for carriage returns.",
+    "Write text files as UTF-8 with LF, no BOM and no em dashes; check each changed file for carriage returns.",
     "Resolve roots and harness-state paths from the environment or the setup manifest.",
     "Bound searches and reads, include ignored folders, and report files examined. Reopen truncated or cited evidence before relying on it.",
-    "During iterative work, run focused checks on what each change can affect and fix failures; run the full suite when preparing for deployment. Run long tests, suites and scripts in the background with completion detection, keep working with the owner, and act on the result when it arrives. Review a change's meaning after its detectors pass.",
+    "Before reporting a change, run only the checks it can affect and fix failures; run the full suite before a first deployment, and afterward only the tests covering the changed files. Run long checks in the background and act on the result when it arrives. Review a change's meaning after its detectors pass.",
     "When a document passes its line limit, split it by context.",
 )
 
@@ -1144,7 +1135,7 @@ def run_self_test(work: Path) -> int:
             "init_decision_record",
             all(DECISIONS_TRIGGER in text for text in routers) and DECISIONS_RULE in universal_text
             and FRONTMATTER.parse(read_text(record)).body == (ASSETS / "decisions.md.template").read_text(encoding="utf-8"),
-            "both routers route to context/OWNER_DECISIONS.md, context/UNIVERSAL.md holds the rule that names its manual and script, "
+            "both routers route to context/OWNER_DECISIONS.md, context/UNIVERSAL.md holds the rule that names the tools' manuals and scripts, "
             "and the record opens with the standard and no rules",
         )
         headers = {

@@ -219,19 +219,31 @@ def expand(path_text: str) -> Path:
     return Path(os.path.expandvars(os.path.expanduser(path_text)))
 
 
+def content_text(content):
+    """The typed text of a Claude Code message's content, a string or a list of parts, or None without any."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        texts = [part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"]
+        return "\n".join(texts) if texts else None
+    return None
+
+
 def owner_text(record: dict):
     """The text of an owner's message in a Claude Code or Codex session log record, or None for anything else."""
     if record.get("type") == "user" and not record.get("isMeta"):
         message = record.get("message") or {}
         if message.get("role") != "user":
             return None
-        content = message.get("content")
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            texts = [part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"]
-            return "\n".join(texts) if texts else None
-        return None
+        return content_text(message.get("content"))
+    # Claude Code logs a message the owner sends while a turn runs as a queued_command attachment. Task notifications
+    # arrive the same way with another origin kind; as in owner-decisions.py, only a human origin, or none, is the owner.
+    attachment = record.get("attachment") if record.get("type") == "attachment" else None
+    if isinstance(attachment, dict) and attachment.get("type") == "queued_command":
+        origin = attachment.get("origin")
+        if isinstance(origin, dict) and origin.get("kind") not in (None, "human"):
+            return None
+        return content_text(attachment.get("prompt"))
     payload = record.get("payload") or {}
     if record.get("type") == "event_msg" and payload.get("type") == "user_message":
         return payload.get("message") if isinstance(payload.get("message"), str) else None
@@ -702,7 +714,11 @@ def self_test(work: Path) -> int:
              {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "x"}]}},
              {"type": "event_msg", "payload": {"type": "user_message", "message": "drop the second task"}},
              {"type": "user", "message": {"role": "user", "content": MARKER + " Task has changes"}},
-             {"type": "user", "message": {"role": "user", "content": "this session takes over the other one's work"}}]
+             {"type": "user", "message": {"role": "user", "content": "this session takes over the other one's work"}},
+             {"type": "attachment", "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                                                   "prompt": [{"type": "text", "text": "also fix the queued message"}]}},
+             {"type": "attachment", "attachment": {"type": "queued_command", "origin": {"kind": "task-notification"},
+                                                   "prompt": "<task-notification>agent finished</task-notification>"}}]
     log.write_text("".join(json.dumps(l) + "\n" for l in lines), encoding="utf-8")
     tasks = TaskList(root)
     results = []
@@ -727,6 +743,13 @@ def self_test(work: Path) -> int:
                                     **base}, False, "origin")
     expect("add_hook_prompt_line", {"action": "add", "text": "Other", "origin": {**origin, "line": 4,
            "words": "Task has changes"}, **base}, False, "origin")
+    for case, line, words, ok in (("origin_queued_owner_message", 6, "fix the queued message", True),
+                                  ("origin_task_notification_refused", 7, "agent finished", False)):
+        try:
+            reply, passed = check_origin({"log": str(log), "line": line, "words": words}), ok
+        except Refusal as refusal:
+            reply, passed = {"error": refusal.code, "message": refusal.message}, not ok
+        results.append({"case": case, "passed": passed, "reply": reply})
     expect("add_duplicate", {"action": "add", "text": "Rename the list", "origin": origin, **base}, False, "duplicate")
     check_ok = [sys.executable, "-c", "print('fine')"]
     second = expect("add_with_check", {"action": "add", "text": "Second", "origin": {"parent": first},
