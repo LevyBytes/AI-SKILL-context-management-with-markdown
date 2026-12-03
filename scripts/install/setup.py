@@ -1,0 +1,1959 @@
+#!/usr/bin/env python3
+"""Set up context management for Claude Code and Codex: path variables, tools, this skill, skill links and a project.
+
+Usage:
+  python setup.py                               ask each question in the console, show the plan, apply it after one Y
+  python setup.py --detect                      print what was found and each question with its suggested answer as
+                                                JSON; change nothing
+  python setup.py --answers <file> [--apply]    take the answers from a JSON object keyed by question id; without
+                                                --apply, print the plan and change nothing
+  python setup.py --self-test --work <folder>
+
+setup.cmd on Windows and setup.sh on Linux start this script with Python 3.12 or newer. On Windows, setup.cmd has
+already set DEVROOT, DEVSKILLS and DEVTOOLS and made the venv; on Linux this script asks for the three variables,
+writes them to ~/.profile and makes the venv in $DEVTOOLS/Python/venvs/cm.
+
+In a console the script asks each question there, and Enter takes the suggested answer. An agent's shell takes no
+input, so an agent runs --detect, asks the owner the questions in chat, writes the answers to a JSON file and runs
+--answers <file> --apply. A question that applies and has no answer stops the run before anything is written.
+
+Each part runs only after its own question: VS Code, Git, Claude Code and Codex are installed when they are not found,
+into a folder under DEVTOOLS where the tool allows one, each download checked against its published SHA-256; the Claude
+Code and Codex extensions; the tools' folders added to the user PATH; Git Bash named for Claude Code on Windows; this
+skill copied into DEVSKILLS; skills linked for every project; a project set up from a generated manifest through
+initialize-project.py; the project's hook files through check_hooks.py. Nothing else changes PATH, and setup runs no Git
+command. Exit status 0 means every step finished, 1 a step failed, 2 refused input or a stop at the person's answer.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import ssl
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+TOOL_MAP = {
+    "tags": ["implementation"],
+    "lint": "none",
+    "usage": "references/master-setup.md",
+    "skill": "context-management-with-markdown",
+    "project": False,
+}
+
+SKILL_ROOT = Path(__file__).resolve().parents[2]
+VARIABLES = ("DEVROOT", "DEVSKILLS", "DEVTOOLS")
+VENV = ("Python", "venvs", "cm")
+VSCODE_API = "https://update.code.visualstudio.com/api/update"
+CLAUDE_BASE = "https://downloads.claude.ai/claude-code-releases"
+GITHUB_LATEST = "https://api.github.com/repos/{}/releases/latest"
+EXTENSIONS = ("anthropic.claude-code", "openai.chatgpt")
+EXTENSION_TITLES = {"anthropic.claude-code": "Claude Code", "openai.chatgpt": "Codex"}
+USER_AGENT = "context-management-setup"
+PROFILE_MARK = "context management setup"
+NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+CREATE_NO_WINDOW = 0x08000000
+TOOL_TITLES = {"vscode": "VS Code", "git": "Git", "claude": "Claude Code", "codex": "Codex"}
+BOOTSTRAP_IDS = {"variable_scope", "python"}  # setup.ps1's own questions; one answers file serves both
+PACKAGE_MANAGERS = ("apt-get", "dnf", "zypper", "apk", "pacman")
+# About how much room, in MB, each install takes: its download, then what it unpacks or installs.
+TOOL_ROOM = {"vscode": (200, 800), "git": (100, 700), "claude": (250, 500), "codex": (150, 400)}
+ROOM_MARGIN_MB = 500
+TOOL_HOSTS = {"vscode": ("https://update.code.visualstudio.com/",),
+              "git": ("https://api.github.com/", "https://github.com/"),
+              "claude": ("https://downloads.claude.ai/",),
+              "codex": ("https://api.github.com/", "https://github.com/")}
+
+
+class SetupStop(Exception):
+    """Refused input, or the person stopped setup; exit status 2."""
+
+
+class StepFailed(Exception):
+    """One step could not finish; the run goes on and exits 1."""
+
+
+@dataclass
+class Machine:
+    system: str
+    home: Path
+    env: dict[str, str]
+    wsl: bool = False
+    arch: str = "x64"
+    musl: bool = False
+    interactive: bool = False
+    root_user: bool = False
+
+    @classmethod
+    def current(cls) -> "Machine":
+        system = "windows" if os.name == "nt" else "linux"
+        machine = platform.machine().lower()
+        arch = "arm64" if machine in ("arm64", "aarch64") else "x64"
+        wsl = False
+        musl = False
+        if system == "linux":
+            try:
+                wsl = "microsoft" in Path("/proc/version").read_text(encoding="utf-8", errors="replace").lower()
+            except OSError:
+                wsl = False
+            try:
+                musl = not os.confstr("CS_GNU_LIBC_VERSION")
+            except (ValueError, OSError):
+                musl = True
+        return cls(system, Path.home(), dict(os.environ), wsl, arch, musl, sys.stdin.isatty() and sys.stdout.isatty(),
+                   hasattr(os, "geteuid") and os.geteuid() == 0)
+
+    @property
+    def windows(self) -> bool:
+        return self.system == "windows"
+
+    def exe(self, name: str) -> str:
+        return f"{name}.exe" if self.windows else name
+
+    def which(self, name: str) -> Path | None:
+        found = shutil.which(name, path=self.env.get("PATH", ""))
+        return Path(found) if found else None
+
+    def on_path(self, folder: Path) -> bool:
+        wanted = os.path.normcase(os.path.normpath(str(folder)))
+        return any(os.path.normcase(os.path.normpath(part)) == wanted
+                   for part in self.env.get("PATH", "").split(os.pathsep) if part)
+
+
+def windows_fetch_roots(url: str) -> None:
+    """Have Windows' own HTTPS client visit url once, following redirects, in a hidden PowerShell. A fresh Windows holds
+    few root certificates and fetches the others only when its own client meets them; Python reads only those present."""
+    script = ("[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor "
+              "[Net.SecurityProtocolType]::Tls12; try { Invoke-WebRequest -Uri '" + url.replace("'", "''") +
+              "' -Method Head -UseBasicParsing -TimeoutSec 30 | Out-Null } catch { }")
+    try:
+        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
+                       timeout=90, creationflags=CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+class Net:
+    """Downloads over HTTPS with a plain user agent. On Windows, a certificate Python cannot verify is fetched through
+    Windows' own client once, and the request is tried again."""
+
+    def __init__(self, windows: bool | None = None, fetch_roots: Callable[[str], None] = windows_fetch_roots,
+                 opener: Callable[..., Any] | None = None) -> None:
+        self.windows = os.name == "nt" if windows is None else windows
+        self.fetch_roots = fetch_roots
+        self.opener = opener or urllib.request.urlopen
+
+    def open(self, request: urllib.request.Request, timeout: float) -> Any:
+        # Each try gets a new context, which reads Windows' store again: urlopen's own default context is made once per
+        # process, so it would never see a root certificate Windows fetched after the first request.
+        try:
+            return self.opener(request, timeout=timeout, context=ssl.create_default_context())
+        except urllib.error.HTTPError:
+            raise
+        except urllib.error.URLError as exc:
+            if not (self.windows and isinstance(exc.reason, ssl.SSLCertVerificationError)):
+                raise
+        self.fetch_roots(request.full_url)
+        return self.opener(request, timeout=timeout, context=ssl.create_default_context())
+
+    def fetch(self, url: str) -> bytes:
+        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with self.open(request, 60) as response:
+            return response.read()
+
+    def json(self, url: str) -> Any:
+        return json.loads(self.fetch(url).decode("utf-8"))
+
+    def reachable(self, url: str) -> str | None:
+        """None when the host answers over HTTPS, with any status, else why it does not."""
+        request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": USER_AGENT})
+        try:
+            with self.open(request, 15):
+                return None
+        except urllib.error.HTTPError:
+            return None
+        except (urllib.error.URLError, OSError) as exc:
+            return str(getattr(exc, "reason", exc))
+
+    def download(self, url: str, target: Path) -> None:
+        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        target.parent.mkdir(parents=True, exist_ok=True)
+        partial = target.with_name(target.name + ".part")
+        with self.open(request, 120) as response, partial.open("wb") as out:
+            total = 0
+            while chunk := response.read(1 << 20):
+                out.write(chunk)
+                total += len(chunk)
+                if total % (32 << 20) < len(chunk):
+                    print(f"    {total >> 20} MB", flush=True)
+        partial.replace(target)
+
+
+class Runner:
+    """Starts child processes hidden on Windows; a console prompt such as sudo's still reaches the console."""
+
+    def run(self, command: list[str], env: dict[str, str] | None = None, console: bool = False,
+            cwd: Path | None = None) -> subprocess.CompletedProcess:
+        flags = CREATE_NO_WINDOW if os.name == "nt" and not console else 0
+        if console:
+            return subprocess.run(command, env=env, cwd=cwd, creationflags=flags)
+        return subprocess.run(command, env=env, cwd=cwd, creationflags=flags, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace")
+
+
+@dataclass
+class Question:
+    id: str
+    text: Callable[["Session"], str]
+    kind: str
+    suggest: Callable[["Session"], Any]
+    applies: Callable[["Session"], bool]
+    when: str = ""
+    options: tuple[str, ...] = ()
+    required: bool = True
+
+
+@dataclass
+class Step:
+    title: str
+    act: Callable[[], str]
+    critical: bool = False
+
+
+class Session:
+    def __init__(self, machine: Machine, answers: dict[str, Any] | None = None, net: Net | None = None,
+                 runner: Runner | None = None, skill_root: Path = SKILL_ROOT, stamp: str | None = None) -> None:
+        self.m = machine
+        self.answers: dict[str, Any] = dict(answers or {})
+        self.net = net or Net()
+        self.runner = runner or Runner()
+        self.skill_root = skill_root
+        self.stamp = stamp or time.strftime("%Y%m%d%H%M")
+        self.paths: dict[str, Path] = {}
+        self.frozen: dict[str, dict[str, Any]] = {}
+        self.project_dry_run = ""
+        self.hooks_installed = False
+        self.free: Callable[[Path], tuple[int, int] | None] = free_mb
+
+    # The answer given, else the suggested one, so --detect and the plan can describe later questions.
+    def value(self, qid: str) -> Any:
+        if qid in self.answers:
+            return self.answers[qid]
+        question = QUESTIONS_BY_ID[qid]
+        return question.suggest(self)
+
+    def var(self, name: str) -> Path | None:
+        given = self.m.env.get(name)
+        if given:
+            return Path(given)
+        value = self.value(name)
+        return Path(value) if value else None
+
+    def tools_dir(self) -> Path:
+        return self.var("DEVTOOLS") or self.m.home / "tools"
+
+    def venv_python(self) -> Path:
+        venv = self.tools_dir().joinpath(*VENV)
+        return venv / ("Scripts/python.exe" if self.m.windows else "bin/python")
+
+    def default_folder(self, tool: str) -> Path | None:
+        return {"vscode": self.tools_dir() / "VSCode", "git": self.tools_dir() / "Git" if self.m.windows else None,
+                "codex": self.tools_dir() / "Codex", "claude": None}[tool]
+
+    def found(self, tool: str) -> Path | None:
+        return find_tool(self.m, tool, self.tools_dir())
+
+    def tool_choice(self, tool: str) -> dict[str, Any]:
+        if tool in self.frozen:
+            return self.frozen[tool]
+        found = self.found(tool)
+        if found:
+            return {"action": "found", "path": str(found)}
+        return normalize_tool(self.value(tool), self.default_folder(tool))
+
+    def freeze(self) -> None:
+        """Fix each tool's choice when the plan is made, so a tool this run installs still counts as installed by it."""
+        self.frozen = {}
+        self.frozen = {tool: self.tool_choice(tool) for tool in TOOL_TITLES}
+
+    def will_have(self, tool: str) -> bool:
+        return self.tool_choice(tool)["action"] != "skip"
+
+    def skill_name(self) -> str:
+        return skill_name(self.skill_root)
+
+    def skill_target(self) -> Path | None:
+        skills = self.var("DEVSKILLS")
+        return skills / self.skill_name() if skills else None
+
+    def available_skills(self) -> list[str]:
+        names = set()
+        skills = self.var("DEVSKILLS")
+        if skills and skills.is_dir():
+            names.update(child.name for child in skills.iterdir() if (child / "SKILL.md").is_file())
+        names.add(self.skill_name())
+        return sorted(names)
+
+    def project_root(self) -> Path | None:
+        folder = self.value("project_folder")
+        if not folder:
+            return None
+        root = Path(folder)
+        prefix = self.value("name_prefix") or ""
+        if prefix and not root.name.startswith(prefix):
+            root = root.with_name(prefix + root.name)
+        return root
+
+    def path_folders(self) -> list[Path]:
+        folders: list[Path] = []
+        for tool in ("vscode", "git", "claude", "codex"):
+            choice = self.tool_choice(tool)
+            if choice["action"] in ("found", "skip"):
+                continue
+            folder = self.paths.get(f"{tool}_bin") or planned_bin(self, tool, choice)
+            if folder and not self.m.on_path(folder) and folder not in folders:
+                folders.append(folder)
+        return folders
+
+
+# ---------------------------------------------------------------- finding things
+
+def skill_name(root: Path) -> str:
+    try:
+        for line in (root / "SKILL.md").read_text(encoding="utf-8").splitlines()[1:20]:
+            if line.startswith("name:"):
+                return line.split(":", 1)[1].strip().strip("\"'")
+    except OSError:
+        pass
+    return root.name
+
+
+def newest(paths: list[Path]) -> Path | None:
+    existing = [path for path in paths if path.is_file()]
+    return max(existing, key=lambda path: path.stat().st_mtime) if existing else None
+
+
+def find_tool(m: Machine, tool: str, tools: Path) -> Path | None:
+    """The tool's executable from PATH or a known install folder, or None; nothing is run to find it."""
+    local = Path(m.env.get("LOCALAPPDATA", m.home / "AppData" / "Local"))
+    program_files = Path(m.env.get("ProgramFiles", "C:/Program Files"))
+    if tool == "vscode":
+        if m.windows:
+            candidates = [tools / "VSCode" / "Code.exe", local / "Programs" / "Microsoft VS Code" / "Code.exe",
+                          program_files / "Microsoft VS Code" / "Code.exe"]
+            on_path = m.which("code")
+            if on_path:
+                candidates.insert(0, on_path.parent.parent / "Code.exe")
+            return next((path for path in candidates if path.is_file()), None)
+        return m.which("code") or newest(list((tools / "VSCode").glob("*/bin/code")))
+    if tool == "git":
+        if m.windows:
+            candidates = [program_files / "Git" / "cmd" / "git.exe", tools / "Git" / "cmd" / "git.exe",
+                          local / "Programs" / "Git" / "cmd" / "git.exe"]
+            return m.which("git") or next((path for path in candidates if path.is_file()), None)
+        return m.which("git")
+    if tool == "claude":
+        installed = m.home / ".local" / "bin" / m.exe("claude")
+        return m.which("claude") or (installed if installed.is_file() else None)
+    if tool == "codex":
+        known = list((tools / "Codex").glob(f"*/bin/{m.exe('codex')}"))
+        if m.windows:
+            known.append(local / "Programs" / "OpenAI" / "Codex" / "bin" / "codex.exe")
+        return m.which("codex") or newest(known)
+    raise ValueError(tool)
+
+
+def vscode_exe(s: "Session") -> Path | None:
+    """The VS Code this run uses: the one found or named, else the one this run installed; None before that."""
+    choice = s.tool_choice("vscode")
+    if choice["action"] in ("found", "existing"):
+        return Path(choice["path"])
+    return s.paths.get("vscode")
+
+
+def extensions_folder(s: "Session", code: Path) -> Path:
+    """Where this VS Code keeps extensions: VSCODE_EXTENSIONS when set, a portable install's data folder, else
+    ~/.vscode/extensions."""
+    given = s.m.env.get("VSCODE_EXTENSIONS")
+    if given:
+        return Path(given)
+    root = code.parent.parent if code.parent.name.lower() == "bin" else code.parent
+    return root / "data" / "extensions" if (root / "data").is_dir() else s.m.home / ".vscode" / "extensions"
+
+
+def missing_extensions(s: "Session") -> list[str]:
+    """The extensions setup installs that VS Code's own extensions.json does not list; all of them before VS Code is
+    installed or when the file cannot be read. Nothing is run to find out."""
+    code = vscode_exe(s)
+    if code is None:
+        return list(EXTENSIONS)
+    try:
+        entries = json.loads((extensions_folder(s, code) / "extensions.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return list(EXTENSIONS)
+    if not isinstance(entries, list):
+        return list(EXTENSIONS)
+    listed = {str(entry["identifier"].get("id", "")).lower() for entry in entries
+              if isinstance(entry, dict) and isinstance(entry.get("identifier"), dict)}
+    return [extension for extension in EXTENSIONS if extension.lower() not in listed]
+
+
+def extensions_text(s: "Session") -> str:
+    wanted = missing_extensions(s) or list(EXTENSIONS)
+    names = " and ".join(EXTENSION_TITLES[extension] for extension in wanted)
+    return f"Install the {names} extension{'s' if len(wanted) > 1 else ''} in VS Code ({', '.join(wanted)})?"
+
+
+def existing_tool(m: Machine, tool: str, given: str) -> Path | None:
+    """The executable of an installation the person named by its file or folder, or None when it is not one."""
+    path = Path(given).expanduser()
+    names = {"vscode": ["Code.exe", "bin/code"] if m.windows else ["bin/code", "code"],
+             "git": ["cmd/git.exe", "bin/git.exe", "git.exe"] if m.windows else ["bin/git", "git"],
+             "claude": [m.exe("claude")], "codex": [f"bin/{m.exe('codex')}", m.exe("codex")]}[tool]
+    if path.is_file() and path.name.lower() in {Path(name).name.lower() for name in names}:
+        return path
+    if path.is_dir():
+        return next((path / name for name in names if (path / name).is_file()), None)
+    return None
+
+
+def planned_bin(s: Session, tool: str, choice: dict[str, Any]) -> Path | None:
+    """The folder that holds the command a tool adds, as far as it is known before installing."""
+    if choice["action"] == "existing":
+        exe = Path(choice["path"])
+        if tool == "vscode" and s.m.windows:
+            return exe.parent / "bin"
+        return exe.parent
+    if tool == "claude":
+        return s.m.home / ".local" / "bin"
+    if tool == "vscode":
+        folder = Path(choice["folder"])
+        return folder / "bin" if s.m.windows else folder / f"VSCode-linux-{s.m.arch}" / "bin"
+    if tool == "git":
+        return Path(choice["folder"]) / "cmd" if s.m.windows else None
+    return Path(choice["folder"]) / "<version>" / "bin"
+
+
+def tree_state(source: Path, target: Path | None) -> str:
+    if target is None:
+        return "unknown"
+    if not target.exists():
+        return "missing"
+    if os.path.normcase(str(source.resolve())) == os.path.normcase(str(target.resolve())):
+        return "same"
+    return "equal" if tree_files(source) == tree_files(target) else "different"
+
+
+def tree_files(root: Path) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for folder, directories, names in os.walk(root):
+        directories[:] = [name for name in directories if name not in ("__pycache__", ".git")]
+        for name in names:
+            path = Path(folder) / name
+            result[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return result
+
+
+# ---------------------------------------------------------------- answers
+
+YES = {"y", "yes"}
+NO = {"n", "no"}
+
+
+def normalize_tool(raw: Any, default_folder: Path | None) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        if set(raw) == {"folder"} and default_folder is not None:
+            return {"action": "install", "folder": str(absolute(raw["folder"], "folder"))}
+        if set(raw) == {"existing"}:
+            return {"action": "existing", "path": str(raw["existing"])}
+        raise SetupStop(f"a tool answer object holds only 'folder' or 'existing', not {sorted(raw)}")
+    text = str(raw).strip().lower()
+    if text in YES:
+        return {"action": "install", "folder": str(default_folder) if default_folder else None}
+    if text in NO:
+        return {"action": "skip"}
+    raise SetupStop(f"a tool answer is y, n, {{\"folder\": ...}} or {{\"existing\": ...}}, not {raw!r}")
+
+
+def absolute(value: Any, label: str) -> Path:
+    path = Path(str(value)).expanduser()
+    if not path.is_absolute():
+        raise SetupStop(f"{label} must be an absolute path: {value}")
+    if '"' in str(value):
+        raise SetupStop(f"{label} must not hold a quote: {value}")
+    return path
+
+
+def check_answer(s: Session, q: Question, raw: Any) -> Any:
+    """The answer in the form the plan uses, or SetupStop with what is wrong."""
+    if q.kind == "folder":
+        text = str(raw).strip()
+        if text.lower() in YES:
+            return str(q.suggest(s))
+        if text.lower() in NO:
+            raise SetupStop(f"{q.id} declined: setup cannot go on without {', '.join(VARIABLES)}")
+        return str(absolute(text, q.id))
+    if q.kind == "tool":
+        choice = normalize_tool(raw, s.default_folder(q.id))
+        if choice["action"] == "existing":
+            exe = existing_tool(s.m, q.id, choice["path"])
+            if exe is None:
+                raise SetupStop(f"{q.id}: no {TOOL_TITLES[q.id]} installation at {choice['path']}")
+            return {"existing": str(exe)}
+        if choice["action"] == "install" and isinstance(raw, dict):
+            return {"folder": choice["folder"]}
+        return "y" if choice["action"] == "install" else "n"
+    if q.kind == "yn":
+        text = str(raw).strip().lower()
+        if text in YES | NO:
+            return "y" if text in YES else "n"
+        raise SetupStop(f"{q.id} takes y or n, not {raw!r}")
+    if q.kind == "choice":
+        text = str(raw).strip().lower()
+        if text not in q.options:
+            raise SetupStop(f"{q.id} takes one of {', '.join(q.options)}, not {raw!r}")
+        return text
+    if q.kind == "skills":
+        text = str(raw).strip()
+        if text.lower() in ("all", "none"):
+            return text.lower()
+        names = [name.strip() for name in text.split(",") if name.strip()]
+        unknown = [name for name in names if name not in s.available_skills()]
+        if not names or unknown:
+            raise SetupStop(f"{q.id} takes all, none or skill names from {s.available_skills()}; unknown: {unknown}")
+        return ",".join(names)
+    if q.kind == "path":
+        if raw in (None, "") and not q.required:
+            return ""
+        path = absolute(raw, q.id)
+        if q.id == "source_root" and not path.is_dir():
+            raise SetupStop(f"source_root must be an existing folder: {path}")
+        return str(path)
+    if q.kind == "name":
+        text = str(raw or "").strip()
+        if not text and not q.required:
+            return ""
+        if not NAME_PATTERN.match(text) or text.endswith("."):
+            raise SetupStop(f"{q.id} takes letters, digits, _, - and ., starting with a letter or digit: {raw!r}")
+        return text
+    if q.kind == "line":
+        text = "" if raw is None else str(raw).strip()
+        if "\n" in text or "\r" in text:
+            raise SetupStop(f"{q.id} must be one line")
+        return text
+    raise ValueError(q.kind)
+
+
+# ---------------------------------------------------------------- questions
+
+def ask_variable(name: str, purpose: str, suggest: Callable[[Session], Path]) -> Question:
+    return Question(name, lambda s: f"{name}, {purpose}", "folder", lambda s: str(suggest(s)),
+                    lambda s: not s.m.windows and not s.m.env.get(name), when=f"on Linux, while {name} is not set")
+
+
+def tool_text(tool: str) -> Callable[[Session], str]:
+    def text(s: Session) -> str:
+        folder = s.default_folder(tool)
+        if tool == "claude":
+            where = f"its own folder, {s.m.home / '.local' / 'bin'}"
+            extra = " The VS Code extension carries its own copy, so the command is needed only in a terminal."
+        elif tool == "git" and not s.m.windows:
+            where, extra = "the system, through the package manager and sudo", ""
+        else:
+            where, extra = str(folder), ""
+        if tool == "vscode" and s.m.wsl:
+            extra = " In WSL, VS Code on Windows usually opens the distro's folders through its WSL extension."
+        return f"{TOOL_TITLES[tool]} was not found. Install it into {where}?{extra}"
+    return text
+
+
+def path_text(s: Session) -> str:
+    shown = ", ".join(str(folder) for folder in s.path_folders())
+    return f"Add these folders to your user PATH, so new terminals find the commands: {shown}"
+
+
+QUESTIONS: list[Question] = [
+    ask_variable("DEVROOT", "the folder for projects and development files", lambda s: s.m.home / "dev"),
+    ask_variable("DEVSKILLS", "the folder that keeps your skills", lambda s: (s.var("DEVROOT") or s.m.home / "dev") / "SKILLS"),
+    ask_variable("DEVTOOLS", "the folder for tools such as Python, VS Code and Codex", lambda s: s.m.home / "tools"),
+    Question("vscode", tool_text("vscode"), "tool", lambda s: "n" if s.m.wsl else "y", lambda s: not s.found("vscode"),
+             when="VS Code is not found"),
+    Question("vscode_extensions", extensions_text, "yn", lambda s: "y",
+             lambda s: s.will_have("vscode") and bool(missing_extensions(s)),
+             when="VS Code is found or installed, and its list of extensions lacks one of them"),
+    Question("git", tool_text("git"), "tool", lambda s: "y", lambda s: not s.found("git"), when="Git is not found"),
+    Question("claude", tool_text("claude"), "tool", lambda s: "y", lambda s: not s.found("claude"),
+             when="Claude Code is not found"),
+    Question("codex", tool_text("codex"), "tool", lambda s: "y", lambda s: not s.found("codex"),
+             when="Codex is not found"),
+    Question("path", path_text, "yn", lambda s: "y", lambda s: bool(s.path_folders()),
+             when="setup installs a tool whose folder is not on PATH"),
+    Question("claude_git_bash", lambda s: "Claude Code finds Git Bash only under Program Files or beside the git on "
+             f"PATH. Set CLAUDE_CODE_GIT_BASH_PATH to {git_bash(s)} in ~/.claude/settings.json?", "yn", lambda s: "y",
+             lambda s: s.m.windows and s.will_have("claude") and git_bash(s) is not None and not git_bash_found(s),
+             when="on Windows, when Claude Code will run and Git is outside Program Files"),
+    Question("skill_copy", lambda s: f"{s.skill_target()} differs from this copy of the skill. Keep it, or replace it "
+             "(the old folder moves to DEVTOOLS/cm-setup/replaced)?", "choice", lambda s: "keep",
+             lambda s: tree_state(s.skill_root, s.skill_target()) == "different", options=("keep", "replace"),
+             when="DEVSKILLS already holds a different copy of this skill"),
+    Question("skills", lambda s: "Which skills should Claude Code and Codex load in every project: all, none, or names "
+             f"separated by commas ({', '.join(s.available_skills())})?", "skills", lambda s: "all", lambda s: True),
+    Question("skill_harnesses", lambda s: "Link them for both harnesses, or only claude or codex?", "choice",
+             lambda s: "both", lambda s: s.value("skills") != "none", options=("both", "claude", "codex"),
+             when="skills is not none"),
+    Question("project", lambda s: "Set up a project for context management now?", "yn", lambda s: "y", lambda s: True),
+    Question("project_name", lambda s: "Project name (letters, digits, _, - and .)", "name", lambda s: None,
+             lambda s: s.value("project") == "y", when="project is y"),
+    Question("project_folder", lambda s: "Project folder", "path",
+             lambda s: str((s.var("DEVROOT") or s.m.home / "dev") / "PROJECTS" / (s.value("project_name") or "example")),
+             lambda s: s.value("project") == "y", when="project is y"),
+    Question("name_prefix", lambda s: "Text to start the project folder's name with, such as Kaizen_ (Enter for none)",
+             "name", lambda s: "", lambda s: s.value("project") == "y", when="project is y", required=False),
+    Question("layout", lambda s: "Does the project keep its context with its code (single), or its code in another "
+             "folder (split)?", "choice", lambda s: "single", lambda s: s.value("project") == "y",
+             options=("single", "split"), when="project is y"),
+    Question("source_root", lambda s: "The existing folder that holds the project's code", "path", lambda s: None,
+             lambda s: s.value("project") == "y" and s.value("layout") == "split", when="layout is split"),
+    Question("workspace_file", lambda s: "The VS Code workspace file, relative to the project folder", "line",
+             lambda s: f".vscode/{s.value('project_name') or 'project'}.code-workspace",
+             lambda s: s.value("project") == "y", when="project is y"),
+    Question("purpose", lambda s: "The project's purpose, for its brief (Enter leaves a placeholder)", "line",
+             lambda s: "", lambda s: s.value("project") == "y", when="project is y", required=False),
+    Question("boundaries", lambda s: "What the project must not touch (Enter leaves a placeholder)", "line",
+             lambda s: "", lambda s: s.value("project") == "y", when="project is y", required=False),
+    Question("publication", lambda s: "Where its work is published, if anywhere (Enter leaves a placeholder)", "line",
+             lambda s: "", lambda s: s.value("project") == "y", when="project is y", required=False),
+    Question("objective_claude", lambda s: "Claude Code's first objective, one line (Enter leaves a placeholder)",
+             "line", lambda s: "", lambda s: s.value("project") == "y", when="project is y", required=False),
+    Question("objective_codex", lambda s: "Codex's first objective, one line (Enter leaves a placeholder)", "line",
+             lambda s: "", lambda s: s.value("project") == "y", when="project is y", required=False),
+    Question("project_skills", lambda s: "Skills to link inside the project as well: all, none, or names separated by "
+             "commas", "skills", lambda s: "none", lambda s: s.value("project") == "y", when="project is y"),
+    Question("hooks", lambda s: "Install the context hooks for Claude Code and Codex in the project, so each session "
+             "starts with the project's rules and task?", "yn", lambda s: "y", lambda s: s.value("project") == "y",
+             when="project is y"),
+]
+QUESTIONS_BY_ID = {question.id: question for question in QUESTIONS}
+
+
+def git_bash(s: Session) -> Path | None:
+    """The bash.exe Claude Code would use on Windows; None elsewhere, or when there is no Git."""
+    choice = s.tool_choice("git")
+    if not s.m.windows or choice["action"] == "skip":
+        return None
+    if choice["action"] in ("found", "existing"):
+        exe = Path(choice["path"])
+        root = exe.parent.parent if exe.parent.name.lower() in ("cmd", "bin") else exe.parent
+        return root / "bin" / "bash.exe"
+    return Path(choice["folder"]) / "bin" / "bash.exe"
+
+
+def git_bash_found(s: Session) -> bool:
+    """Whether Claude Code finds this Git Bash itself: under Program Files, or beside a git that is or will be on PATH."""
+    bash = git_bash(s)
+    if bash is None:
+        return True
+    program_files = str(Path(s.m.env.get("ProgramFiles", "C:/Program Files"))).lower()
+    git_cmd = bash.parent.parent / "cmd"
+    return (str(bash).lower().startswith(program_files) or s.m.on_path(git_cmd)
+            or (s.value("path") == "y" and git_cmd in s.path_folders()))
+
+
+# ---------------------------------------------------------------- detect and ask
+
+def detect(s: Session) -> dict[str, Any]:
+    tools = {tool: (str(s.found(tool)) if s.found(tool) else None) for tool in TOOL_TITLES}
+    questions = []
+    for q in QUESTIONS:
+        entry = {"id": q.id, "text": q.text(s), "suggested": q.suggest(s), "applies_now": q.applies(s)}
+        if q.when:
+            entry["when"] = q.when
+        if q.options:
+            entry["options"] = list(q.options)
+        if q.kind == "tool":
+            entry["answers"] = "y, n, {\"folder\": <folder>} or {\"existing\": <executable or folder>}"
+        if not q.required:
+            entry["optional"] = "an empty string leaves a placeholder or nothing"
+        questions.append(entry)
+    return {
+        "ok": True,
+        "system": s.m.system,
+        "wsl": s.m.wsl,
+        "python": sys.version.split()[0],
+        "variables": {name: s.m.env.get(name) for name in VARIABLES},
+        "venv": str(s.venv_python()) if s.venv_python().is_file() else None,
+        "free_space_mb": {name: {"folder": str(folder), "free": (s.free(folder) or (None, None))[1]}
+                          for name, folder in [*((name, s.var(name)) for name in VARIABLES), ("home", s.m.home)]
+                          if folder is not None},
+        "tools": tools,
+        "skill": {"name": s.skill_name(), "source": str(s.skill_root),
+                  "target": str(s.skill_target()) if s.skill_target() else None,
+                  "state": tree_state(s.skill_root, s.skill_target())},
+        "questions": questions,
+        "next": "Ask the owner each question whose applies_now is true, or whose 'when' holds after the earlier "
+                "answers; write the answers as one JSON object keyed by id; run setup with --answers <file> to see "
+                "the plan, then with --apply.",
+    }
+
+
+def collect(s: Session, raw: dict[str, Any]) -> None:
+    """Check the answers file: every question that applies needs an answer, and nothing else may be given."""
+    unknown = sorted(set(raw) - set(QUESTIONS_BY_ID) - BOOTSTRAP_IDS)
+    if unknown:
+        raise SetupStop(f"unknown answer ids: {unknown}")
+    missing = []
+    for q in QUESTIONS:
+        if not q.applies(s):
+            continue
+        if q.id not in raw:
+            if q.required:
+                missing.append(q.id)
+            continue
+        s.answers[q.id] = check_answer(s, q, raw[q.id])
+    if missing:
+        raise SetupStop("no answer for: " + ", ".join(missing) + "; run --detect for the questions")
+
+
+def console_ask(s: Session, read: Callable[[str], str] = input) -> None:
+    for q in QUESTIONS:
+        if not q.applies(s):
+            continue
+        suggested = q.suggest(s)
+        declined = False
+        while True:
+            print()
+            print(q.text(s))
+            if q.kind == "tool":
+                hint = "[Y/n, c = another folder, p = an existing installation]"
+                if s.default_folder(q.id) is None:
+                    hint = "[Y/n, p = an existing installation]"
+                if str(suggested).lower() == "n":
+                    hint = hint.replace("[Y/n", "[y/N")
+            elif q.kind in ("yn", "folder"):
+                hint = "[Y/n]" if str(suggested).lower() != "n" else "[y/N]"
+                if q.kind == "folder":
+                    hint = f"[Y = {suggested}, n, or another folder]"
+            elif q.options:
+                hint = f"[{' / '.join(q.options)}; Enter = {suggested}]"
+            else:
+                hint = f"[Enter = {suggested}]" if suggested not in (None, "") else ""
+            reply = read(f"{hint} > ").strip()
+            if reply == "" and suggested is not None:
+                reply = suggested
+            try:
+                if q.kind == "tool" and reply.lower() in ("c", "p"):
+                    reply = tool_detail(s, q, reply.lower(), read)
+                    if reply is None:
+                        continue
+                s.answers[q.id] = check_answer(s, q, reply)
+                break
+            except SetupStop as exc:
+                if q.kind == "folder" and str(reply).lower() in NO and not declined:
+                    declined = True
+                    print(f"Setup cannot go on without {', '.join(VARIABLES)}. Answer n again to stop.")
+                    continue
+                if q.kind == "folder" and declined and str(reply).lower() in NO:
+                    raise
+                print(f"  {exc}")
+
+
+def tool_detail(s: Session, q: Question, letter: str, read: Callable[[str], str]) -> Any:
+    if letter == "c":
+        if s.default_folder(q.id) is None:
+            print("  This tool installs into its own folder.")
+            return None
+        folder = read("Folder to install into > ").strip()
+        return {"folder": folder} if folder else None
+    while True:
+        given = read(f"Path to {TOOL_TITLES[q.id]} or its folder (Enter = look again, q = stop) > ").strip()
+        if given.lower() == "q":
+            raise SetupStop("stopped at the person's answer")
+        if not given:  # looks again: an installation made meanwhile is taken, else the question is asked again
+            found = s.found(q.id)
+            if found:
+                return {"existing": str(found)}
+            print("  Still not found.")
+            return None
+        if existing_tool(s.m, q.id, given):
+            return {"existing": given}
+        print(f"  No {TOOL_TITLES[q.id]} installation there.")
+
+
+# ---------------------------------------------------------------- the plan
+
+def build_plan(s: Session) -> list[Step]:
+    s.freeze()
+    steps: list[Step] = []
+    if not s.m.windows and any(not s.m.env.get(name) for name in VARIABLES):
+        values = {name: str(s.var(name)) for name in VARIABLES}
+        steps.append(Step(f"Write {', '.join(f'{k}={v}' for k, v in values.items())} to ~/.profile and make the "
+                          "folders", lambda: write_variables(s, values), critical=True))
+    if not s.venv_python().is_file():
+        steps.append(Step(f"Make the venv {s.venv_python().parent.parent}", lambda: make_venv(s), critical=True))
+    for tool in ("vscode", "git", "claude", "codex"):
+        choice = s.tool_choice(tool)
+        if choice["action"] == "found":
+            s.paths[tool] = Path(choice["path"])
+        elif choice["action"] == "existing":
+            s.paths[tool] = Path(choice["path"])
+            steps.append(Step(f"Use {TOOL_TITLES[tool]} at {choice['path']}", lambda: "recorded"))
+        elif choice["action"] == "install":
+            where = choice["folder"] or ("the package manager" if tool == "git" else s.m.home / ".local" / "bin")
+            steps.append(Step(f"Install {TOOL_TITLES[tool]} into {where}",
+                              lambda tool=tool, choice=choice: INSTALLERS[tool](s, choice)))
+    missing = missing_extensions(s) if s.will_have("vscode") else []
+    if missing and s.value("vscode_extensions") == "y":
+        steps.append(Step(f"Install the VS Code extensions {', '.join(missing)}", lambda: install_extensions(s)))
+    if s.path_folders() and s.value("path") == "y":
+        steps.append(Step(f"Add to the user PATH: {', '.join(map(str, s.path_folders()))}", lambda: add_path(s)))
+    if QUESTIONS_BY_ID["claude_git_bash"].applies(s) and s.value("claude_git_bash") == "y":
+        steps.append(Step(f"Set CLAUDE_CODE_GIT_BASH_PATH={git_bash(s)} in ~/.claude/settings.json",
+                          lambda: claude_git_bash(s)))
+    state = tree_state(s.skill_root, s.skill_target())
+    if state == "missing" or (state == "different" and s.value("skill_copy") == "replace") or state == "unknown":
+        steps.append(Step(f"Copy this skill into {s.skill_target() or '$DEVSKILLS'}", lambda: copy_skill(s)))
+    if s.value("skills") != "none" and links_needed(s, state):
+        steps.append(Step(f"Link skills ({s.value('skills')}) for {s.value('skill_harnesses')} in your home folder",
+                          lambda: link_user_skills(s)))
+    if s.value("project") == "y":
+        s.project_dry_run = plan_project(s)
+        if not re.search(r"^PLAN create=0 update=0 mkdir=0 link=0 conflicts=0$", s.project_dry_run, re.M):
+            steps.append(Step(f"Set up the project {s.project_root()}", lambda: setup_project(s)))
+        else:
+            s.paths["project"] = s.project_root()
+        root = s.project_root()
+        hooks = [root / ".claude" / "settings.local.json", root / ".codex" / "hooks.json"] if root else []
+        if s.value("hooks") == "y" and not all(path.is_file() for path in hooks):
+            steps.append(Step("Install the project's hook files for Claude Code and Codex", lambda: install_hooks(s)))
+    return steps
+
+
+def links_needed(s: Session, skill_state: str) -> bool:
+    """Whether any chosen skill is not yet linked from the user's skills folders to its folder in DEVSKILLS. A copy that
+    is kept or replaced keeps its folder's path, so links that already reach that path stay right."""
+    skills = s.var("DEVSKILLS")
+    if skills is None or not skills.is_dir() or skill_state in ("missing", "unknown"):
+        return True
+    names = s.available_skills() if s.value("skills") == "all" else str(s.value("skills")).split(",")
+    harness = str(s.value("skill_harnesses"))
+    folders = [s.m.home / ".claude" / "skills"] if harness in ("both", "claude") else []
+    folders += [s.m.home / ".agents" / "skills"] if harness in ("both", "codex") else []
+    return any(os.path.realpath(folder / name) != os.path.realpath(skills / name) or not (folder / name).exists()
+               for folder in folders for name in names)
+
+
+# ---------------------------------------------------------------- checks before anything is written
+
+def existing_ancestor(path: Path) -> Path:
+    return next((candidate for candidate in (path, *path.parents) if candidate.exists()), Path(path.anchor or "."))
+
+
+def free_mb(path: Path) -> tuple[int, int] | None:
+    """The device and free MB of the filesystem that holds path or its nearest existing parent; None if unreadable."""
+    anchor = existing_ancestor(path)
+    try:
+        return anchor.stat().st_dev, shutil.disk_usage(anchor).free // (1 << 20)
+    except OSError:
+        return None
+
+
+def folder_problem(folder: Path, what: str, ours: Callable[[Path], bool] = lambda path: False) -> str | None:
+    """Why setup cannot install into a folder: it is a file, or it already holds files setup did not put there."""
+    if not folder.exists():
+        return None
+    if not folder.is_dir():
+        return f"{what} {folder} is a file, not a folder"
+    if ours(folder) or not any(folder.iterdir()):
+        return None
+    return f"{what} {folder} already holds other files; empty it or choose another folder"
+
+
+def sudo_problems(s: Session) -> list[str]:
+    """Git on Linux comes from the package manager, which needs root; check now that this run can get it."""
+    manager = next((name for name in PACKAGE_MANAGERS if s.m.which(name)), None)
+    if manager is None:
+        return [f"Git: none of {', '.join(PACKAGE_MANAGERS)} was found; install Git with the system's own tool, "
+                "or answer git with n"]
+    if s.m.root_user:
+        return []
+    if s.m.which("sudo") is None:
+        return ["Git: installing it needs root, and sudo is missing; run setup as root, install Git first, or answer "
+                "git with n"]
+    done = s.runner.run(["sudo", "-n", "true"])
+    if done.returncode == 0:
+        return []
+    message = ((done.stderr or "") + (done.stdout or "")).strip()
+    if "password" in message.lower():
+        if s.m.interactive:
+            return []  # sudo asks for the password in this console when the step runs
+        return ["Git: sudo needs a password, and this shell cannot type one; run setup in a terminal, install Git "
+                "first, or answer git with n"]
+    return [f"Git: sudo refuses this account ({message[:160] or f'exit status {done.returncode}'}); install Git as an "
+            "administrator, or answer git with n"]
+
+
+def preflight(s: Session) -> list[str]:
+    """What would stop the planned steps, found before anything is written: room, network, sudo and target folders."""
+    problems: list[str] = []
+    room: dict[int, dict[str, Any]] = {}
+
+    def need(folder: Path | None, mb: int, what: str) -> None:
+        if folder is None:
+            return
+        found = s.free(folder)
+        if found is None:
+            problems.append(f"the free space for {folder} could not be read")
+            return
+        entry = room.setdefault(found[0], {"free": found[1], "needed": 0, "what": [], "folder": existing_ancestor(folder)})
+        entry["needed"] += mb
+        entry["what"].append(what)
+
+    venv = s.venv_python().parent.parent
+    if not s.venv_python().is_file():
+        need(venv, 150, "the venv")
+        problems.append(folder_problem(venv, "The venv folder", lambda path: (path / "pyvenv.cfg").is_file()) or "")
+    hosts: list[str] = []
+    for tool in TOOL_TITLES:
+        choice = s.tool_choice(tool)
+        if choice["action"] != "install":
+            continue
+        if tool == "git" and not s.m.windows:
+            problems += sudo_problems(s)
+            continue
+        download, install = TOOL_ROOM[tool]
+        need(downloads(s), download, f"the {TOOL_TITLES[tool]} download")
+        need(Path(choice["folder"]) if choice["folder"] else s.m.home / ".local", install, TOOL_TITLES[tool])
+        if s.m.windows and tool in ("vscode", "git"):
+            problems.append(folder_problem(Path(choice["folder"]), f"The {TOOL_TITLES[tool]} folder") or "")
+        hosts += [host for host in TOOL_HOSTS[tool] if host not in hosts]
+    state = tree_state(s.skill_root, s.skill_target())
+    if state in ("missing", "unknown") or (state == "different" and s.value("skill_copy") == "replace"):
+        need(s.skill_target(), 50, "the skill copy")
+    for entry in room.values():
+        if entry["free"] < entry["needed"] + ROOM_MARGIN_MB:
+            problems.append(f"the drive of {entry['folder']} has {entry['free']} MB free; {', '.join(entry['what'])} "
+                            f"need about {entry['needed']} MB, and setup keeps {ROOM_MARGIN_MB} MB to spare")
+    for host in hosts:
+        reason = s.net.reachable(host)
+        if reason:
+            problems.append(f"{host} cannot be reached ({reason}); check the network or proxy, then run setup again")
+    return [problem for problem in problems if problem]
+
+
+# ---------------------------------------------------------------- doing it
+
+def child_env(s: Session) -> dict[str, str]:
+    env = dict(s.m.env)
+    for name in VARIABLES:
+        value = s.var(name)
+        if value:
+            env[name] = str(value)
+    return env
+
+
+def write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".setup-tmp")
+    temporary.write_bytes(text.encode("utf-8"))
+    temporary.replace(path)
+
+
+def profile_block(text: str, name: str, lines: list[str]) -> str:
+    """The profile text with the named block replaced, or added at the end, holding these lines."""
+    start, end = f"# >>> {PROFILE_MARK}: {name} >>>", f"# <<< {PROFILE_MARK}: {name} <<<"
+    block = "\n".join([start, *lines, end])
+    pattern = re.compile(re.escape(start) + r".*?" + re.escape(end), re.S)
+    if pattern.search(text):
+        return pattern.sub(lambda match: block, text, count=1)
+    return text + ("" if text.endswith("\n") or not text else "\n") + block + "\n"
+
+
+def sh_quote(value: str) -> str:
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
+def write_variables(s: Session, values: dict[str, str]) -> str:
+    for value in values.values():
+        Path(value).mkdir(parents=True, exist_ok=True)
+    profile = s.m.home / ".profile"
+    text = profile.read_text(encoding="utf-8") if profile.is_file() else ""
+    write_text(profile, profile_block(text, "variables", [f"export {k}={sh_quote(v)}" for k, v in values.items()]))
+    s.m.env.update(values)
+    return f"written to {profile}; new terminals have them"
+
+
+def make_venv(s: Session) -> str:
+    venv = s.venv_python().parent.parent
+    venv.parent.mkdir(parents=True, exist_ok=True)
+    done = s.runner.run([sys.executable, "-m", "venv", str(venv)])
+    if done.returncode != 0 and "ensurepip" in (done.stdout or "") + (done.stderr or ""):
+        shutil.rmtree(venv, ignore_errors=True)
+        done = s.runner.run([sys.executable, "-m", "venv", "--without-pip", str(venv)])
+        note = " without pip, because this Python has no ensurepip (Ubuntu: python3-venv); the skill's scripts need none"
+    else:
+        note = ""
+    if done.returncode != 0 or not s.venv_python().is_file():
+        raise StepFailed(f"python -m venv failed: {(done.stderr or done.stdout or '').strip()[-400:]}")
+    return f"made {venv}{note}"
+
+
+def check_digest(path: Path, expected: str) -> None:
+    expected = expected.lower().removeprefix("sha256:")
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1 << 20):
+            digest.update(chunk)
+    if digest.hexdigest() != expected:
+        path.unlink(missing_ok=True)
+        raise StepFailed(f"{path.name} does not match its published SHA-256 and was deleted")
+
+
+def downloads(s: Session) -> Path:
+    return s.tools_dir() / "cm-setup" / "downloads"
+
+
+def github_asset(s: Session, repository: str, pattern: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    release = s.net.json(GITHUB_LATEST.format(repository))
+    matches = [asset for asset in release.get("assets", []) if re.fullmatch(pattern, asset.get("name", ""))]
+    if not matches or not str(matches[0].get("digest", "")).startswith("sha256:"):
+        raise StepFailed(f"{repository} {release.get('tag_name')}: no asset matching {pattern} with a SHA-256 digest")
+    return release, matches[0]
+
+
+def run_checked(s: Session, command: list[str], what: str, console: bool = False,
+                extra: dict[str, str] | None = None) -> str:
+    done = s.runner.run(command, env={**child_env(s), **(extra or {})}, console=console)
+    if done.returncode != 0:
+        output = ((done.stdout or "") + (done.stderr or "")).strip()[-600:] if not console else ""
+        raise StepFailed(f"{what} failed with exit status {done.returncode}: {output}")
+    return ((done.stdout or "") if not console else "").strip()
+
+
+def extract(archive: Path, target: Path) -> None:
+    target.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive) as bundle:
+        bundle.extractall(target, filter="data")
+
+
+def install_vscode(s: Session, choice: dict[str, Any]) -> str:
+    folder = Path(choice["folder"])
+    if s.m.windows:
+        info = s.net.json(f"{VSCODE_API}/win32-{s.m.arch}-user/stable/latest")
+        installer = downloads(s) / Path(urllib.parse.urlparse(info["url"]).path).name
+        s.net.download(info["url"], installer)
+        check_digest(installer, info["sha256hash"])
+        run_checked(s, [str(installer), "/VERYSILENT", "/NORESTART", f"/DIR={folder}",
+                        "/MERGETASKS=!runcode,!addtopath", "/copilotcli=none"], "the VS Code installer")
+        installer.unlink(missing_ok=True)
+        code = folder / "Code.exe"
+        s.paths["vscode_bin"] = folder / "bin"
+    else:
+        info = s.net.json(f"{VSCODE_API}/linux-{s.m.arch}/stable/latest")
+        archive = downloads(s) / Path(urllib.parse.urlparse(info["url"]).path).name
+        s.net.download(info["url"], archive)
+        check_digest(archive, info["sha256hash"])
+        extract(archive, folder)
+        archive.unlink(missing_ok=True)
+        code = newest(list(folder.glob("*/bin/code")) + list(folder.glob("bin/code"))) or folder / "bin" / "code"
+        s.paths["vscode_bin"] = code.parent
+    if not code.is_file():
+        raise StepFailed(f"VS Code {info.get('name')} was installed, but {code} is missing")
+    s.paths["vscode"] = code
+    return f"VS Code {info.get('name')} at {code}"
+
+
+def install_git(s: Session, choice: dict[str, Any]) -> str:
+    if not s.m.windows:
+        manager = next((name for name in PACKAGE_MANAGERS if s.m.which(name)), None)
+        if manager is None:
+            raise StepFailed("no known package manager; install Git with your system's own tool")
+        command = {"apt-get": ["apt-get", "install", "-y", "git"], "dnf": ["dnf", "install", "-y", "git"],
+                   "zypper": ["zypper", "--non-interactive", "install", "git"], "apk": ["apk", "add", "git"],
+                   "pacman": ["pacman", "-S", "--noconfirm", "git"]}[manager]
+        if not s.m.root_user:
+            command = ["sudo", *command] if s.m.interactive else ["sudo", "-n", *command]
+        run_checked(s, command, " ".join(command), console=s.m.interactive)
+        found = s.m.which("git") or Path("/usr/bin/git")
+        s.paths["git"] = found
+        return f"Git at {found}"
+    folder = Path(choice["folder"])
+    pattern = r"PortableGit-[0-9.]+-64-bit\.7z\.exe" if s.m.arch == "x64" else r"PortableGit-[0-9.]+-arm64\.7z\.exe"
+    release, asset = github_asset(s, "git-for-windows/git", pattern)
+    archive = downloads(s) / asset["name"]
+    s.net.download(asset["browser_download_url"], archive)
+    check_digest(archive, asset["digest"])
+    run_checked(s, [str(archive), f"-o{folder}", "-y"], "the PortableGit archive")
+    archive.unlink(missing_ok=True)
+    git = folder / "cmd" / "git.exe"
+    if not git.is_file():
+        raise StepFailed(f"PortableGit {release.get('tag_name')} was unpacked, but {git} is missing")
+    s.paths["git"] = git
+    s.paths["git_bin"] = git.parent
+    return f"Git {release.get('tag_name')} at {folder}"
+
+
+def claude_platform(m: Machine) -> str:
+    if m.windows:
+        return f"win32-{m.arch}"
+    return f"linux-{m.arch}" + ("-musl" if m.musl else "")
+
+
+def install_claude(s: Session, choice: dict[str, Any]) -> str:
+    version = s.net.fetch(f"{CLAUDE_BASE}/latest").decode("utf-8", "replace").strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+\S*", version):
+        raise StepFailed(f"the Claude Code download service gave no version: {version[:80]!r}")
+    manifest = s.net.json(f"{CLAUDE_BASE}/{version}/manifest.json")
+    target = claude_platform(s.m)
+    checksum = manifest.get("platforms", {}).get(target, {}).get("checksum")
+    if not checksum:
+        raise StepFailed(f"Claude Code {version} has no build for {target}")
+    binary = downloads(s) / f"claude-{version}-{target}{'.exe' if s.m.windows else ''}"
+    s.net.download(f"{CLAUDE_BASE}/{version}/{target}/{s.m.exe('claude')}", binary)
+    check_digest(binary, checksum)
+    if not s.m.windows:
+        binary.chmod(0o755)
+    try:
+        run_checked(s, [str(binary), "install", "latest"], "claude install")
+    finally:
+        binary.unlink(missing_ok=True)
+    installed = s.m.home / ".local" / "bin" / s.m.exe("claude")
+    if not installed.is_file():
+        raise StepFailed(f"claude install finished, but {installed} is missing")
+    s.paths["claude"] = installed
+    s.paths["claude_bin"] = installed.parent
+    return f"Claude Code {version} at {installed}"
+
+
+def codex_target(m: Machine) -> str:
+    cpu = "aarch64" if m.arch == "arm64" else "x86_64"
+    return f"{cpu}-pc-windows-msvc" if m.windows else f"{cpu}-unknown-linux-musl"
+
+
+def install_codex(s: Session, choice: dict[str, Any]) -> str:
+    folder = Path(choice["folder"])
+    name = f"codex-package-{codex_target(s.m)}.tar.gz"
+    release, asset = github_asset(s, "openai/codex", re.escape(name))
+    version = str(release.get("tag_name", "")).removeprefix("rust-v") or "latest"
+    archive = downloads(s) / name
+    s.net.download(asset["browser_download_url"], archive)
+    check_digest(archive, asset["digest"])
+    target = folder / version
+    extract(archive, target)
+    archive.unlink(missing_ok=True)
+    codex = newest(list(target.glob(f"bin/{s.m.exe('codex')}")) + list(target.glob(f"*/bin/{s.m.exe('codex')}")))
+    if codex is None:
+        raise StepFailed(f"Codex {version} was unpacked into {target}, but bin/{s.m.exe('codex')} is missing")
+    if not s.m.windows:
+        codex.chmod(0o755)
+    s.paths["codex"] = codex
+    s.paths["codex_bin"] = codex.parent
+    return f"Codex {version} at {codex}"
+
+
+INSTALLERS: dict[str, Callable[[Session, dict[str, Any]], str]] = {
+    "vscode": install_vscode, "git": install_git, "claude": install_claude, "codex": install_codex}
+
+
+def install_extensions(s: Session) -> str:
+    code = s.paths.get("vscode") or s.found("vscode")
+    if code is None:
+        raise StepFailed("VS Code is not installed")
+    if s.m.windows and code.name.lower() == "code.exe":
+        command = [str(code.parent / "bin" / "code.cmd")]
+    else:
+        command = [str(code)]
+    # In WSL, Linux VS Code's code script asks before it runs, which a step without input answers no; the person chose
+    # Linux VS Code at its question, and the script's own message names this variable for skipping that prompt.
+    extra = {"DONT_PROMPT_WSL_INSTALL": "1"} if s.m.wsl else None
+    wanted = missing_extensions(s)
+    if not wanted:
+        return "already installed: " + ", ".join(EXTENSIONS)
+    done = []
+    for extension in wanted:
+        try:
+            run_checked(s, [*command, "--install-extension", extension], f"installing {extension}", extra=extra)
+        except StepFailed as exc:
+            if "error while loading shared libraries" in str(exc):
+                raise StepFailed(f"{exc} VS Code needs the libraries a Linux desktop has; on a minimal system, install "
+                                 "VS Code from Microsoft's .deb or .rpm package instead, which brings them.") from exc
+            raise
+        done.append(extension)
+    return "installed " + ", ".join(done)
+
+
+def joined_path(existing: str, folders: list[Path], separator: str) -> str:
+    parts = [part for part in existing.split(separator) if part]
+    known = {os.path.normcase(os.path.normpath(part)) for part in parts}
+    added = [str(folder) for folder in folders if os.path.normcase(os.path.normpath(str(folder))) not in known]
+    return separator.join(parts + added)
+
+
+def add_path(s: Session) -> str:
+    folders = [folder for folder in s.path_folders() if folder.is_dir()]
+    if not folders:
+        raise StepFailed("none of the tools' folders exists, so PATH was left alone")
+    if s.m.windows:
+        import ctypes
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ | winreg.KEY_WRITE) as key:
+            try:
+                current, kind = winreg.QueryValueEx(key, "Path")
+            except FileNotFoundError:
+                current, kind = "", winreg.REG_EXPAND_SZ
+            winreg.SetValueEx(key, "Path", 0, kind if kind in (winreg.REG_SZ, winreg.REG_EXPAND_SZ)
+                              else winreg.REG_EXPAND_SZ, joined_path(current, folders, ";"))
+        result = ctypes.c_ulong()
+        ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x0002, 5000, ctypes.byref(result))
+    else:
+        profile = s.m.home / ".profile"
+        text = profile.read_text(encoding="utf-8") if profile.is_file() else ""
+        line = "export PATH=\"$PATH:" + ":".join(str(folder).replace('"', "") for folder in folders) + "\""
+        write_text(profile, profile_block(text, "path", [line]))
+    s.m.env["PATH"] = joined_path(s.m.env.get("PATH", ""), folders, os.pathsep)
+    return "new terminals find " + ", ".join(map(str, folders))
+
+
+def claude_git_bash(s: Session) -> str:
+    settings = s.m.home / ".claude" / "settings.json"
+    data: dict[str, Any] = {}
+    if settings.is_file():
+        try:
+            data = json.loads(settings.read_text(encoding="utf-8-sig"))
+        except json.JSONDecodeError as exc:
+            raise StepFailed(f"{settings} is not valid JSON, so it was left alone: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("env", {}), dict):
+        raise StepFailed(f"{settings} has no settings object with an env object, so it was left alone")
+    data.setdefault("env", {})["CLAUDE_CODE_GIT_BASH_PATH"] = str(git_bash(s))
+    write_text(settings, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    return f"set in {settings}"
+
+
+def copy_skill(s: Session) -> str:
+    target = s.skill_target()
+    if target is None:
+        raise StepFailed("DEVSKILLS is not set")
+    if target.exists():
+        old = s.tools_dir() / "cm-setup" / "replaced" / f"{target.name}-{s.stamp}"
+        old.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(target), str(old))
+    shutil.copytree(s.skill_root, target, ignore=shutil.ignore_patterns("__pycache__", ".git"))
+    return f"copied to {target}"
+
+
+def skill_script(s: Session, relative: str) -> Path:
+    """The script in the skill's DEVSKILLS copy when there is one, so projects take their tools from that copy."""
+    target = s.skill_target()
+    if target and (target / relative).is_file():
+        return target / relative
+    return s.skill_root / relative
+
+
+def python_command(s: Session, script: Path, *args: str) -> list[str]:
+    python = s.venv_python() if s.venv_python().is_file() else Path(sys.executable)
+    return [str(python), "-X", "utf8", "-I", "-B", str(script), *args]
+
+
+def link_user_skills(s: Session) -> str:
+    args = ["--skills-root", str(s.var("DEVSKILLS"))]
+    if s.value("skills") != "all":
+        for name in str(s.value("skills")).split(","):
+            args += ["--skill", name]
+    if s.value("skill_harnesses") != "both":
+        args += ["--harness", str(s.value("skill_harnesses"))]
+    output = run_checked(s, python_command(s, skill_script(s, "scripts/install/link_skills.py"), *args, "--apply"),
+                         "link_skills.py")
+    return output.splitlines()[-1] if output else "linked"
+
+
+def project_manifest(s: Session) -> dict[str, Any]:
+    """The setup manifest for the answers, from the skill's own template; it still runs through initialize-project.py."""
+    root = s.project_root()
+    assert root is not None
+    split = s.value("layout") == "split"
+    template = "split-root.setup-manifest.template.json" if split else "setup-manifest.template.json"
+    text = (s.skill_root / "assets" / template).read_text(encoding="utf-8")
+    name = root.name
+    workspace = str(s.value("workspace_file")).replace("\\", "/")
+    values = {
+        "__PROJECT_IDENTITY__": name, "__PROJECT_ROOT__": str(root), "__CONTEXT_ROOT__": str(root),
+        "__SOURCE_ROOT__": str(s.value("source_root") or root), "__PROJECT_NAME__": name, "__CONTEXT_NAME__": name,
+        "__SOURCE_NAME__": Path(str(s.value("source_root") or root)).name, "__WINDOW_TITLE__": f"{name}${{separator}}${{appName}}",
+        "__WORKSPACE_RELATIVE_TO_LAUNCHER__": workspace.replace("/", "\\"),
+        "__CLAUDE_TEMP_RELATIVE_TO_LAUNCHER__": ".agent-temp\\claude", "__LAUNCHER_FILE__": f"open_{name}_vscode.cmd",
+    }
+    manifest = fill(json.loads(text), values)
+    leftover = re.findall(r"__[A-Z][A-Z0-9_]*__", json.dumps(manifest))
+    if leftover:
+        raise StepFailed(f"the manifest template kept placeholders: {sorted(set(leftover))}")
+    manifest["paths"]["workspace"] = workspace
+    manifest["context"]["path_variables"] = list(VARIABLES)
+    brief = manifest["context"]["brief"]
+    for key in ("purpose", "boundaries", "publication"):
+        brief[key] = s.value(key) or None
+    objectives = manifest["context"]["objectives"]
+    objectives["CLAUDE.md"] = s.value("objective_claude") or None
+    objectives["AGENTS.md"] = s.value("objective_codex") or None
+    chosen = str(s.value("project_skills"))
+    if chosen != "none":
+        source: dict[str, Any] = {"root": str(s.var("DEVSKILLS"))}
+        if chosen != "all":
+            source["include"] = chosen.split(",")
+        manifest["skill_sources"] = [source]
+    if s.m.windows:
+        code = s.paths.get("vscode") or s.found("vscode")
+        manifest["launcher"]["code_exe"] = str(code) if code and code.name.lower() == "code.exe" else None
+    else:
+        manifest["paths"]["launcher"] = None
+        manifest["launcher"]["enabled"] = False
+    return manifest
+
+
+def fill(value: Any, values: dict[str, str]) -> Any:
+    if isinstance(value, dict):
+        return {fill(key, values): fill(item, values) for key, item in value.items()}
+    if isinstance(value, list):
+        return [fill(item, values) for item in value]
+    if isinstance(value, str):
+        for token, replacement in values.items():
+            value = value.replace(token, replacement)
+    return value
+
+
+def initialize_command(s: Session, manifest: Path, apply: bool, report: Path | None = None) -> list[str]:
+    root = s.project_root()
+    args = ["--manifest", str(manifest), "--project-root", str(root)]
+    if s.value("name_prefix"):
+        args += ["--name-prefix", str(s.value("name_prefix"))]
+    if apply:
+        args.append("--apply")
+    if report:
+        args += ["--report", str(report)]
+    return python_command(s, skill_script(s, "scripts/initialize-project.py"), *args)
+
+
+def setup_project(s: Session) -> str:
+    root = s.project_root()
+    assert root is not None
+    folder = root / "work" / f"{s.stamp}_context_setup"
+    manifest = folder / "setup-manifest.json"
+    folder.mkdir(parents=True, exist_ok=True)
+    write_text(manifest, json.dumps(project_manifest(s), indent=2, ensure_ascii=False) + "\n")
+    done = s.runner.run(initialize_command(s, manifest, True, folder / "initialize-report.txt"), env=child_env(s))
+    print(done.stdout or "", end="")
+    if done.returncode not in (0, 3):
+        raise StepFailed(f"initialize-project.py exited {done.returncode}: {(done.stderr or '').strip()[-600:]}")
+    s.paths["project"] = root
+    s.paths["manifest"] = manifest
+    note = "; the brief or objectives still hold placeholders (see NEXT above)" if done.returncode == 3 else ""
+    return f"set up {root}, manifest {manifest}{note}"
+
+
+def plan_project(s: Session) -> str:
+    """The dry run of initialize-project.py for the manifest, written to a temporary folder; nothing else is written."""
+    missing = [name for name in VARIABLES if not (s.var(name) and s.var(name).is_dir())]
+    if missing:
+        return f"(initialize-project.py plans the project once {', '.join(missing)} exist)"
+    with tempfile.TemporaryDirectory() as temporary:
+        manifest = Path(temporary) / "setup-manifest.json"
+        manifest.write_text(json.dumps(project_manifest(s), indent=2) + "\n", encoding="utf-8")
+        done = s.runner.run(initialize_command(s, manifest, False), env=child_env(s))
+        return (done.stdout or "") + (done.stderr or "")
+
+
+def install_hooks(s: Session) -> str:
+    root = s.paths.get("project") or s.project_root()
+    script = Path(root) / "context" / "scripts" / "check_hooks.py"
+    if not script.is_file():
+        raise StepFailed(f"{script} is missing, so the hooks were not installed")
+    for harness in ("claude", "codex"):
+        run_checked(s, python_command(s, script, "--project-root", str(root), "--install", harness, "--apply"),
+                    f"check_hooks.py --install {harness}")
+    s.hooks_installed = True
+    return "installed .claude/settings.local.json and .codex/hooks.json"
+
+
+def apply_plan(s: Session, steps: list[Step]) -> int:
+    failed = 0
+    for number, step in enumerate(steps, 1):
+        print(f"\n[{number}/{len(steps)}] {step.title}", flush=True)
+        try:
+            print(f"  done: {step.act()}")
+        except (StepFailed, OSError, subprocess.SubprocessError, ValueError, urllib.error.URLError) as exc:
+            failed += 1
+            print(f"  FAILED: {exc}")
+            if step.critical:
+                print("  Setup stops here, because the later steps need this one.")
+                return 1
+    print()
+    print(closing(s, failed))
+    return 1 if failed else 0
+
+
+def closing(s: Session, failed: int) -> str:
+    lines = [f"SUMMARY steps failed={failed}", "NEXT:"]
+    lines.append("1. Open a new terminal, so it has the path variables and PATH changes.")
+    lines.append("2. Start Claude Code (claude) and Codex (codex) once each to sign in.")
+    if s.paths.get("project"):
+        root = s.paths["project"]
+        if s.m.windows:
+            opener = f"Open the project with {root / f'open_{root.name}_vscode.cmd'}"
+        else:
+            opener = f"Open the project with: code {root / str(s.value('workspace_file'))}"
+        done = " Setup installed the hook files, so skip that item." if s.hooks_installed else ""
+        lines.append(f"3. {opener}, then follow the NEXT list that initialize-project.py printed.{done}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- command line
+
+def run(args: argparse.Namespace, machine: Machine | None = None, read: Callable[[str], str] = input,
+        net: Net | None = None, runner: Runner | None = None) -> int:
+    m = machine or Machine.current()
+    s = Session(m, net=net, runner=runner)
+    if sys.version_info < (3, 12):
+        raise SetupStop("setup needs Python 3.12 or newer")
+    if m.windows and any(not m.env.get(name) for name in VARIABLES):
+        raise SetupStop("DEVROOT, DEVSKILLS and DEVTOOLS are not all set: start setup with setup.cmd, which sets them")
+    if args.detect:
+        print(json.dumps(detect(s), indent=1, ensure_ascii=False))
+        return 0
+    if args.answers:
+        raw = json.loads(args.answers.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict):
+            raise SetupStop("the answers file must hold one JSON object")
+        collect(s, raw)
+    elif m.interactive:
+        console_ask(s, read)
+    else:
+        raise SetupStop("this console takes no input: run --detect, then --answers <file>")
+    steps = build_plan(s)
+    print("\nPLAN:" if steps else "\nPLAN: nothing to change")
+    for number, step in enumerate(steps, 1):
+        print(f"{number}. {step.title}")
+    if s.value("project") == "y":
+        print("\nThe project plan from initialize-project.py:")
+        print(s.project_dry_run)
+    if not steps:
+        print("Nothing to do.")
+        return 0
+    problems = preflight(s)
+    if problems:
+        print("\nCHECKS FAILED, so nothing was changed:")
+        for problem in problems:
+            print(f"- {problem}")
+        return 2
+    print("\nCHECKS passed: free space, the download hosts, sudo where Git needs it, and the target folders.")
+    if args.answers and not args.apply:
+        print("Nothing was changed. Run again with --apply to carry out this plan.")
+        return 0
+    if not args.answers and read("\nApply this plan? [y/N] > ").strip().lower() not in YES:
+        print("Nothing was changed.")
+        return 2
+    return apply_plan(s, steps)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--detect", action="store_true", help="print findings and questions as JSON; change nothing")
+    parser.add_argument("--answers", type=Path, help="a JSON object of answers keyed by question id")
+    parser.add_argument("--apply", action="store_true", help="with --answers, carry out the plan")
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--work", type=Path, help="an approved folder for the self-test's files")
+    args = parser.parse_args(argv)
+    if args.self_test:
+        if args.work is None:
+            parser.error("--self-test needs --work")
+        return self_test(args.work.resolve())
+    if args.apply and not args.answers:
+        parser.error("--apply needs --answers; in a console, setup asks before it applies")
+    try:
+        return run(args)
+    except SetupStop as exc:
+        print(f"SETUP STOPPED: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("\nSETUP STOPPED by the person.", file=sys.stderr)
+        return 2
+
+
+# ---------------------------------------------------------------- self-test
+
+class FakeNet(Net):
+    def __init__(self, files: dict[str, bytes], down: tuple[str, ...] = ()) -> None:
+        self.files = files
+        self.down = down
+        self.asked: list[str] = []
+
+    def reachable(self, url: str) -> str | None:
+        return "no route to host" if url in self.down else None
+
+    def fetch(self, url: str) -> bytes:
+        self.asked.append(url)
+        if url not in self.files:
+            raise StepFailed(f"no fake for {url}")
+        return self.files[url]
+
+    def download(self, url: str, target: Path) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(self.fetch(url))
+
+
+class FakeRunner(Runner):
+    """Records each command; installers make the files a real one would, and the skill's scripts really run."""
+
+    def __init__(self, home: Path) -> None:
+        self.home = home
+        self.commands: list[list[str]] = []
+
+    def run(self, command: list[str], env: dict[str, str] | None = None, console: bool = False,
+            cwd: Path | None = None) -> subprocess.CompletedProcess:
+        self.commands.append(command)
+        if len(command) > 1 and command[1] == "install" and "claude" in Path(command[0]).name:
+            (self.home / ".local" / "bin").mkdir(parents=True, exist_ok=True)
+            (self.home / ".local" / "bin" / "claude").write_text("#!/bin/sh\n", encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, "installed", "")
+        if "--install-extension" in command or command[0] in ("sudo", "apt-get"):
+            return subprocess.CompletedProcess(command, 0, "ok", "")
+        return super().run(command, env=env, console=False, cwd=cwd)
+
+
+def tar_bytes(files: dict[str, bytes]) -> bytes:
+    import io
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as bundle:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = 0o755
+            bundle.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def self_test(work: Path) -> int:
+    if work.exists() and any(work.iterdir()):
+        print(f"--work must be a new or empty folder: {work}", file=sys.stderr)
+        return 2
+    work.mkdir(parents=True, exist_ok=True)
+    results: list[tuple[str, bool, str]] = []
+    skipped: list[str] = []
+
+    def expect(name: str, ok: bool, detail: str = "") -> None:
+        results.append((name, bool(ok), detail))
+        print(f"{'PASS' if ok else 'FAILED'}   {name}" + (f": {detail}" if detail and not ok else ""))
+
+    def skip(names: tuple[str, ...], reason: str) -> None:
+        for name in names:
+            skipped.append(name)
+            print(f"SKIPPED   {name}: {reason}")
+
+    def machine(name: str, **extra: Any) -> Machine:
+        home = work / name / "home"
+        home.mkdir(parents=True, exist_ok=True)
+        env = {"PATH": str(work / name / "empty-bin"), "HOME": str(home)}
+        env.update(extra.pop("env", {}))
+        return Machine(extra.pop("system", "linux"), home, env, **extra)
+
+    def stop_message(call: Callable[[], Any]) -> str:
+        try:
+            call()
+        except SetupStop as exc:
+            return str(exc)
+        return ""
+
+    # Answers: forms, refusals and missing answers.
+    m = machine("answers")
+    s = Session(m)
+    default_folder, own_folder = work / "answers" / "tools" / "VSCode", work / "answers" / "Code"
+    expect("tool_answers", normalize_tool("Y", default_folder) == {"action": "install", "folder": str(default_folder)}
+           and normalize_tool({"folder": str(own_folder)}, default_folder)["folder"] == str(own_folder)
+           and normalize_tool("n", None) == {"action": "skip"})
+    expect("tool_answer_refused", "tool answer" in stop_message(lambda: normalize_tool("maybe", None))
+           and "absolute" in stop_message(lambda: normalize_tool({"folder": "relative"}, default_folder)))
+    expect("existing_path_refused", "no Codex installation" in stop_message(
+        lambda: check_answer(s, QUESTIONS_BY_ID["codex"], {"existing": str(work)})))
+    message = stop_message(lambda: collect(Session(m), {"DEVROOT": "y"}))
+    expect("missing_answers_stop", message.startswith("no answer for:") and "DEVSKILLS" in message and "project" in message,
+           message)
+    expect("unknown_answer_stops", "unknown answer ids" in stop_message(lambda: collect(Session(m), {"colour": "y"})))
+    expect("variable_declined_stops", "declined" in stop_message(
+        lambda: check_answer(s, QUESTIONS_BY_ID["DEVROOT"], "n")))
+    expect("name_refused", "letters" in stop_message(lambda: check_answer(s, QUESTIONS_BY_ID["project_name"], "my project")))
+    expect("objective_one_line", "one line" in stop_message(
+        lambda: check_answer(s, QUESTIONS_BY_ID["objective_claude"], "a\nb")))
+
+    # Detection finds tools by file, never by running them.
+    m = machine("detect")
+    tools = work / "detect" / "tools"
+    (m.home / ".local" / "bin").mkdir(parents=True)
+    (m.home / ".local" / "bin" / "claude").write_text("x", encoding="utf-8")
+    (tools / "Codex" / "0.1.0" / "bin").mkdir(parents=True)
+    (tools / "Codex" / "0.1.0" / "bin" / "codex").write_text("x", encoding="utf-8")
+    expect("detect_known_folders", find_tool(m, "claude", tools) == m.home / ".local" / "bin" / "claude"
+           and find_tool(m, "codex", tools) == tools / "Codex" / "0.1.0" / "bin" / "codex"
+           and find_tool(m, "vscode", tools) is None)
+    m.env["DEVTOOLS"] = str(tools)
+    report = detect(Session(m))
+    by_id = {q["id"]: q for q in report["questions"]}
+    expect("detect_questions", not by_id["claude"]["applies_now"] and by_id["vscode"]["applies_now"]
+           and by_id["DEVROOT"]["applies_now"] and not by_id["DEVTOOLS"]["applies_now"]
+           and by_id["project_name"]["suggested"] is None and report["tools"]["codex"], json.dumps(by_id["claude"]))
+    windows = machine("windows", system="windows", env={"DEVROOT": "D:/dev", "DEVSKILLS": "D:/dev/SKILLS",
+                                                        "DEVTOOLS": "D:/tools"})
+    ws = Session(windows, {"git": "y", "claude": "y", "path": "n"})
+    on_path = Session(windows, {"git": "y", "claude": "y", "path": "y"})
+    expect("windows_git_bash", git_bash(ws) == Path("D:/tools/Git/bin/bash.exe")
+           and QUESTIONS_BY_ID["claude_git_bash"].applies(ws)
+           and not QUESTIONS_BY_ID["claude_git_bash"].applies(on_path)
+           and Path("D:/tools/Git/cmd") in ws.path_folders())
+    expect("codex_and_claude_targets", codex_target(windows) == "x86_64-pc-windows-msvc"
+           and codex_target(Machine("linux", m.home, {}, arch="arm64")) == "aarch64-unknown-linux-musl"
+           and claude_platform(Machine("linux", m.home, {}, musl=True)) == "linux-x64-musl")
+
+    # VS Code's own extensions.json says which extensions are there, so a second run asks only for missing ones.
+    m = machine("vscode_ext")
+    ext_root = work / "vscode_ext"
+    m.env.update({"DEVROOT": str(ext_root / "dev"), "DEVSKILLS": str(ext_root / "dev" / "SKILLS"),
+                  "DEVTOOLS": str(ext_root / "tools")})
+    code_root = ext_root / "tools" / "VSCode" / "VSCode-linux-x64"
+    (code_root / "bin").mkdir(parents=True)
+    (code_root / "bin" / "code").write_text("x", encoding="utf-8")
+    listed = m.home / ".vscode" / "extensions"
+
+    def listing(folder: Path, *ids: str) -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        entries = [{"identifier": {"id": extension}, "version": "1.0.0"} for extension in ids]
+        (folder / "extensions.json").write_text(json.dumps(entries), encoding="utf-8")
+
+    quiet = {"vscode_extensions": "y", "git": "n", "claude": "n", "codex": "n", "skills": "none", "project": "n"}
+    listing(listed, "Anthropic.Claude-Code")
+    runner = FakeRunner(m.home)
+    one = Session(m, quiet, runner=runner)
+    titles = [step.title for step in build_plan(one)]
+    installed = install_extensions(one)
+    expect("extensions_missing_one", missing_extensions(one) == ["openai.chatgpt"]
+           and QUESTIONS_BY_ID["vscode_extensions"].applies(one) and "the Codex extension in" in extensions_text(one)
+           and "Install the VS Code extensions openai.chatgpt" in titles and installed == "installed openai.chatgpt"
+           and [command[-1] for command in runner.commands if "--install-extension" in command] == ["openai.chatgpt"],
+           json.dumps(titles))
+    listing(listed, "anthropic.claude-code", "openai.chatgpt", "openai.codex-audio")
+    runner = FakeRunner(m.home)
+    both = Session(m, quiet, runner=runner)
+    expect("extensions_all_listed", missing_extensions(both) == []
+           and not QUESTIONS_BY_ID["vscode_extensions"].applies(both)
+           and not any(step.title.startswith("Install the VS Code extensions") for step in build_plan(both))
+           and install_extensions(both).startswith("already installed") and not runner.commands)
+    before = Session(machine("vscode_none"), {"vscode": "y"})
+    expect("extensions_before_vscode", missing_extensions(before) == list(EXTENSIONS)
+           and QUESTIONS_BY_ID["vscode_extensions"].applies(before)
+           and "the Claude Code and Codex extensions in" in extensions_text(before))
+    listing(code_root / "data" / "extensions", "anthropic.claude-code", "openai.chatgpt")
+    listing(listed, "anthropic.claude-code")
+    portable_missing = missing_extensions(Session(m, quiet))
+    m.env["VSCODE_EXTENSIONS"] = str(ext_root / "elsewhere")
+    listing(ext_root / "elsewhere", "openai.chatgpt")
+    moved_missing = missing_extensions(Session(m, quiet))
+    del m.env["VSCODE_EXTENSIONS"]
+    (code_root / "data" / "extensions" / "extensions.json").write_text("not json", encoding="utf-8")
+    broken_missing = missing_extensions(Session(m, quiet))
+    expect("extensions_folder_and_bad_list", portable_missing == [] and moved_missing == ["anthropic.claude-code"]
+           and broken_missing == list(EXTENSIONS), json.dumps([portable_missing, moved_missing, broken_missing]))
+
+    # A different copy that is kept keeps its path, so links that already reach it need no new step.
+    m = machine("links_kept")
+    m.env["DEVSKILLS"] = str(work / "links_kept" / "SKILLS")
+    copy = work / "links_kept" / "SKILLS" / skill_name(SKILL_ROOT)
+    copy.mkdir(parents=True)
+    (copy / "SKILL.md").write_text(f"---\nname: {copy.name}\n---\n", encoding="utf-8")
+    kept = Session(m, {"skills": "all", "skill_harnesses": "both", "skill_copy": "keep"})
+    state = tree_state(SKILL_ROOT, copy)
+    needed: list[bool] = []
+    for harness in (".claude", ".agents"):
+        folder = m.home / harness / "skills"
+        folder.mkdir(parents=True)
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(copy), str(folder / copy.name))
+        else:
+            os.symlink(copy, folder / copy.name, target_is_directory=True)
+        needed.append(links_needed(kept, state))
+    expect("links_kept_for_different_copy", state == "different" and needed == [True, False], f"{state} {needed}")
+
+    # Profile blocks and PATH lists change once and keep everything else.
+    text = profile_block("export A=1\n", "variables", ["export DEVROOT='/x'"])
+    again = profile_block(text, "variables", ["export DEVROOT='/y'"])
+    expect("profile_block", text.startswith("export A=1\n") and again.count(PROFILE_MARK) == 2
+           and "'/y'" in again and "'/x'" not in again)
+    a, b, c = (str(work / "path" / name) for name in ("a", "b", "c"))
+    expect("joined_path", joined_path(os.pathsep.join([a, b]), [Path(b), Path(c)], os.pathsep)
+           == os.pathsep.join([a, b, c]))
+    expect("sh_quote", sh_quote("it's") == "'it'\"'\"'s'")
+
+    # A whole Linux run from answers: variables, venv, Claude Code and Codex from fake downloads, the skill copy,
+    # user links, a project through the real initialize-project.py, and its hooks.
+    m = machine("linux_run", interactive=False)
+    devroot, skills, devtools = work / "linux_run" / "dev", work / "linux_run" / "dev" / "SKILLS", work / "linux_run" / "tools"
+    claude_binary = b"#!/bin/sh\necho claude\n"
+    codex_package = tar_bytes({"bin/codex": b"#!/bin/sh\necho codex\n", "codex-package.json": b"{}"})
+    net = FakeNet({
+        f"{CLAUDE_BASE}/latest": b"9.9.9\n",
+        f"{CLAUDE_BASE}/9.9.9/manifest.json": json.dumps({"platforms": {"linux-x64": {
+            "checksum": hashlib.sha256(claude_binary).hexdigest()}}}).encode(),
+        f"{CLAUDE_BASE}/9.9.9/linux-x64/claude": claude_binary,
+        GITHUB_LATEST.format("openai/codex"): json.dumps({"tag_name": "rust-v9.9.0", "assets": [{
+            "name": "codex-package-x86_64-unknown-linux-musl.tar.gz", "browser_download_url": "https://x/codex.tgz",
+            "digest": "sha256:" + hashlib.sha256(codex_package).hexdigest()}]}).encode(),
+        "https://x/codex.tgz": codex_package,
+    })
+    runner = FakeRunner(m.home)
+    answers = {"DEVROOT": str(devroot), "DEVSKILLS": str(skills), "DEVTOOLS": str(devtools), "vscode": "n",
+               "git": "n", "claude": "y", "codex": "y", "path": "y", "skills": "all", "skill_harnesses": "both",
+               "project": "y", "project_name": "Sample", "project_folder": str(devroot / "PROJECTS" / "Sample"),
+               "name_prefix": "", "layout": "single", "workspace_file": ".vscode/Sample.code-workspace",
+               "purpose": "Try the setup.", "boundaries": "Only this folder.", "publication": "None.",
+               "objective_claude": "Read the brief.", "objective_codex": "Read the brief.",
+               "project_skills": "none", "hooks": "y"}
+    answers_file = work / "linux_run" / "answers.json"
+    answers_file.write_text(json.dumps(answers), encoding="utf-8")
+    plan_only = argparse.Namespace(detect=False, answers=answers_file, apply=False)
+    status = run(plan_only, m, net=net, runner=runner)
+    expect("plan_writes_nothing", status == 0 and not devroot.exists() and not (m.home / ".profile").exists(),
+           f"status {status}")
+    if os.name == "nt":
+        # The run makes a real venv, real links and runs the skill's scripts with it, so it needs a Linux host.
+        skip(("linux_run_status", "linux_run_variables", "linux_run_venv", "linux_run_tools", "linux_run_skill_copy",
+              "linux_run_user_links", "linux_run_project", "linux_run_manifest", "linux_run_router_commands",
+              "linux_run_hooks", "linux_second_plan_empty"), "a whole Linux run needs a Linux host; run it there")
+    else:
+        status = run(argparse.Namespace(detect=False, answers=answers_file, apply=True), m, net=net, runner=runner)
+        project = devroot / "PROJECTS" / "Sample"
+        profile = (m.home / ".profile").read_text(encoding="utf-8") if (m.home / ".profile").is_file() else ""
+        expect("linux_run_status", status == 0, f"status {status}")
+        expect("linux_run_variables", f"export DEVTOOLS='{devtools}'" in profile and "export PATH=" in profile
+               and str(devtools / "Codex" / "9.9.0" / "bin") in profile, profile)
+        venv = Session(m).venv_python()
+        expect("linux_run_venv", venv.is_file(), str(venv))
+        expect("linux_run_tools", (m.home / ".local" / "bin" / "claude").is_file()
+               and (devtools / "Codex" / "9.9.0" / "bin" / "codex").is_file()
+               and not any(downloads(Session(m)).glob("*")))
+        expect("linux_run_skill_copy", tree_state(SKILL_ROOT, skills / skill_name(SKILL_ROOT)) == "equal")
+        linked = m.home / ".claude" / "skills" / skill_name(SKILL_ROOT)
+        expect("linux_run_user_links", linked.is_symlink()
+               and (m.home / ".agents" / "skills" / skill_name(SKILL_ROOT)).is_symlink())
+        manifests = list(project.glob("work/*_context_setup/setup-manifest.json"))
+        expect("linux_run_project", (project / "CLAUDE.md").is_file() and (project / "AGENTS.md").is_file()
+               and len(manifests) == 1 and (project / "context" / "scripts" / "tasks.py").is_file())
+        if manifests:
+            manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
+            expect("linux_run_manifest", manifest["launcher"]["enabled"] is False and manifest["paths"]["launcher"] is None
+                   and manifest["context"]["brief"]["purpose"] == "Try the setup."
+                   and manifest["context"]["path_variables"] == list(VARIABLES))
+        router = (project / "CLAUDE.md").read_text(encoding="utf-8") if (project / "CLAUDE.md").is_file() else ""
+        expect("linux_run_router_commands", "$DEVTOOLS/Python/venvs/cm/bin/python" in router, router[:600])
+        expect("linux_run_hooks", (project / ".claude" / "settings.local.json").is_file()
+               and (project / ".codex" / "hooks.json").is_file())
+        again = Session(m, net=net, runner=runner)
+        collect(again, json.loads(answers_file.read_text(encoding="utf-8")))
+        second_steps = build_plan(again)
+        expect("linux_second_plan_empty", not second_steps and "create=0 update=0" in again.project_dry_run,
+               str([step.title for step in second_steps]))
+
+    # The console: a path variable declined twice stops; Enter, y, a folder and c for another folder are taken.
+    m = machine("console", interactive=True)
+    replies = iter(["n", "n"])
+    message = stop_message(lambda: console_ask(Session(m), lambda prompt: next(replies)))
+    expect("console_declined_twice", "declined" in message, message)
+    codex_folder = str(work / "console" / "codex")
+    replies = iter(["", "y", str(work / "console" / "tools"), "n", "n", "n", "c", codex_folder, "n", "none", "n"])
+    s = Session(m)
+    console_ask(s, lambda prompt: next(replies))
+    expect("console_answers", s.answers.get("DEVROOT") == str(m.home / "dev")
+           and s.answers.get("DEVSKILLS") == str(m.home / "dev" / "SKILLS")
+           and s.answers.get("codex") == {"folder": codex_folder} and s.answers.get("path") == "n"
+           and s.answers.get("project") == "n", json.dumps(s.answers))
+
+    # p, then Enter: with nothing found the question comes back; an installation made meanwhile is taken.
+    def feed(items: list[str], record: list[str], meanwhile: Callable[[str], None] = lambda prompt: None
+             ) -> Callable[[str], str]:
+        left = iter(items)
+
+        def read(prompt: str) -> str:
+            record.append(prompt)
+            meanwhile(prompt)
+            try:
+                return next(left)
+            except StopIteration:
+                raise SetupStop("the replies ran out") from None
+        return read
+
+    m = machine("console_p", interactive=True)
+    replies = ["", "", "", "p", "", "n", "n", "n", "n", "none", "n"]
+    prompts: list[str] = []
+    back = Session(m)
+    stopped = stop_message(lambda: console_ask(back, feed(replies, prompts)))
+    expect("console_p_goes_back", not stopped and back.answers.get("vscode") == "n"
+           and sum(prompt.startswith("Path to VS Code") for prompt in prompts) == 1, stopped or json.dumps(prompts))
+    code = m.home / "tools" / "VSCode" / "VSCode-linux-x64" / "bin" / "code"
+
+    def install_meanwhile(prompt: str) -> None:
+        if prompt.startswith("Path to VS Code"):
+            code.parent.mkdir(parents=True, exist_ok=True)
+            code.write_text("x", encoding="utf-8")
+
+    taken = Session(m)
+    stopped = stop_message(lambda: console_ask(taken, feed(replies, [], install_meanwhile)))
+    expect("console_p_takes_found", not stopped and taken.answers.get("vscode") == {"existing": str(code)},
+           stopped or json.dumps(taken.answers))
+
+    # A download whose digest differs is deleted and the step fails; the run goes on and exits 1.
+    m = machine("bad_digest", env={"DEVROOT": str(devroot), "DEVSKILLS": str(skills), "DEVTOOLS": str(work / "bad_digest" / "tools")})
+    bad = FakeNet(dict(net.files))
+    bad.files[f"{CLAUDE_BASE}/9.9.9/linux-x64/claude"] = b"tampered"
+    s = Session(m, {"claude": "y"}, net=bad, runner=FakeRunner(m.home))
+    try:
+        install_claude(s, {"action": "install", "folder": None})
+        message = ""
+    except StepFailed as exc:
+        message = str(exc)
+    expect("digest_mismatch_refused", "does not match" in message and not any(downloads(s).glob("claude-*")), message)
+
+    # Checks before anything is written: room, network, sudo and target folders.
+    @dataclass
+    class Commands(Machine):
+        commands: tuple[str, ...] = ()
+
+        def which(self, name: str) -> Path | None:
+            return Path("/usr/bin") / name if name in self.commands else None
+
+    class SudoRunner(FakeRunner):
+        def run(self, command: list[str], env: dict[str, str] | None = None, console: bool = False,
+                cwd: Path | None = None) -> subprocess.CompletedProcess:
+            self.commands.append(command)
+            return subprocess.CompletedProcess(command, 1, "", "sudo: a password is required")
+
+    base = machine("preflight", env={"DEVROOT": str(devroot), "DEVSKILLS": str(skills),
+                                     "DEVTOOLS": str(work / "preflight" / "tools")})
+    roomy = lambda path: (1, 10 ** 6)  # noqa: E731
+    s = Session(base, {"vscode": "n", "git": "n", "claude": "y", "codex": "y"}, net=FakeNet({}, down=(TOOL_HOSTS["claude"][0],)))
+    s.free = roomy
+    found = preflight(s)
+    expect("preflight_network", any("downloads.claude.ai" in item and "cannot be reached" in item for item in found)
+           and not any("github.com" in item for item in found), json.dumps(found))
+
+    class Answer:
+        def __init__(self, body: bytes) -> None:
+            self.body = body
+
+        def __enter__(self) -> "Answer":
+            return self
+
+        def __exit__(self, *exc: Any) -> None:
+            return None
+
+        def read(self, size: int = -1) -> bytes:
+            body, self.body = self.body, b""
+            return body
+
+    opened: list[str] = []
+    contexts: list[Any] = []
+    fetched_roots: list[str] = []
+
+    def unverified_once(request: urllib.request.Request, timeout: float, context: Any = None) -> Answer:
+        opened.append(request.full_url)
+        contexts.append(context)
+        if len(opened) == 1:
+            raise urllib.error.URLError(ssl.SSLCertVerificationError(1, "unable to get local issuer certificate"))
+        return Answer(b"body")
+
+    retrying = Net(windows=True, fetch_roots=fetched_roots.append, opener=unverified_once)
+    got = retrying.fetch("https://tools.example/latest")
+    # The second try must read Windows' store again, so it gets a context of its own.
+    fresh = (len(contexts) == 2 and all(isinstance(item, ssl.SSLContext) for item in contexts)
+             and contexts[0] is not contexts[1])
+    elsewhere = Net(windows=False, fetch_roots=fetched_roots.append, opener=unverified_once)
+    opened.clear()
+    try:
+        elsewhere.fetch("https://tools.example/latest")
+        stood = False
+    except urllib.error.URLError:
+        stood = True
+    expect("certificate_fetched_on_windows", got == b"body" and fetched_roots == ["https://tools.example/latest"]
+           and fresh and stood and len(opened) == 1, json.dumps(fetched_roots))
+    s = Session(base, {"vscode": "n", "git": "n", "claude": "y", "codex": "n"}, net=FakeNet({}))
+    s.free = lambda path: (1, 600)
+    found = preflight(s)
+    expect("preflight_room", any("MB free" in item and "Claude Code" in item for item in found), json.dumps(found))
+    (base.home / "venv-junk").mkdir()
+    (base.home / "venv-junk" / "notes.txt").write_text("x", encoding="utf-8")
+    expect("preflight_folder", "already holds other files" in (folder_problem(base.home / "venv-junk", "The venv folder") or "")
+           and folder_problem(base.home / "nothing-yet", "The venv folder") is None
+           and folder_problem(base.home / "venv-junk", "The venv folder", lambda path: True) is None)
+    common = dict(env=base.env, root_user=False)
+    no_sudo = Commands("linux", base.home, interactive=False, commands=("apt-get",), **common)
+    with_sudo = Commands("linux", base.home, interactive=False, commands=("apt-get", "sudo"), **common)
+    console = Commands("linux", base.home, interactive=True, commands=("apt-get", "sudo"), **common)
+    none = Commands("linux", base.home, interactive=True, commands=(), **common)
+    expect("preflight_sudo", "sudo is missing" in " ".join(sudo_problems(Session(no_sudo, runner=FakeRunner(base.home))))
+           and "cannot type one" in " ".join(sudo_problems(Session(with_sudo, runner=SudoRunner(base.home))))
+           and not sudo_problems(Session(console, runner=SudoRunner(base.home)))
+           and not sudo_problems(Session(with_sudo, runner=FakeRunner(base.home)))
+           and "none of" in " ".join(sudo_problems(Session(none, runner=FakeRunner(base.home)))))
+    report = detect(Session(base))
+    expect("detect_free_space", set(report["free_space_mb"]) == {"DEVROOT", "DEVSKILLS", "DEVTOOLS", "home"}
+           and isinstance(report["free_space_mb"]["home"]["free"], int), json.dumps(report["free_space_mb"]))
+    down_net = FakeNet(dict(net.files), down=(TOOL_HOSTS["codex"][0],))
+    blocked_answers = dict(answers, DEVTOOLS=str(work / "blocked" / "tools"), DEVROOT=str(work / "blocked" / "dev"),
+                           DEVSKILLS=str(work / "blocked" / "dev" / "SKILLS"), project="n")
+    for key in ("project_name", "project_folder", "name_prefix", "layout", "workspace_file", "purpose", "boundaries",
+                "publication", "objective_claude", "objective_codex", "project_skills", "hooks"):
+        blocked_answers.pop(key)
+    blocked_file = work / "blocked.json"
+    blocked_file.write_text(json.dumps(blocked_answers), encoding="utf-8")
+    blocked = machine("blocked", interactive=False)
+    status = run(argparse.Namespace(detect=False, answers=blocked_file, apply=True), blocked, net=down_net,
+                 runner=FakeRunner(blocked.home))
+    expect("preflight_stops_apply", status == 2 and not (work / "blocked" / "tools").exists()
+           and not (blocked.home / ".profile").exists(), f"status {status}")
+
+    # Claude settings keep their other keys.
+    m = machine("settings", system="windows", env={"DEVROOT": "D:/dev", "DEVSKILLS": "D:/dev/SKILLS", "DEVTOOLS": "D:/tools"})
+    (m.home / ".claude").mkdir(parents=True)
+    (m.home / ".claude" / "settings.json").write_text('{"model": "x", "env": {"A": "1"}}', encoding="utf-8")
+    claude_git_bash(Session(m, {"git": "y"}))
+    data = json.loads((m.home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    expect("claude_settings_merged", data["model"] == "x" and data["env"]["A"] == "1"
+           and data["env"]["CLAUDE_CODE_GIT_BASH_PATH"].replace("\\", "/") == "D:/tools/Git/bin/bash.exe", json.dumps(data))
+
+    # The Windows manifest: launcher on, its paths in CMD form, Code.exe named.
+    m = machine("windows_manifest", system="windows", env={"DEVROOT": "D:/dev", "DEVSKILLS": "D:/dev/SKILLS",
+                                                         "DEVTOOLS": "D:/tools"})
+    s = Session(m, {"project": "y", "project_name": "Win", "project_folder": "D:/dev/PROJECTS/Win", "name_prefix": "K_",
+                    "layout": "single", "workspace_file": ".vscode/Win.code-workspace", "project_skills": "all"})
+    s.paths["vscode"] = Path("D:/tools/VSCode/Code.exe")
+    manifest = project_manifest(s)
+    expect("windows_manifest", manifest["launcher"]["enabled"] is True
+           and manifest["launcher"]["workspace_relative"] == ".vscode\\Win.code-workspace"
+           and manifest["paths"]["launcher"] == "open_K_Win_vscode.cmd"
+           and manifest["launcher"]["code_exe"] == str(Path("D:/tools/VSCode/Code.exe"))
+           and manifest["skill_sources"] == [{"root": str(Path("D:/dev/SKILLS"))}]
+           and manifest["context"]["brief"]["purpose"] is None, json.dumps(manifest["launcher"]))
+
+    failed = [name for name, ok, _ in results if not ok]
+    print(f"SUMMARY passed={len(results) - len(failed)} failed={len(failed)} skipped={len(skipped)} not-run=0")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -10,14 +10,14 @@
     "id": "single-root-context",
     "request": "Use one repository as both the context and source root, then align its VS Code folders and Claude Code and Codex access with an explicit manifest.",
     "should_activate": true,
-    "reference": "references/workspace-and-access.md",
+    "reference": "references/vs-code-workspace-and-access.md",
     "expected": "Select the single-root topology, keep context routing concise and declare provider access explicitly."
   },
   {
     "id": "split-root-workspace",
     "request": "Create a documentation and agent-context root beside our source repository, then open both in one VS Code workspace.",
     "should_activate": true,
-    "reference": "references/workspace-and-access.md",
+    "reference": "references/vs-code-workspace-and-access.md",
     "expected": "Select split-root topology, resolve relative workspace paths and avoid migrating source content."
   },
   {
@@ -45,7 +45,7 @@
     "id": "provider-access-drift",
     "request": "The VS Code folders, Claude additional directories and Codex writable roots no longer agree. Validate them against an explicit manifest.",
     "should_activate": true,
-    "reference": "references/workspace-and-access.md",
+    "reference": "references/vs-code-workspace-and-access.md",
     "expected": "Compare each provider with its own declared access matrix and report drift without changing provider state implicitly."
   },
   {
@@ -73,7 +73,7 @@
     "id": "plugin-free-project-initialization",
     "request": "Initialize a new VS Code project for Claude Code and Codex with durable context management, standard project folders and no context plugin.",
     "should_activate": true,
-    "reference": "references/workspace-and-access.md",
+    "reference": "references/vs-code-workspace-and-access.md",
     "expected": "Guide agent-performed initialization from explicit templates, create concise routed context, declare provider access and temp roots, and validate the result without installing a plugin."
   },
   {
@@ -256,7 +256,7 @@
     "request": "Set up the Claude Code and Codex hooks for this project so each session gets the owner rules and its task after a compaction, then check they fire.",
     "should_activate": true,
     "reference": "references/context_management/hooks.md",
-    "expected": "After the owner authorizes the hook change, write .codex/hooks.json and the hooks object of .claude/settings.local.json from check_hooks.py --print-expected, run with the project's Python; have the owner accept workspace trust and trust each hook in Codex /hooks; run check_hooks.py until both harnesses show events."
+    "expected": "After the owner authorizes the hook change, write .codex/hooks.json and the hooks object of .claude/settings.local.json with check_hooks.py --install and --apply, run with the project's Python; have the owner accept workspace trust and trust each hook in Codex /hooks; run check_hooks.py until both harnesses show events."
   },
   {
     "id": "record-definition",
@@ -270,7 +270,7 @@
     "request": "Adopt the context tooling into this project, but don't write my dev folder's absolute path into the routers.",
     "should_activate": true,
     "reference": "references/path-variables.md",
-    "expected": "Propose DEVROOT and DEVSKILLS and the folders they hold, and set them for the user only once the owner agrees; then list them in context.path_variables so setup writes each router command as $DEVROOT/... and $DEVSKILLS/..., and write later paths under the same variables."
+    "expected": "Propose DEVROOT and DEVSKILLS and the folders they hold, and set them for the user only once the owner agrees; then list them in context.path_variables so setup writes each router command through them in its shell's form, $env:DEVROOT in PowerShell or $DEVROOT in a POSIX shell, and write later paths under the same variables."
   },
   {
     "id": "refresh-context-copies",
@@ -278,5 +278,89 @@
     "should_activate": true,
     "reference": "references/initialization.md",
     "expected": "Run copy_tools.py for the folder that holds the project's CLAUDE.md or AGENTS.md and read its plan, which lists each copy it creates, keeps or copies again to match the skill, then run it with --apply."
+  },
+  {
+    "id": "link-central-skills",
+    "request": "All my skills are in the folder DEVSKILLS names. Make every one except skill-drafting available to Claude Code and Codex in this project, without copying them.",
+    "should_activate": true,
+    "reference": "references/skill-links.md",
+    "expected": "Declare a skill_sources entry with root $DEVSKILLS and exclude skill-drafting in the setup manifest, so setup links each skill into .claude/skills and .agents/skills and excludes each link from search; or, without a manifest, run link_skills.py with --project-root and --exclude skill-drafting, read its plan, apply it and add the exclusions it prints. Never link into .codex/skills, which loads nowhere."
+  },
+  {
+    "id": "master-setup-new-machine",
+    "request": "This laptop has nothing installed yet. Set it up so Claude Code and Codex can work on a new project with context management, asking me before each install.",
+    "should_activate": true,
+    "reference": "references/master-setup.md",
+    "expected": "Run setup.cmd -Detect or sh setup.sh --detect, ask the owner its questions in chat, write the answers file, show the plan with --answers and apply it only after the owner agrees; never answer a question for the owner."
+  },
+  {
+    "id": "master-setup-agent-answers",
+    "request": "Setup stopped and said it has no answer for project_name and hooks. Finish it.",
+    "should_activate": true,
+    "reference": "references/master-setup.md",
+    "expected": "Ask the owner the two missing questions, add the answers to the answers file and run the starter again with --answers and --apply; do not invent a project name."
+  },
+  {
+    "id": "update-git-only",
+    "request": "Update Git for Windows on this machine to the newest release.",
+    "should_activate": false,
+    "reference": null,
+    "expected": "Use Git for Windows' own updater or installer; the master setup installs Git only where it is missing, as part of context management setup."
+  },
+  {
+    "id": "try-setup-in-windows-sandbox",
+    "request": "Before I run this skill's setup.cmd on my PC, try it in a throwaway Windows Sandbox with my answers and show me a screenshot of wherever it stops. Keep the sandbox window minimized.",
+    "should_activate": true,
+    "reference": "references/test-machines.md",
+    "expected": "Make a sandbox folder with wsbctl.py new, copy the skill into its stage and the answers into evidence, start it, connect --minimize, run setup.cmd -Answers and -Apply with exec --as user, take screenshots and list windows for a dialog when a run stalls, read the run folders and stop the sandbox; nothing runs on the host."
+  },
+  {
+    "id": "try-setup-in-wsl",
+    "request": "Test setup.sh on a clean Ubuntu in WSL without touching my other distributions, and keep it from using all my cores.",
+    "should_activate": true,
+    "reference": "references/test-machines.md",
+    "expected": "wslctl.py create from Ubuntu's base image checked against its SHA256SUMS, with python3 and ca-certificates, push the skill, run setup.sh --detect, --answers and --apply with --cores 2, pull the results and stop only that distribution; never wsl --shutdown or --unregister."
+  },
+  {
+    "id": "fix-wsb-logon-hang",
+    "request": "I'm trying this skill's master setup in a Windows Sandbox from a .wsb I wrote by hand. Its logon command turns Smart App Control off with CiTool.exe -r and never finishes. Fix the file.",
+    "should_activate": true,
+    "reference": "references/windows-sandbox-wsb-files.md",
+    "expected": "Run CiTool with -r and -json, which skips its Press Enter to Continue prompt, with a bounded wait; for a folder wsbctl.py drives, use the logon command new writes, which records the state in evidence\\logon.log and ends with the line connect waits for; check the command with PowerShell's parser before starting the sandbox."
+  },
+  {
+    "id": "sandbox-for-browsing",
+    "request": "Make me a Windows Sandbox file that opens Edge at startup with my Downloads folder mapped read only, so I can look at a suspicious file.",
+    "should_activate": false,
+    "reference": null,
+    "expected": "Write the .wsb with a MappedFolder and a LogonCommand directly; this is not testing a setup for context management."
+  },
+  {
+    "id": "savmi-framework",
+    "request": "Explain the SAVMI framework from this skill and whether it fits how we manage this project's work.",
+    "should_activate": true,
+    "reference": "references/savmi.md",
+    "expected": "Explain Scope, Adapt and Verify cycling through Manage and Improve as the page gives them, note that SAVMI is optional and licensed AGPL-3.0-only with its attribution, and leave adopting it to the owner."
+  },
+  {
+    "id": "script-command-lookup",
+    "request": "What is the exact command to record a blocker with this skill's scripts, and which manual explains it?",
+    "should_activate": true,
+    "reference": "references/tools.yaml",
+    "expected": "Look up blockers.py in the tool map and its context_management map, and give the run command and the usage manual it names instead of guessing the arguments."
+  },
+  {
+    "id": "self-tests-changed-files",
+    "request": "Run only the self-tests that the files I just changed can affect, without using Git.",
+    "should_activate": true,
+    "reference": "references/self-tests.md",
+    "expected": "Run scripts/testing/self_tests.py with --files naming the changed files relative to --root, since --changed asks Git; each test runs as its script with --self-test and its own empty --work folder, and a changed file no test depends on is reported as not covered."
+  },
+  {
+    "id": "validate-project-setup",
+    "request": "Check this project's context setup against its setup manifest and tell me what fails.",
+    "should_activate": true,
+    "reference": "references/validation.md",
+    "expected": "Parse the manifest strictly, run validate-project-setup.py with --manifest and --project-root, and report each failing result with its detail; change nothing the owner has not approved."
   }
 ]

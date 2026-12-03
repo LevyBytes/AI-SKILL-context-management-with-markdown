@@ -1,4 +1,4 @@
-# Workspace and access
+# VS Code workspace and access
 
 Open when creating or checking a project's VS Code workspace folders and what Claude Code and Codex may read and write.
 
@@ -53,15 +53,19 @@ When `developer_shell` is true, the profile finds the newest Visual Studio or Bu
 
 ## What each agent may reach
 
-The manifest lists Claude's access and Codex's access separately, and the skill requires both lists. Claude's list must stay inside the workspace.
+The manifest lists Claude's access and Codex's access separately, and the skill requires both lists. Every folder either agent writes to must also be a workspace folder or inside one; setup refuses a manifest that breaks this, and the validator checks both agents' settings against the workspace.
 
-Claude Code's Edit and Write tools reach only the VS Code workspace folders and what is inside them when `blockWritesOutsideWorkingDirectories` is on. Listing a folder in `permissions.additionalDirectories` does not widen that, and `/add-dir` is not available in the VS Code extension. So make every Claude access root a workspace folder or a folder inside one. Codex's writable roots may differ from the workspace.
+A folder that Claude Code or Codex must write to goes in two places: the VS Code workspace's `folders`, and each agent's project settings, `permissions.additionalDirectories` in `.claude/settings.json` for Claude Code and `sandbox_workspace_write.writable_roots` in `.codex/config.toml` for Codex. Setup writes both settings from the manifest's access roots and the workspace folders from its context, source and auxiliary roots, so a folder outside the project that needs writing is both an auxiliary root and an access root.
+
+The settings alone are not enough. With `blockWritesOutsideWorkingDirectories` on, Claude Code's Edit and Write tools in the VS Code extension refuse a folder that is only in `additionalDirectories`, even though the session lists it as a working directory, and `/add-dir` is not available there. After adding a folder, close the project's VS Code window and open it again so both agents pick it up.
 
 Start from [the Claude settings template](../assets/claude-settings.template.json) and [Codex config template](../assets/codex-config.template.toml), then read the JSON and TOML they produce with a strict parser.
 
 Before setting `TEMP` and `TMP` inside the project for Codex, state in the manifest whether Codex keeps the inherited system temp folder out of its writable folders, and check that it does; the template turns this on.
 
-A temp folder inside the project is recommended, but each temp folder is a choice in the manifest, not a fixed `work` path.
+A temp folder inside the project is recommended, but each temp folder is a choice in the manifest, not a fixed `work` path. The templates write the temp folders with `/`, which works on every system, and setup writes them into the Claude and Codex settings in the system's own form.
+
+Codex reads a project's `.codex/config.toml` and `.codex/hooks.json` only once the owner trusts the project in Codex; until then its writable roots, `TEMP` and `TMP` are not in effect, even though the files are right. The validator reads the trust entry in the user's Codex `config.toml` and reports `codex_project_trust` as not run until it is there. Each hook then needs its own approval in every Codex client, as [the hooks manual](context_management/hooks.md) describes.
 
 The Claude template blocks writes outside the workspace and starts with no Git denials. A project may change either. Network access, compaction, model choice, personality and extra tool folders are also the project's decisions.
 
@@ -71,7 +75,7 @@ Shared, reviewed project settings belong in `.claude/settings.json`. `.claude/se
 
 ## Project skill links
 
-Claude Code loads project skills from `.claude/skills` and Codex from `.agents/skills`. To use a maintained skill without copying it, list each link in `skill_links` with its `link` path inside the project and the absolute `target` folder that holds `SKILL.md`. Setup creates directory junctions on Windows and symbolic links elsewhere, and the validator checks that each link leads to its target.
+A project uses a maintained skill without copying it by linking it into `.claude/skills` for Claude Code and `.agents/skills` for Codex, declared in the manifest's `skill_links` or `skill_sources`. [Skill links](skill-links.md) covers both keys, the link script and the search exclusion each link needs.
 
 ## PATH
 
@@ -89,4 +93,4 @@ Read the existing workspace and provider files before setup, keep the keys and c
 
 Do not adopt, move or delete old context, provider, workspace, installation or tool files just because they exist.
 
-Name in the manifest the paths the workflow owns that must stay, and report a second run as not run when it was not tried.
+Name in the manifest the paths the workflow owns that must stay. Setup's `--apply` plans a second run itself; report it as not run only when it was not tried.

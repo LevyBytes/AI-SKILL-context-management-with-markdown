@@ -230,7 +230,9 @@ def folder_items(root: Path, scripts: Path) -> list[tuple[Path, str]]:
 def build_maps(root: Path, items: list[tuple[Path, str]], scripts_rel: str, map_path: Path, in_skill: bool) -> tuple[dict[Path, str], list[str]]:
     """Split the map by context: the tools directly in the tool folder go in the map itself, and each subfolder's tools in
     <map folder>/<map stem>/<subfolder>.yaml, which the map lists under maps:, so no file grows past a reference's line limit.
-    A subfolder whose map would pass LINE_LIMIT lines keeps its custom_lint_ scripts in <subfolder>_lints.yaml beside it."""
+    A subfolder whose map would pass LINE_LIMIT lines keeps its custom_lint_ scripts in <subfolder>_lints.yaml beside it.
+    In a skill the main map is a reference too, so it is reported when it passes LINE_LIMIT lines; a project's map,
+    whose copied tools share one folder, is not held to it."""
     prefix = scripts_rel.rstrip("/") + "/"
     groups: dict[str, list[tuple[Path, str]]] = {}
     for source, rel in items:
@@ -257,13 +259,50 @@ def build_maps(root: Path, items: list[tuple[Path, str]], scripts_rel: str, map_
     if children:
         lines = text.split("\n")
         text = "\n".join(lines[:2] + ["maps:", *(f"  - {scalar(child)}" for child in children)] + lines[2:])
+    if in_skill and text.count("\n") > LINE_LIMIT:
+        problems.append(f"{map_path.relative_to(root).as_posix()}: passes {LINE_LIMIT} lines; move tools from the tool folder into a subfolder")
     maps[map_path] = text
     return maps, problems
 
 
-def check(root: Path, scripts: Path, map_path: Path) -> list[str]:
+def build_folders(root: Path, folders: list[Path], map_path: Path, in_skill: bool,
+                  items: dict[Path, list[tuple[Path, str]]] | None = None) -> tuple[dict[Path, str], list[str]]:
+    """The map of the first tool folder, split as build_maps splits it, and each further folder's tools in one map of
+    their own, <map folder>/<map stem>/<folder path with _ for />.yaml, which the main map lists under maps: as well. A
+    project keeps its own tools in the first folder and its copies of the skill's tools, context/scripts, in another.
+    items gives a folder's (script to read, path shown) pairs in place of the files on disk, as setup does for copies
+    it has planned but not written yet."""
+    first, *others = folders
+
+    def listed(folder: Path) -> list[tuple[Path, str]]:
+        return (items or {}).get(folder) or folder_items(root, folder)
+
+    maps, problems = build_maps(root, listed(first), first.relative_to(root).as_posix(), map_path, in_skill)
+    added = []
+    for folder in others:
+        child = map_path.parent / map_path.stem / f"{folder.relative_to(root).as_posix().replace('/', '_')}.yaml"
+        if child in maps:
+            problems.append(f"{child.relative_to(root).as_posix()}: two tool folders map to the same file; rename one")
+            continue
+        maps[child], found = build(listed(folder), in_skill)
+        problems += found
+        added.append(child.relative_to(root).as_posix())
+    if added:
+        lines = maps[map_path].split("\n")
+        if lines[2] == "maps:":
+            end = 3
+            while lines[end].startswith("  - "):
+                end += 1
+            lines[end:end] = [f"  - {scalar(child)}" for child in added]
+        else:
+            lines[2:2] = ["maps:", *(f"  - {scalar(child)}" for child in added)]
+        maps[map_path] = "\n".join(lines)
+    return maps, problems
+
+
+def check(root: Path, scripts: Path | list[Path], map_path: Path) -> list[str]:
     in_skill = (root / "SKILL.md").is_file()
-    maps, problems = build_maps(root, folder_items(root, scripts), scripts.relative_to(root).as_posix(), map_path, in_skill)
+    maps, problems = build_folders(root, scripts if isinstance(scripts, list) else [scripts], map_path, in_skill)
     if in_skill:
         for text in maps.values():
             for line in text.splitlines():
@@ -413,6 +452,46 @@ def run_self_test(work: Path) -> int:
         and "maps:\n  - references/tools/many.yaml\n  - references/tools/many_lints.yaml\n" in maps[big_map],
         f"a subfolder whose map would pass {LINE_LIMIT} lines keeps its lints in a map of their own, each under the limit",
     )
+    # Too many tools directly in the tool folder: a skill's main map is reported, and a project's is not held to the limit.
+    outcomes = {}
+    for name, skill_root in (("skill", True), ("project", False)):
+        flat = base / f"flat-{name}"
+        flat_scripts = write_fixture(flat, skill=skill_root)
+        for index in range(12):
+            (flat_scripts / f"tool_{index}.py").write_bytes(FIXTURE_TOOL.encode("utf-8"))
+        flat_maps, flat_problems = build_maps(flat, folder_items(flat, flat_scripts), "scripts", flat / "references" / "tools.yaml", skill_root)
+        outcomes[name] = (
+            max(text.count("\n") for text in flat_maps.values()),
+            [item for item in flat_problems if "passes" in item],
+        )
+    expect(
+        "map_main_limit",
+        outcomes["skill"][0] > LINE_LIMIT and outcomes["skill"][1] == [f"references/tools.yaml: passes {LINE_LIMIT} lines; move tools from the tool folder into a subfolder"]
+        and outcomes["project"][0] > LINE_LIMIT and not outcomes["project"][1],
+        f"a skill's main map past {LINE_LIMIT} lines is reported, and a project's is not ({outcomes})",
+    )
+    # A project's own tools and its copies of the skill's tools, each folder mapped, the copies in a map of their own.
+    two = base / "two-folders"
+    own = write_fixture(two, skill=False)
+    copies = two / "context" / "scripts"
+    copies.mkdir(parents=True)
+    (copies / "copied_tool.py").write_bytes(FIXTURE_TOOL.encode("utf-8"))
+    two_map = two / "context" / "TOOLS.yaml"
+    maps, problems = build_folders(two, [own, copies], two_map, False)
+    copied_map = two / "context" / "TOOLS" / "context_scripts.yaml"
+    for path, text in maps.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+    clean = check(two, [own, copies], two_map)
+    one_folder = check(two, own, two_map)
+    expect(
+        "map_two_folders",
+        not problems and set(maps) == {two_map, copied_map} and "maps:\n  - context/TOOLS/context_scripts.yaml\ntools:\n" in maps[two_map]
+        and "path: context/scripts/copied_tool.py" in maps[copied_map] and "copied_tool" not in maps[two_map]
+        and not clean and any("context_scripts.yaml maps no current tool folder" in item for item in one_folder),
+        f"a second tool folder gets a map of its own, listed in the main map; checking both folders is clean, and "
+        f"checking the first alone reports the second's map ({problems}, {clean}, {one_folder})",
+    )
     for code, condition, detail in results:
         print(f"{'PASSED' if condition else 'FAILED':8} {code}: {detail}")
     failed = sum(1 for _, condition, _ in results if not condition)
@@ -427,7 +506,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     commands = parser.add_subparsers(dest="command")
     write = commands.add_parser("write", help="write the tool map")
     write.add_argument("--root", type=Path, required=True, help="the skill or project root that map paths are relative to")
-    write.add_argument("--scripts", type=Path, required=True, help="the tool folder, relative to --root unless absolute")
+    write.add_argument("--scripts", type=Path, required=True, action="append", help="the tool folder, relative to --root "
+                       "unless absolute; repeat it for another folder, such as a project's context/scripts")
     write.add_argument("--out", type=Path, required=True, help="the map file, relative to --root unless absolute")
     return parser.parse_args(argv)
 
@@ -447,11 +527,12 @@ def main(argv: list[str] | None = None) -> int:
         print("REFUSED  name a command: write")
         return 2
     root = Path(os.path.abspath(args.root))
-    scripts, out = resolve(root, args.scripts), resolve(root, args.out)
-    if not scripts.is_dir():
-        print(f"REFUSED  {scripts} is not a folder")
-        return 2
-    maps, problems = build_maps(root, folder_items(root, scripts), scripts.relative_to(root).as_posix(), out, (root / "SKILL.md").is_file())
+    folders, out = [resolve(root, value) for value in args.scripts], resolve(root, args.out)
+    for scripts in folders:
+        if not scripts.is_dir():
+            print(f"REFUSED  {scripts} is not a folder")
+            return 2
+    maps, problems = build_folders(root, folders, out, (root / "SKILL.md").is_file())
     for problem in problems:
         print(f"FAILED   tool_map: {problem}")
     if problems:

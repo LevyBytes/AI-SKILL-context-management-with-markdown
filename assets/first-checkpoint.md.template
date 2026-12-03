@@ -1,0 +1,39 @@
+# __HARNESS__ checkpoint
+
+## Objective and authority
+
+- Current objective: __OBJECTIVE__.
+- The owner's latest direction and where it was given: none recorded yet; setup wrote this first checkpoint on __DATE__.
+- Approved and not approved: only what the setup manifest declares. Record each task the owner approves with `tasks.py` before work that changes files.
+
+## Done
+
+- Initial checkpoint, setup only: setup created the project's context from its manifest.
+- Changed paths: the files and folders setup listed in its plan.
+
+## Verification
+
+- Passed: none recorded here; setup's own output holds its validation.
+- Failed: none recorded here.
+- Skipped: none.
+- Not run: none recorded here.
+
+## Next
+
+- Take the steps setup listed after NEXT, then start the first task the owner approves.
+- First safe command: none yet.
+- Reopen before acting: __REOPEN__.
+
+## Running
+
+- None.
+
+## Blocked
+
+- None.
+
+## Locations and identifiers
+
+- Work folder: __WORK_FOLDER__.
+- Identifiers and hashes that matter: none yet.
+- Workflow, plan, rule or task identifiers: none yet.

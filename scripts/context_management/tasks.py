@@ -38,6 +38,8 @@ TOOL_MAP = {
 }
 STATES = ("queued", "in progress", "blocked", "verified", "dropped")
 HARNESSES = ("claude", "codex")
+# The variable each harness sets in its tool shells to the session's id, read when a call leaves session out.
+SESSION_VARIABLES = {"claude": "CLAUDE_CODE_SESSION_ID", "codex": "CODEX_THREAD_ID"}
 BLOCK_KINDS = ("owner", "blocker", "dependency")
 ACTIVE_HOURS = 2
 CHECK_TIMEOUT = 600
@@ -57,7 +59,8 @@ SCHEMA = {
         "depends_on": ["ids of tasks that must be verified first"], "links": ["project-relative paths"],
         "position": "optional: the place in the priority order, counting from 1; the end when left out"},
     "start": {"action": "start", "id": "the task's id, or null for the first ready task", "harness": list(HARNESSES),
-              "session": "the session id the hook block states", "next": "the next action, one line",
+              "session": "optional: the session id the hook block states; left out or null, the id in "
+              "CLAUDE_CODE_SESSION_ID for claude or CODEX_THREAD_ID for codex", "next": "the next action, one line",
               "checkpoint": "null or a project-relative path", "switch": "null, or the reason for pausing this "
               "session's other task in progress",
               "handover": "optional: null, or the owner's message handing this session a task that another active "
@@ -84,7 +87,8 @@ SCHEMA = {
                 "into an empty task list"},
 }
 FIELDS = {name: set(spec) - {"action"} for name, spec in SCHEMA.items()}
-OPTIONAL = {"add": {"position"}, "start": {"handover"}}
+OPTIONAL = {"add": {"position"}, "start": {"handover", "session"}, "step": {"session"}, "block": {"session"},
+            "unblock": {"session"}, "verify": {"session"}}
 
 
 class Refusal(Exception):
@@ -308,7 +312,15 @@ class TaskList:
         harness = call.get("harness")
         if harness not in HARNESSES:
             raise Refusal("harness", "harness must be claude or codex", "harness", "name the harness")
-        return {"harness": harness, "session": one_line(call.get("session"), "session", 200)}
+        session = call.get("session")
+        if session is None:
+            # Before the hooks run there is no hook block to read the id from, but the harness's shell holds it.
+            variable = SESSION_VARIABLES[harness]
+            session = os.environ.get(variable)
+            if not session:
+                raise Refusal("session", f"session is left out and {variable} is not set", "session",
+                              "give the session id the hook block states, or call from the harness's own shell")
+        return {"harness": harness, "session": one_line(session, "session", 200)}
 
     def holds(self, item, who):
         claim = item.get("claim") or {}
@@ -768,10 +780,29 @@ def self_test(work: Path) -> int:
                                   "pending": None, "questions": None}, False, "not_claimed")
     expect("step_a", {"action": "step", "id": first, **a, "text": "edited", "next": "verify", "files": ["docs/feature.md"],
                       "pending": [], "questions": []})
+    # Before the hooks run there is no hook block, so a call may leave session out and name the harness only.
+    saved = {name: os.environ.pop(name, None) for name in SESSION_VARIABLES.values()}
+    try:
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "session-a"
+        expect("step_session_from_variable", {"action": "step", "id": first, "harness": "claude", "text": "noted",
+                                              "next": "verify", "files": None, "pending": None, "questions": None})
+        expect("step_session_variable_unset", {"action": "step", "id": second, "harness": "codex", "text": "noted",
+                                               "next": "run", "files": None, "pending": None, "questions": None},
+               False, "session")
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
     expect("verify_without_evidence", {"action": "verify", "id": first, **a, "evidence": None}, False, "evidence")
     expect("verify_with_old_file", {"action": "verify", "id": first, **a, "evidence": "docs/feature.md"}, False,
            "evidence")
     (root / "docs" / "result.txt").write_text("passed\n", encoding="utf-8")
+    # Linux stamps files from a coarse clock that can read a few milliseconds behind the start time just recorded,
+    # so the evidence is dated a second later to test "written after the start" without depending on that tick.
+    later = time.time() + 1
+    os.utime(root / "docs" / "result.txt", (later, later))
     expect("verify_with_new_file", {"action": "verify", "id": first, **a, "evidence": "docs/result.txt"})
     expect("verify_check", {"action": "verify", "id": second, **b, "evidence": None})
     third = expect("add_failing_check", {"action": "add", "text": "Fourth", "origin": {"parent": first},
@@ -801,7 +832,7 @@ def self_test(work: Path) -> int:
                                 "handover": {"log": str(log), "line": 5, "words": "takes over the other one's work"}})
     handed = expect("show_handed_over", {"action": "show", "id": held}).get("task") or {}
     results.append({"case": "handover_recorded", "passed": (handed.get("claim") or {}).get("session") == "session-b"
-                    and "handed over by the owner's message" in handed["progress"][-1]["text"],
+                    and "handed over by the owner's message" in (handed.get("progress") or [{}])[-1].get("text", ""),
                     "reply": handed.get("progress")})
     expect("step_a_after_handover", {"action": "step", "id": held, **a, "text": "t", "next": "n", "files": None,
                                      "pending": None, "questions": None}, False, "not_claimed")

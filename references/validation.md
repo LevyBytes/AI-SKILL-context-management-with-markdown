@@ -6,7 +6,7 @@ Open when preparing a setup manifest, or when checking a project's setup against
 
 Start from the [single-root manifest](../assets/setup-manifest.template.json) or the [split-root manifest](../assets/split-root.setup-manifest.template.json), both of schema 4 and both with an empty `project.name_prefix`. Copy it into the task's evidence folder, replace its placeholders with a tool that writes JSON, and parse it strictly before you set up the project.
 
-The manifest declares the roots, an optional name prefix for the project folder, the paths, a `providers` object for each harness with optional settings, optional Python settings, the required folders, optional skill links, who maintains the routers, the role of each context document, the folder of the main documents, the router sections the harnesses share and each harness's own, a checkpoint for each harness, the launcher, the PATH policy and what setup must keep.
+The manifest declares the roots, an optional name prefix for the project folder, the paths, a `providers` object for each harness with optional settings, optional Python settings, the required folders, optional skill links and skill sources, who maintains the routers, the role of each context document, the brief's purpose, boundaries and publication rules and each harness's first objective (each optional), the folder of the main documents, the router sections the harnesses share and each harness's own, a checkpoint for each harness, the launcher, the PATH policy and what setup must keep.
 
 To create the files a manifest declares, run [the initializer](initialization.md), then validate.
 
@@ -24,7 +24,7 @@ The workspace's `files.eol` setting and the manifest must both select LF as the 
 
 When `workspace.terminal` is declared, the workspace's default Windows terminal profile, that profile and each declared terminal variable must equal what the declaration gives; without the declaration, the check is skipped.
 
-Every Claude access root in the settings must be a workspace folder or inside one. Each settings key the manifest declares for a harness is compared with that harness's settings file, and a declared key that overlaps a key the provider's own fields set, or that would replace PATH, is refused.
+Every Claude and Codex access root in the settings must be a workspace folder or inside one (`claude_workspace_folders`, `codex_workspace_folders`). Each settings key the manifest declares for a harness is compared with that harness's settings file, and a declared key that overlaps a key the provider's own fields set, or that would replace PATH, is refused.
 
 The required context documents must exist, and the routers must link them with real inline Markdown links, as the declared router ownership requires. Text in comments, code spans and fenced blocks, malformed links and bare paths do not count as links.
 
@@ -38,30 +38,32 @@ When `context.work_root`, `context.session_log_copies` or `context.tools_root` i
 
 When `context.document_frontmatter` is `true`, `Document Type`, `description` and `last_modified` are checked in each Markdown document the manifest declares. The description must be under 1024 characters. The check names each path that fails, and it is skipped when the manifest leaves the option out or sets it to `false`. [Document frontmatter](document-frontmatter.md) describes the script that writes the frontmatter and its lint.
 
-When `skill_links` lists any links, each link must sit inside the context root and resolve to its absolute target, and the target must hold `SKILL.md`.
+When `skill_links` or `skill_sources` gives any links, each link must sit directly in `.claude/skills` or `.agents/skills` inside the context root and resolve to its absolute target, the target must hold `SKILL.md`, and the workspace's `search.exclude` must name the link. The validator expands `skill_sources` on each run, as [Skill links](skill-links.md) explains.
 
 `context.docs_folder` must be a relative folder inside the context root that exists and holds `DEFINITIONS.md`, `UNIVERSAL.md`, `FEATURES.md`, `BLOCKERS.md`, `GOTCHA.md` and `VULNERABILITIES.md`. A manifest that still declares the retired `features_index`, `feature_documents`, `documents.workspace_feature` or `issue_records` fails. The lints of [`definitions.py`](context_management/definitions.md), [`universal.py`](context_management/universal.md), [`features.py`](context_management/features.md), [`blockers.py`](context_management/blockers.md), [`gotcha.py`](context_management/gotcha.md) and [`vulnerabilities.py`](context_management/vulnerabilities.md) run on that folder, each reported under `definitions_documents`, `universal_documents`, `features_documents`, `blockers_documents`, `gotcha_documents` or `vulnerabilities_documents` with the lint's own findings, and every router must link the six main documents. The lints read no session log; each manual gives the lint's `--verify-sources`, which does.
 
-When the Windows launcher is enabled, it must be a `.cmd` file directly in the context root, with LF line endings and no BOM. Its workspace file and Claude temp folder must match the manifest, and its lines must match the template exactly, ending in the `if`/`else` that starts `Code.exe` with `--preserve-env`, or opens the workspace file when `Code.exe` is not found. The validator never runs the launcher.
+When the Windows launcher is enabled, it must be a `.cmd` file directly in the context root, with LF line endings and no BOM. Its workspace file, Claude temp folder and `launcher.code_exe` must match the manifest, and its lines must match the template exactly: it finds `Code.exe` from `launcher.code_exe`, then beside the `code.cmd` on PATH, then in the user and system installations, starts it with `--preserve-env`, and stops with a message when none is found instead of opening the workspace without the project's environment. The validator never runs the launcher.
+
+The hook files and Codex's trust in the project are the owner's steps after setup. `hooks_claude` and `hooks_codex` pass when `.claude/settings.local.json` or `.codex/hooks.json` runs `context_hooks.py`, are not run while the file is missing or runs no such hook, and fail when the harness cannot read the file, such as one with a byte order mark. `codex_project_trust` reads the user's Codex `config.toml`, under `CODEX_HOME` when it is set, and is not run until the project is trusted. Each not-run row names the step that completes it, and `check_hooks.py` checks every handler and whether the hooks fire.
 
 Any persistent PATH change fails, as does a harness setting that replaces PATH and any change to a process's PATH, unless the manifest approves that file by the SHA-256 the owner reviewed.
 
-The validator writes nothing, and at the end it checks that every file it read is unchanged.
+The validator writes nothing but the `--report` file, and at the end it checks that every file it read is unchanged.
 
 ## Results
 
 - `passed`: the named check succeeded.
 - `failed`: the setup breaks the manifest, or a file cannot be parsed safely.
 - `skipped`: the check does not apply to the selected profile.
-- `not-run`: the evidence was not gathered, such as opening a window, starting a terminal or running setup a second time.
+- `not-run`: the evidence was not gathered, such as opening a window, starting a terminal, a hook file or trust the owner has not given yet, or, when the validator runs alone, a second setup run; setup's `--apply` plans that second run itself.
 
 Each result is printed with its reason, followed by the count of each kind; the exit code is not zero when a required check fails.
 
 ## Self-test
 
-The self-test builds sample projects that must pass: one root, separate context and source roots, generated routers and routers kept by hand, a Claude root inside a workspace folder, a Codex root outside the workspace, a declared Developer PowerShell profile whose `Join-Path` and `Test-Path` calls must not count as PATH changes, a decision record with metadata blocks, and the six main documents written by their scripts.
+The self-test builds sample projects that must pass: one root, separate context and source roots, generated routers and routers kept by hand, a Claude root and a Codex root inside a workspace folder, a declared Developer PowerShell profile whose `Join-Path` and `Test-Path` calls must not count as PATH changes, a decision record with metadata blocks, and the six main documents written by their scripts.
 
-It also builds samples that must fail: a terminal profile that drifted, a decision record with quotes, one with a rule that has no metadata or with old source lines, a missing `docs_folder`, a retired feature key, a missing `GOTCHA.md`, a hand edit that breaks `FEATURES.md`, a misnamed blocker document, a router without its `BLOCKERS.md` route, a hand edit that breaks `VULNERABILITIES.md`, a universal rule document with a project prefix, a retired `issue_records` key, an old schema, invalid JSON, wrong or missing roots, paths that resolve outside the context root, roots the manifest does not approve, a Claude root outside the workspace, broken router links, shared sections that differ, a missing harness section, a shared checkpoint, an unfilled template placeholder, harness settings that differ or overlap, missing or misdirected skill links, a missing work root or one outside the context root, a missing session log copies folder, a workspace line ending that differs, a launcher with the wrong suffix or commands, a launcher that starts VS Code without `--preserve-env` or calls `code.cmd`, CRLF line endings, and PATH changes. Each sample made for one main document, router, settings file, skill link, terminal, work root, session log copies folder or decision record must fail with only its own code. The frontmatter sample uses generated Markdown routers and a JSON source file to show that the check applies only to Markdown.
+It also builds samples that must fail: a terminal profile that drifted, a decision record with quotes, one with a rule that has no metadata or with old source lines, a missing `docs_folder`, a retired feature key, a missing `GOTCHA.md`, a hand edit that breaks `FEATURES.md`, a misnamed blocker document, a router without its `BLOCKERS.md` route, a hand edit that breaks `VULNERABILITIES.md`, a universal rule document with a project prefix, a retired `issue_records` key, an old schema, invalid JSON, wrong or missing roots, paths that resolve outside the context root, roots the manifest does not approve, a Claude or Codex root outside the workspace, broken router links, shared sections that differ, a missing harness section, a shared checkpoint, an unfilled template placeholder, harness settings that differ or overlap, missing or misdirected skill links, a skill link in `.codex/skills`, a skill link the workspace search does not exclude, a skill source that includes a skill it does not hold, a missing work root or one outside the context root, a missing session log copies folder, a workspace line ending that differs, a launcher with the wrong suffix or commands, a launcher that starts VS Code without `--preserve-env` or calls `code.cmd`, CRLF line endings, and PATH changes. Each sample made for one main document, router, settings file, skill link, terminal, work root, session log copies folder or decision record must fail with only its own code. The frontmatter sample uses generated Markdown routers and a JSON source file to show that the check applies only to Markdown.
 
 The samples go under an approved evidence or temp folder, never into real project data, proprietary archives or other installations.
 
@@ -69,6 +71,6 @@ The self-test checks each expected failure code and a nonzero exit, and does not
 
 ## What validation does not show
 
-Record the interpreter version, the exact commands and the passed, failed, skipped and not-run results, each counted separately, in the task's evidence.
+Record the interpreter version, the exact commands and the passed, failed, skipped and not-run results, each counted separately, in the task's evidence. `--report <file>` on the validator, the setup script and `check_hooks.py` writes that record itself: a new file, UTF-8 with LF, holding the command line, the interpreter, the exit status and the full output. It refuses a file that already exists.
 
 Passing validation does not show that the source builds, what Git holds, that the harness terminals or VS Code start, or anything about deployment, remote CI, publication or whether the project's content is right.

@@ -4,11 +4,17 @@ set "WS=%~dp0__WORKSPACE_RELATIVE__"
 cd /d "%~dp0"
 set "CLAUDE_CODE_TMPDIR=%~dp0__CLAUDE_TEMP_RELATIVE__"
 if not exist "%CLAUDE_CODE_TMPDIR%\" mkdir "%CLAUDE_CODE_TMPDIR%"
-set "VSCODE_EXE="
-for /f "delims=" %%I in ('where code.cmd 2^>nul') do if exist "%%~dpI..\Code.exe" set "VSCODE_EXE=%%~dpI..\Code.exe"
-if defined VSCODE_EXE (
-  start "" "%VSCODE_EXE%" --preserve-env "%WS%"
-) else (
-  start "" "%WS%"
+set "VSCODE_EXE=__CODE_EXE__"
+if not exist "%VSCODE_EXE%" set "VSCODE_EXE="
+if not defined VSCODE_EXE for /f "delims=" %%I in ('where code.cmd 2^>nul') do if exist "%%~dpI..\Code.exe" set "VSCODE_EXE=%%~dpI..\Code.exe"
+if not defined VSCODE_EXE if exist "%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe" set "VSCODE_EXE=%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe"
+if not defined VSCODE_EXE if exist "%ProgramFiles%\Microsoft VS Code\Code.exe" set "VSCODE_EXE=%ProgramFiles%\Microsoft VS Code\Code.exe"
+if not defined VSCODE_EXE (
+  echo Code.exe was not found, so VS Code was not started. A window opened without this launcher would not get CLAUDE_CODE_TMPDIR.
+  echo Checked: launcher.code_exe in the setup manifest, code.cmd on PATH, and the user and system VS Code folders.
+  echo Set launcher.code_exe in the setup manifest to where Code.exe is and rebuild this launcher with setup, or put VS Code's bin folder on PATH.
+  pause
+  exit /b 1
 )
+start "" "%VSCODE_EXE%" --preserve-env "%WS%"
 endlocal

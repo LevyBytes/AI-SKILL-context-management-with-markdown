@@ -1,0 +1,69 @@
+# Master setup
+
+Open when setting up a machine for context management in Claude Code and Codex from nothing, rerunning that setup, or answering its questions for an owner as an agent, with `setup.cmd`, `setup.sh` or `scripts/install/setup.py`.
+
+## What it sets up
+
+One run takes a machine from a downloaded copy of this skill to a project that Claude Code and Codex can work in. Each part waits for its own question:
+
+1. The path variables `DEVROOT` (projects and development files), `DEVSKILLS` (skills) and `DEVTOOLS` (tools), first, because everything after them lives in their folders. Setup cannot go on without them.
+2. Python 3.12 or newer and the venv `$DEVTOOLS/Python/venvs/cm`, which runs the skill's scripts and every project command setup writes.
+3. VS Code, Git, Claude Code and Codex, each only when it is not found.
+4. The Claude Code and Codex extensions in VS Code.
+5. The installed tools' folders on the user PATH.
+6. On Windows, Git Bash named for Claude Code when Claude Code would not find it by itself.
+7. This skill copied into `$DEVSKILLS`, and skills linked into `~/.claude/skills` and `~/.agents/skills` so every project loads them, as [Skill links](skill-links.md) describes.
+8. A project, from a manifest that setup writes from the answers and passes to `scripts/initialize-project.py`, as [Initialization](initialization.md) describes; the manifest stays in the project's `work/<stamp>_context_setup/` folder with the setup report.
+9. The project's hook files, through `check_hooks.py --install`, as [the hooks manual](context_management/hooks.md) describes.
+
+Setup changes no folder permissions and runs no Git command, and the only PATH change it makes is the one its PATH question names.
+
+## Starting it
+
+- Windows: run `setup.cmd` from the skill's folder. A double-clicked `.ps1` opens in Notepad, so `setup.cmd` starts `setup.ps1`, which sets the variables, finds Python or installs it, makes the venv and hands over to `setup.py`.
+- Linux: run `sh setup.sh`. It finds Python 3.12 or newer, or offers the package manager's command to install it, and hands over to `setup.py`, which asks for the variables itself.
+
+A skill downloaded as a ZIP in a browser carries the downloaded-file mark into every file, and Smart App Control blocks `.cmd` and `.ps1` files that have it. Clear the mark on the ZIP before unpacking it: open its Properties and select Unblock, or run `Unblock-File` on it.
+
+## Questions and answers
+
+In a console, setup asks each question there; Enter takes the suggested answer shown in brackets. Answering n to a path variable warns once and stops on the second n. A tool question also takes c, to install into another folder, or p, to give the path of an existing installation, which setup checks and asks for again until it is one; Enter at that prompt looks again, taking an installation made meanwhile or asking the question again. After the questions setup prints its plan, and nothing changes until the answer to "Apply this plan?" is y.
+
+An agent's shell takes no input, so an agent never waits on a prompt:
+
+1. Run `setup.cmd -Detect` or `sh setup.sh --detect`. It prints what it found, each question with its id, its suggested answer and when it applies, as JSON, and changes nothing.
+2. Ask the owner those questions in chat, and write the answers as one JSON object keyed by id. A tool answer is `"y"`, `"n"`, `{"folder": "<folder>"}` or `{"existing": "<executable or folder>"}`.
+3. Run with `-Answers <file>` or `--answers <file>` to see the plan, then again with `-Apply` or `--apply`. A question that applies and has no answer stops setup before anything is written, and names the ids it needs.
+
+On Windows, a machine without Python answers in two rounds: the first file holds `setup.ps1`'s questions (`DEVROOT`, `DEVSKILLS`, `DEVTOOLS`, `variable_scope`, `python`), and once the venv exists, `setup.cmd -Detect` prints `setup.py`'s. One file can hold both rounds' answers.
+
+## Checks before anything changes
+
+After the plan, and before anything is written, setup checks that the plan can be carried out. When it cannot, it prints "CHECKS FAILED, so nothing was changed" with one line per problem and exits with status 2:
+
+- Free space, added up per drive: each download, each tool's folder, the venv and the skill copy, with 500 MB to spare. `setup.ps1` checks the venv's drive and, when it installs Python, the Python folder's.
+- Each download host the plan needs answers at all: `update.code.visualstudio.com` for VS Code, `api.github.com` and `github.com` for Codex and Windows Git, `downloads.claude.ai` for Claude Code, and `api.nuget.org` for Python. A proxy or firewall that blocks one shows here instead of halfway through.
+- The Python, venv, and on Windows the VS Code and Git folders are new, empty or already setup's own.
+- On Linux, Git comes from the package manager through sudo, so setup checks that the package manager and sudo exist and that sudo accepts this account. A password prompt is fine in a terminal; an agent's shell cannot type one, so there the answer is to install Git first or answer git with n.
+
+`setup.ps1` needs Windows PowerShell 5.1 or newer. Its `-Detect` report adds the PowerShell version, whether this account is elevated, can approve a UAC prompt or is a standard account, each fixed drive's free and total space, Smart App Control's state, and whether nuget.org answers. A standard account is offered user scope for the variables, since system scope needs an administrator, and in a console a declined UAC prompt offers user scope as well. `setup.py --detect` adds the free space of DEVROOT, DEVSKILLS, DEVTOOLS and the home folder.
+
+## How each tool is installed
+
+| Tool | Windows | Linux |
+| --- | --- | --- |
+| Python | python.org's package on nuget.org for the newest 3.14 release, unpacked into `$DEVTOOLS\Python\Python314`; `python.exe` must carry the Python Software Foundation's signature. No installer runs, so PATH, the registry and the Start menu stay as they are, and Smart App Control finds no unsigned installer file to block | the package manager, offered by `setup.sh` |
+| VS Code | the User setup into `$DEVTOOLS\VSCode`, without its PATH entry or the `copilot` command | the archive into `$DEVTOOLS/VSCode`, which does not update itself and needs the libraries a Linux desktop has |
+| Git | PortableGit into `$DEVTOOLS\Git` | the package manager, through sudo |
+| Claude Code | its native installer, which always uses `~/.local/bin` | the same |
+| Codex | the release package into `$DEVTOOLS/Codex/<version>` | the same |
+
+Every download is checked before it runs or is unpacked, Python's against the SHA-512 nuget.org records and the others against the SHA-256 their publishers give, and a download that does not match is deleted. On a new Windows, Python trusts only the root certificates already in Windows' store, while Windows fetches a missing one the first time it needs it; when a download's certificate cannot be verified, setup lets Windows reach that address once, hidden, and tries again. In WSL, setup suggests no Linux VS Code, because VS Code on Windows opens the distro's folders through its WSL extension; answered y anyway, setup installs it and its extensions past the prompt in which Linux VS Code asks to continue inside WSL.
+
+## Running it again
+
+A second run finds what the first one made and asks only about what is still missing, VS Code's extensions included, which it reads from the `extensions.json` VS Code keeps beside them; the questions on skills and a project come every time. Setup and `initialize-project.py` keep every existing file. A different copy of this skill already in `$DEVSKILLS` is kept unless the answer is replace, which moves the old folder to `$DEVTOOLS/cm-setup/replaced/`.
+
+## Self-test
+
+`scripts/install/setup.py --self-test --work <new folder>` checks the answers and their refusals, detection by file, the VS Code extensions a second run still installs, the profile and PATH changes, a whole Linux run from an answers file with fake downloads through the real `initialize-project.py`, `link_skills.py` and `check_hooks.py`, which a Windows host skips and counts as skipped, a refused download, the checks before anything changes (an unreachable host, too little room, a folder with other files, sudo's answers) and that a failed check stops an apply, the second try after Windows fetches a missing root certificate, the Claude settings merge and the Windows manifest. `setup.ps1 -SelfTest -Work <new or empty folder>` checks the bootstrap's decisions, among them the elevation reading, the scope it suggests, room per drive, the target folders, the Python release it picks from nuget.org's list, the package's SHA-512 and that only its `tools` folder is unpacked. Neither downloads anything or changes the machine outside the work folder. To try setup itself without changing your own machine, run it in a throwaway Windows Sandbox or WSL distribution, as [Test machines](test-machines.md) shows.

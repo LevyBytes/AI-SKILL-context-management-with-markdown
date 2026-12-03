@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Search recorded rules, find owner messages in session logs, and manage rule metadata.
 
-It only reads logs, records and settings; it writes nothing except the --out file named for index, find or metadata.
+It reads logs, records and settings; it writes only the --out file named for index, find or metadata, and the decision
+record that add names.
 """
 
 from __future__ import annotations
@@ -954,37 +955,94 @@ def session_log(session: str, claude_root: Path | None, codex_root: Path | None)
     return found[0]
 
 
-def run_metadata(args: argparse.Namespace, tz: tzinfo | None = None) -> int:
+def metadata_for(args: argparse.Namespace, tz: tzinfo | None = None) -> tuple[int, str, str]:
+    """(status, metadata block, rule ID) for the metadata and add commands; a nonzero status has printed why."""
     tags = [tag.strip() for tag in args.tags.split(",") if tag.strip()]
     wrong = [tag for tag in tags if tag not in TAGS] or (["none given"] if not tags else []) or [tag for tag in tags if tags.count(tag) > 1]
     if wrong:
         print(f"FAILED   metadata_tags: {', '.join(wrong)}; tags are one or more of {', '.join(TAGS)}")
-        return 2
+        return 2, "", ""
     if args.lint != "none" and not LINT_NAME.match(args.lint):
         print("FAILED   metadata_lint: lint is none or a custom_lint_<subject> name")
-        return 2
+        return 2, "", ""
     if args.id is not None and not RULE_ID.match(args.id):
         print("FAILED   metadata_id: id is 12 lowercase hexadecimal characters")
-        return 2
+        return 2, "", ""
     try:
         log = session_log(args.session, args.claude_root, args.codex_root)
     except LookupError as exc:
         print(f"FAILED   metadata_log: {exc}")
-        return 1
+        return 1, "", ""
     message = next((item for item in messages_in(log) if item.line == args.line), None)
     if message is None or not opening_words(message.text):
         print(f"FAILED   metadata_origin: line {args.line} of {log} holds no owner message with text")
-        return 1
+        return 1, "", ""
     moment = message.local(tz)
     edited = args.edited or (datetime.now(tz).date().isoformat())
     if moment is not None and moment.date().isoformat() > edited:
         print(f"FAILED   metadata_edited: {edited} is before the message's local date {moment.date().isoformat()}")
-        return 2
+        return 2, "", ""
     identifier = args.id or rule_id(log.name, message.line, args.rule)
     block = metadata_block(message, identifier, tags, edited, args.lint, "SHOULD" if args.should else None, rule_type=args.type)
+    return 0, block, identifier
+
+
+def run_metadata(args: argparse.Namespace, tz: tzinfo | None = None) -> int:
+    status, block, _ = metadata_for(args, tz)
+    if status:
+        return status
     if args.out:
         write_text(args.out, block)
     print(block, end="")
+    return 0
+
+
+def run_add(args: argparse.Namespace, tz: tzinfo | None = None) -> int:
+    """Write the rule and its metadata block at the end of its subject's section in the decision record, making the
+    section at the end of the record when no heading has that subject. The record is written only when it still
+    parses with no new problem."""
+    record = Path(os.path.abspath(args.record))
+    rule, subject = args.rule.strip(), args.subject.strip()
+    if not rule or "\n" in rule or "\r" in rule or chr(0x2014) in rule:
+        print("FAILED   add_rule: a rule is one line of text without an em dash")
+        return 2
+    if not subject or "\n" in subject or "\r" in subject or subject.startswith("#"):
+        print("FAILED   add_subject: the subject is a heading's text on one line, without #")
+        return 2
+    if not record.is_file():
+        print(f"FAILED   add_record: {record} does not exist")
+        return 1
+    text = record.read_bytes().decode("utf-8")
+    rules, before = parse_record(text, record.name)
+    if any(item.text == rule for item in rules):
+        print("FAILED   add_duplicate: the record already holds this rule; change it with metadata and an edit instead")
+        return 1
+    status, block, identifier = metadata_for(args, tz)
+    if status:
+        return status
+    if any(item.id == identifier for item in rules):
+        print(f"FAILED   add_id: the record already has a rule with id {identifier}")
+        return 1
+    lines = text.split("\n")
+    headings = [(number, line) for number, line in visible_lines(text) if re.match(r"#{1,2} ", line)]
+    found = next((number for number, line in headings if line.startswith("## ") and line[3:].strip() == subject), None)
+    entry = f"- {rule}\n{block}".rstrip("\n").split("\n")
+    if found is None:
+        updated = text.rstrip("\n") + "\n\n## " + subject + "\n\n" + "\n".join(entry) + "\n"
+    else:
+        end = next((number - 1 for number, _ in headings if number > found), len(lines))
+        while end > found and not lines[end - 1].strip():
+            end -= 1
+        updated = "\n".join(lines[:end] + entry + lines[end:])
+        updated = updated if updated.endswith("\n") else updated + "\n"
+    after_rules, after = parse_record(updated, record.name)
+    if [item.id for item in after_rules].count(identifier) != 1 or len(after) > len(before):
+        print("FAILED   add_parse: the record would not parse cleanly with the rule added; nothing was written")
+        return 1
+    partial = record.with_name(record.name + ".adding")
+    partial.write_bytes(updated.encode("utf-8"))
+    os.replace(partial, record)
+    print(f"ADDED    {identifier} under ## {subject} in {record}")
     return 0
 
 
@@ -1341,6 +1399,30 @@ def run_self_test(work: Path) -> int:
             assert "  type: prohibition\n" in out.read_text(encoding="utf-8")
             return "computes the ID once, resolves the log path and words, keeps an --id, writes SHOULD and the type, refuses a line the owner did not write, an unknown tag and a missing type"
 
+        def add_command() -> str:
+            record = temporary / "add" / "OWNER_DECISIONS.md"
+            record.parent.mkdir(parents=True, exist_ok=True)
+            record.write_bytes(record_text(logs).encode("utf-8"))
+            roots = ["--claude-root", str(logs["claude"]), "--codex-root", str(logs["codex"])]
+            common = ["--session", "11111111-aaaa", "--type", "duty", "--tags", "implementation", "--edited", "2026-11-24",
+                      *roots, "--record", str(record)]
+            with redirect_stdout(StringIO()):
+                into = main(["add", "--subject", "Build files", "--line", "3", "--rule", "Makefiles keep one target per line.", *common])
+                new = main(["add", "--subject", "Documents", "--line", "8", "--rule", "Documents use no em dashes.", *common])
+                again = main(["add", "--subject", "Documents", "--line", "8", "--rule", "Documents use no em dashes.", *common])
+                dash = main(["add", "--subject", "Documents", "--line", "8", "--rule", "Docs \u2014 none.", *common])
+                not_owner = main(["add", "--subject", "Documents", "--line", "4", "--rule", "A rule from no message.", *common])
+            text = record.read_text(encoding="utf-8")
+            rules, problems = parse_record(text)
+            assert (into, new, again, dash, not_owner) == (0, 0, 1, 2, 1), (into, new, again, dash, not_owner)
+            assert not problems and "\r" not in text and text.endswith("\n"), problems
+            placed = [(rule.subject, rule.text) for rule in rules]
+            assert placed == [("Build files", "Makefiles indent with tabs."), ("Build files", "Makefiles keep one target per line."),
+                              ("Scripts", "Scripts use pathlib for paths."), ("Scripts", "Shell scripts start with a shebang line."),
+                              ("Documents", "Documents use no em dashes.")], placed
+            return ("adds a rule with its metadata at the end of its subject's section and a new subject at the end; refuses "
+                    "the same rule twice, an em dash and a line with no owner message")
+
         def flow_round_trip() -> str:
             path = temporary / "a, b {c}" / "log.jsonl"
             words = 'say "no", then: \\ stop'
@@ -1439,7 +1521,7 @@ def run_self_test(work: Path) -> int:
             ("url_round_trip", url_round_trip), ("valid_record", valid_record), ("wrong_line", wrong_line), ("wrong_words", wrong_words),
             ("edited_before_origin", edited_early), ("missing_log", missing_log), ("copy_fallback", copy_fallback), ("rewritten_fallback", rewritten_fallback),("quotation", quotation),
             ("rule_without_metadata", no_metadata), ("duplicate_id", duplicate_id), ("bad_metadata", bad_metadata), ("untyped_rule", untyped_rule), ("old_source_line", old_source_line),
-            ("metadata_command", metadata_command), ("flow_round_trip", flow_round_trip), ("review_note", review_note),
+            ("metadata_command", metadata_command), ("add_command", add_command), ("flow_round_trip", flow_round_trip), ("review_note", review_note),
             ("coverage_duplicate", coverage_duplicate), ("coverage_missing", coverage_missing), ("not_carried_reason", reason),
             ("retention", retention), ("cli_index", cli_index),
             ("rules_text_search", rules_text_search), ("rules_tag_search", rules_tag_search),
@@ -1482,17 +1564,21 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     rules.add_argument("--record", type=Path, required=True, help="the decision record Markdown file")
     rules.add_argument("--query", help="match a phrase in rule wording, ignoring case and runs of whitespace")
     rules.add_argument("--tag", choices=TAGS, help="return rules with this tag, also applying --query when given")
-    metadata = commands.add_parser("metadata", parents=[roots], help="write the metadata block for a rule, its origin resolved from the session log")
-    metadata.add_argument("--session", required=True, help="session ID: a Claude Code log's file name without .jsonl, or the end of a Codex rollout file name")
-    metadata.add_argument("--line", type=int, required=True, help="line of the owner message the rule comes from")
-    metadata.add_argument("--rule", required=True, help="the rule's wording, which the ID is computed from")
-    metadata.add_argument("--type", required=True, choices=TYPES, help="what the rule does to an action: a permission allows it, a prohibition forbids it, a duty requires it")
-    metadata.add_argument("--tags", required=True, help="design, implementation or runtime, separated by commas")
-    metadata.add_argument("--lint", default="none", help="the custom_lint_<subject> lint the rule is included in, or none")
-    metadata.add_argument("--should", action="store_true", help="the rule is SHOULD, not MUST")
-    metadata.add_argument("--id", help="keep this existing ID when the rule's wording or origin changes")
-    metadata.add_argument("--edited", help="local date of the change, YYYY-MM-DD; defaults to today")
+    rule = argparse.ArgumentParser(add_help=False)
+    rule.add_argument("--session", required=True, help="session ID: a Claude Code log's file name without .jsonl, or the end of a Codex rollout file name")
+    rule.add_argument("--line", type=int, required=True, help="line of the owner message the rule comes from")
+    rule.add_argument("--rule", required=True, help="the rule's wording, which the ID is computed from")
+    rule.add_argument("--type", required=True, choices=TYPES, help="what the rule does to an action: a permission allows it, a prohibition forbids it, a duty requires it")
+    rule.add_argument("--tags", required=True, help="design, implementation or runtime, separated by commas")
+    rule.add_argument("--lint", default="none", help="the custom_lint_<subject> lint the rule is included in, or none")
+    rule.add_argument("--should", action="store_true", help="the rule is SHOULD, not MUST")
+    rule.add_argument("--id", help="keep this existing ID when the rule's wording or origin changes")
+    rule.add_argument("--edited", help="local date of the change, YYYY-MM-DD; defaults to today")
+    metadata = commands.add_parser("metadata", parents=[roots, rule], help="write the metadata block for a rule, its origin resolved from the session log")
     metadata.add_argument("--out", type=Path)
+    add = commands.add_parser("add", parents=[roots, rule], help="write a rule and its metadata block under its subject heading in the decision record")
+    add.add_argument("--record", type=Path, required=True, help="the decision record Markdown file")
+    add.add_argument("--subject", required=True, help="the subject heading's text; a new heading is added at the end when none matches")
     check = commands.add_parser("check", help="check records and a not-carried-over list against the logs")
     check.add_argument("--record", type=Path, action="append", required=True, help="a decision record; repeat to check IDs across records")
     check.add_argument("--not-carried-over", type=Path)
@@ -1524,12 +1610,14 @@ def main(argv: list[str] | None = None) -> int:
         return run_check(args)
     if args.command == "metadata":
         return run_metadata(args)
+    if args.command == "add":
+        return run_add(args)
     if args.command == "retention":
         settings = args.settings or args.claude_root.parent / "settings.json"
         for line in retention_report(settings, args.claude_root):
             print(line)
         return 0
-    print("FAILED   arguments: choose index, find, rules, metadata, check or retention, or --self-test --work <folder>")
+    print("FAILED   arguments: choose index, find, rules, metadata, add, check or retention, or --self-test --work <folder>")
     return 2
 
 

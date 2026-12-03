@@ -9,7 +9,7 @@
 | Claude Code | `.claude/settings.local.json` | Exec form: `command` is the interpreter, and `args` holds the script, `--harness claude` and `--project-root`. No shell starts. |
 | Codex | `.codex/hooks.json` | One command line with no spaces or quotes, in both `command` and `commandWindows`, ending `--harness codex --project-root <root>` |
 
-Both files are written from the output of [`check_hooks.py`](../../scripts/context_management/check_hooks.py) `--print-expected`, never by hand, so the installed hooks and the check come from one source.
+Both files are written by [`check_hooks.py`](../../scripts/context_management/check_hooks.py) `--install`, never by hand, from the same expected hooks that `--print-expected` prints and the check compares with, so the installed hooks and the check come from one source.
 
 The script reads `context/OWNER_DECISIONS.md`, `context/UNIVERSAL.md`, the topic documents `UNIVERSAL.md` routes to under `## Topics`, and `context/TASKS.json`. It follows the topic routes depth first, in route order, so the rules keep their order in the documents; a topic document that no route reaches is not read. It writes only under `work/hooks/`, starts no other process, uses no network and runs no Git. The text it sends is copied from the records' fields and starts with `[context hooks]`. No model writes it.
 
@@ -76,12 +76,12 @@ PreToolUse reads a shell command only to refuse a heredoc. PostToolUse does not 
 ## Install and check
 
 ```sh
-python context/scripts/check_hooks.py --project-root . --print-expected claude
-python context/scripts/check_hooks.py --project-root . --print-expected codex
-python context/scripts/check_hooks.py --project-root .
+python context/scripts/check_hooks.py --project-root . --install claude
+python context/scripts/check_hooks.py --project-root . --install codex
+python context/scripts/check_hooks.py --project-root . --report work/<task folder>/hooks-check.txt
 ```
 
-Run these with the project's Python: the expected files name the interpreter that runs the check, so the hooks run with it too. Save each `--print-expected` output as its hook file, and in `.claude/settings.local.json` replace only the `hooks` object, keeping the other settings. Then:
+Run these with the project's Python: the expected files name the interpreter that runs the check, so the hooks run with it too. A hook file changes what every session runs, so installing one needs the owner's approval. `--install` prints its plan, and `--apply` writes the file itself, UTF-8 without a byte order mark and with LF; saving `--print-expected` output through a shell can break it, since Windows PowerShell 5.1's `>` writes UTF-16, which the check cannot read. In `.claude/settings.local.json` it replaces only the `hooks` object and keeps the other settings. It refuses hooks that differ from the expected ones unless `--replace` is given, and rewrites a file that holds the expected hooks with a byte order mark, UTF-16 or carriage returns. `--report` saves the check's output to a new file, after the command line, the interpreter and the exit status, as evidence that needs no shell redirection. Then:
 
 - **Claude Code:** accept the folder's workspace trust.
 - **Codex:** trust each hook in every Codex client you use, and again after any change to the file, because Codex records trust against each hook's hash. In the VS Code extension, open Settings > Hooks, or Review hooks beside the composer, and allow the project's hooks. In the CLI, open `/hooks`. Codex keys the trust by the hook file's path as the client spells it. On Windows the VS Code extension spells the drive letter in lower case (`c:\`) and a terminal usually in upper case (`C:\`), so trust given in one client does not carry over to the other.
@@ -96,4 +96,4 @@ Its live part reads `runs.log` for each harness, from the time its hook file las
 
 Claude Code's workspace trust cannot be read from a file, and a Codex trust entry may hold a hook's old hash, so these runs are what confirm that each harness loads the hooks.
 
-`python context/scripts/context_hooks.py --self-test --work <empty folder>` runs two sessions side by side and thirty runs of one session at the same time.
+`python context/scripts/context_hooks.py --self-test --work <empty folder>` runs two sessions side by side and thirty runs of one session at the same time. `python context/scripts/check_hooks.py --self-test --work <empty folder>` installs both hook files in a sample project, with the refusals and the repairs.

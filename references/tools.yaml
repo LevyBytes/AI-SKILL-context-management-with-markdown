@@ -4,6 +4,7 @@ maps:
   - references/tools/context_management.yaml
   - references/tools/context_management_lints.yaml
   - references/tools/document_metadata.yaml
+  - references/tools/install.yaml
   - references/tools/reference_lints.yaml
   - references/tools/self_improvement.yaml
   - references/tools/testing.yaml
@@ -30,7 +31,7 @@ tools:
     path: scripts/custom_lint_tools.py
     purpose: "Lint a tool map: it must match the tools in its folder, and every tool with an entry point must declare TOOL_MAP."
     commands:
-      run: "python scripts/custom_lint_tools.py [--root <root>] [--scripts <scripts>] [--map <map>]"
+      run: "python scripts/custom_lint_tools.py [--root <root>] [--scripts <scripts>]... [--map <map>]"
       self_test: "python scripts/custom_lint_tools.py --self-test --work <work>"
     tags: [implementation]
     lint: none
@@ -39,7 +40,7 @@ tools:
     path: scripts/initialize-project.py
     purpose: "Create or complete a project's context setup from its setup manifest; it prints a plan unless --apply is given."
     commands:
-      run: "python scripts/initialize-project.py [--manifest <manifest>] [--project-root <project-root>] [--name-prefix <name-prefix>] [--apply]"
+      run: "python scripts/initialize-project.py [--manifest <manifest>] [--project-root <project-root>] [--name-prefix <name-prefix>] [--apply] [--report <report>]"
       self_test: "python scripts/initialize-project.py --self-test --work <work>"
     tags: [design, implementation]
     lint: none
@@ -52,6 +53,7 @@ tools:
       find: "python scripts/owner-decisions.py find [--claude-root <claude-root>] [--codex-root <codex-root>] [<keys>...] [--keys-file <keys-file>] [--contains] [--ignore-case] [--out <out>]"
       rules: "python scripts/owner-decisions.py rules --record <record> [--query <query>] [--tag {design|implementation|runtime}]"
       metadata: "python scripts/owner-decisions.py metadata [--claude-root <claude-root>] [--codex-root <codex-root>] --session <session> --line <line> --rule <rule> --type {permission|prohibition|duty} --tags <tags> [--lint <lint>] [--should] [--id <id>] [--edited <edited>] [--out <out>]"
+      add: "python scripts/owner-decisions.py add [--claude-root <claude-root>] [--codex-root <codex-root>] --session <session> --line <line> --rule <rule> --type {permission|prohibition|duty} --tags <tags> [--lint <lint>] [--should] [--id <id>] [--edited <edited>] --record <record> --subject <subject>"
       check: "python scripts/owner-decisions.py check [--record <record>]... [--not-carried-over <not-carried-over>] [--index <index>] [--draft] [--copies <copies>]"
       retention: "python scripts/owner-decisions.py retention [--claude-root <claude-root>] [--codex-root <codex-root>] [--settings <settings>]"
       self_test: "python scripts/owner-decisions.py --self-test --work <work>"
@@ -81,7 +83,7 @@ tools:
     path: scripts/tool_map.py
     purpose: "Write and check a tool map: a YAML file listing every tool in a scripts folder with its commands, tags, lint and usage reference."
     commands:
-      write: "python scripts/tool_map.py write --root <root> --scripts <scripts> --out <out>"
+      write: "python scripts/tool_map.py write --root <root> [--scripts <scripts>]... --out <out>"
       self_test: "python scripts/tool_map.py --self-test --work <work>"
     tags: [implementation]
     lint: custom_lint_tools
@@ -90,7 +92,7 @@ tools:
     path: scripts/validate-project-setup.py
     purpose: "Check a project's context setup on Windows against its setup manifest."
     commands:
-      run: "python scripts/validate-project-setup.py [--manifest <manifest>] [--project-root <project-root>]"
+      run: "python scripts/validate-project-setup.py [--manifest <manifest>] [--project-root <project-root>] [--report <report>]"
       self_test: "python scripts/validate-project-setup.py --self-test --work <work>"
     tags: [design, implementation]
     lint: none

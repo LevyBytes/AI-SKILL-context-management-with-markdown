@@ -3,10 +3,22 @@
   "owner": ".",
   "topics": [
     {
-      "topic": "Workspace and access",
-      "file": "references/workspace-and-access.md",
+      "topic": "Master setup",
+      "file": "references/master-setup.md",
+      "summary": "Open when setting up a machine from nothing with setup.cmd or setup.sh, from the path variables, Python, VS Code, Git, Claude Code and Codex to skill links and a first project with its hooks, or when answering its questions for the owner as an agent.",
+      "keywords": ["master setup", "setup.cmd", "setup.sh", "setup.ps1", "scripts/install/setup.py", "DEVTOOLS", "answers file", "--detect", "nuget.org", "second run", "Smart App Control", "UAC"]
+    },
+    {
+      "topic": "VS Code workspace and access",
+      "file": "references/vs-code-workspace-and-access.md",
       "summary": "Open when choosing a single-root, split-root or hub layout, setting up the VS Code workspace and its terminal, or setting what Claude Code and Codex may read and write.",
       "keywords": ["VS Code workspace", "project initialization", "files.eol", "Claude settings", "Codex config", "context root", "writable roots", "hub project", "settings.local.json", "Developer PowerShell", "terminal profile", "Python venv activation"]
+    },
+    {
+      "topic": "Skill links",
+      "file": "references/skill-links.md",
+      "summary": "Open when linking skills from one central folder into the user's or a project's Claude Code and Codex skills folders with link_skills.py, declaring skill_links or skill_sources in the setup manifest, or finding out why a linked skill does not load.",
+      "keywords": ["skill links", "link_skills.py", "skill_sources", "skill_links", "DEVSKILLS", ".claude/skills", ".agents/skills", ".codex/skills", "directory junction", "symbolic link", "search.exclude", "central skills folder"]
     },
     {
       "topic": "Path variables",
@@ -37,6 +49,18 @@
       "file": "references/validation.md",
       "summary": "Open when preparing the setup manifest, running the validator's checks, reading its results or building its sample projects.",
       "keywords": ["setup manifest", "strict JSON", "tomllib", "broken sample projects", "validation status", "--self-test", "project_name_prefix"]
+    },
+    {
+      "topic": "Test machines",
+      "file": "references/test-machines.md",
+      "summary": "Open when trying a setup or another script that changes a machine in a throwaway Windows Sandbox or WSL distribution with wsbctl.py or wslctl.py: commands with their output kept and a processor limit, a console program's prompts, screenshots and dialogs.",
+      "keywords": ["wsbctl.py", "wslctl.py", "Windows Sandbox", "WSL", "throwaway machine", "pseudo console", "screenshot", "dialog", "job object", "--cores", "Ubuntu base image"]
+    },
+    {
+      "topic": "Windows Sandbox .wsb files",
+      "file": "references/windows-sandbox-wsb-files.md",
+      "summary": "Open when writing, checking or fixing a test sandbox's .wsb file by hand, such as a logon command that turns Smart App Control off, hangs on CiTool or runs without wsbctl.py connect waiting for it.",
+      "keywords": [".wsb", "LogonCommand", "MappedFolders", "CiTool", "-json", "Smart App Control", "VerifiedAndReputablePolicyState", "logon.log", "XML escapes", "PowerShell parser"]
     }
   ]
 }

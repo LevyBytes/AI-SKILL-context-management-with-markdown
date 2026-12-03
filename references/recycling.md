@@ -11,7 +11,7 @@ A file leaves a project by recycling, never by deletion. The agent moves it into
 - `recycle/recycle.sha256` lists `<sha256>  <path inside recycle/>` for each recycled file, one line each, with LF line endings, in the format `sha256sum -c` reads from inside `recycle/`.
 - In the same change, update every route, link, catalog entry and manifest declaration that named the file.
 - Leave no trace of the removal in the project: no old names, aliases, lines left as comments or "moved to" notes. The task's checkpoint says what was recycled and why.
-- A link or junction is not recycled, because moving it would not keep what it points to. Change the manifest's `skill_links`, or remove the link by hand.
+- A link or junction is not recycled, because moving it would not keep what it points to. Change the manifest's `skill_links` or `skill_sources`, or remove the link by hand.
 
 Never recycle from a folder that holds keys, passphrases or credentials; leave such a folder alone unless the owner says otherwise.
 

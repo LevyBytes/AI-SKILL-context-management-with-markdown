@@ -34,7 +34,7 @@
       "access_roots": [
         "__PROJECT_ROOT__"
       ],
-      "temp_dir": "__PROJECT_ROOT__\\.agent-temp\\claude",
+      "temp_dir": "__PROJECT_ROOT__/.agent-temp/claude",
       "block_writes_outside": true,
       "required_denials": [],
       "settings": {}
@@ -43,7 +43,7 @@
       "access_roots": [
         "__PROJECT_ROOT__"
       ],
-      "temp_dir": "__PROJECT_ROOT__\\.agent-temp\\codex",
+      "temp_dir": "__PROJECT_ROOT__/.agent-temp/codex",
       "exclude_tmpdir_env_var": true,
       "network_access": null,
       "settings": {}
@@ -52,12 +52,12 @@
   "required_folders": [
     ".claude",
     ".codex",
-    ".vscode",
     ".agent-temp/claude",
     ".agent-temp/codex",
     "context"
   ],
   "skill_links": [],
+  "skill_sources": [],
   "context": {
     "router_ownership": "hand-maintained",
     "router_source": null,
@@ -70,6 +70,15 @@
       "brief": "PROJECT_BRIEF.md",
       "decisions": "context/OWNER_DECISIONS.md",
       "tools": "context/TOOLS.yaml"
+    },
+    "brief": {
+      "purpose": null,
+      "boundaries": null,
+      "publication": null
+    },
+    "objectives": {
+      "AGENTS.md": null,
+      "CLAUDE.md": null
     },
     "docs_folder": "context",
     "required_documents": [
@@ -130,6 +139,7 @@
     "require_bomless": true,
     "line_endings": "lf",
     "resolve_code_from_code_cmd": true,
+    "code_exe": null,
     "launch_during_validation": false
   },
   "path_policy": {

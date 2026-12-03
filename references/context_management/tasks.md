@@ -24,7 +24,9 @@ python context/scripts/tasks.py --project-root . --input call.json
 python context/scripts/tasks.py --schema
 ```
 
-Name the session the way the hook block states it, with `harness` (`claude` or `codex`) and `session`.
+Name the session the way the hook block states it, with `harness` (`claude` or `codex`) and `session`. Before the hooks are installed there is no hook block: leave `session` out of `start`, `step`, `block`, `unblock` and `verify`, and the script reads the id from `CLAUDE_CODE_SESSION_ID` in a Claude Code shell or `CODEX_THREAD_ID` in a Codex shell, refusing the call when that variable is not set.
+
+An origin's `line` must be the line that holds the owner's message itself. A Codex log records each message twice on adjacent lines, and only one of them counts. `python context/scripts/owner-decisions.py find "<first words>"` prints the right log and line for a message's first words; see [Owner decisions](../owner-decisions.md).
 
 | Call | Changes | Refused when |
 | --- | --- | --- |

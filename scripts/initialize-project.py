@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -97,27 +98,81 @@ def path_variables(context: dict[str, Any]) -> dict[str, Path]:
     return dict(sorted(folders.items(), key=lambda item: len(str(item[1])), reverse=True))
 
 
-def portable(path: Path, variables: dict[str, Path]) -> str:
-    """The path as $NAME/<rest> under the longest folder a path variable holds, quoted when it holds a space, or else
-    the quoted absolute path. The written path is compared first, then the one its links resolve to."""
-    for form in (os.path.abspath, os.path.realpath):
-        target = form(path)
-        for name, folder in variables.items():
-            base = form(folder)
+COMMAND_SHELLS = ("powershell", "posix")
+
+
+@dataclass(frozen=True)
+class CommandForm:
+    """How the routers' commands are written: the shell they are written for and the path variables that name folders."""
+
+    shell: str
+    variables: dict[str, Path]
+
+
+def command_form(context: dict[str, Any]) -> CommandForm:
+    """context.command_shell, or PowerShell on Windows and a POSIX shell elsewhere when it is left out, with the folders
+    of context.path_variables."""
+    shell = context.get("command_shell")
+    if shell is None:
+        shell = "powershell" if os.name == "nt" else "posix"
+    if shell not in COMMAND_SHELLS:
+        raise SetupError(
+            f"context.command_shell is {shell!r}; name {' or '.join(COMMAND_SHELLS)}, or leave it out for PowerShell on "
+            "Windows and a POSIX shell elsewhere"
+        )
+    return CommandForm(shell, path_variables(context))
+
+
+def escaped(text: str, shell: str) -> str:
+    """Text with the characters that shell expands inside double quotes escaped: PowerShell's backtick, $ and ", or a
+    POSIX shell's backslash, backtick, $ and "."""
+    if shell == "powershell":
+        return re.sub(r'([`$"])', r"`\1", text)
+    return re.sub(r'([\\`$"])', r"\\\1", text)
+
+
+def portable(path: Path, form: CommandForm) -> str:
+    """The path as one double-quoted word for form.shell. Under the longest folder a path variable holds it starts with
+    the variable, $env:NAME in PowerShell and $NAME in a POSIX shell; otherwise it is the absolute path. The written path
+    is compared first, then the one its links resolve to. PowerShell keeps this system's separator; a POSIX shell gets /."""
+    separator = os.sep if form.shell == "powershell" else "/"
+    for resolve in (os.path.abspath, os.path.realpath):
+        target = resolve(path)
+        for name, folder in form.variables.items():
+            base = resolve(folder)
             if V.lexically_within(base, target):
-                rest = os.path.relpath(target, base).replace(os.sep, "/")
-                text = f"${name}" if rest == "." else f"${name}/{rest}"
-                return f'"{text}"' if " " in text else text
-    return f'"{path}"'
+                rest = os.path.relpath(target, base)
+                rest = "" if rest == "." else separator + rest.replace(os.sep, separator)
+                variable = f"$env:{name}" if form.shell == "powershell" else f"${name}"
+                return f'"{variable}{escaped(rest, form.shell)}"'
+    absolute = os.path.abspath(path)
+    return f'"{escaped(absolute if form.shell == "powershell" else Path(absolute).as_posix(), form.shell)}"'
 
 
-def tool_command(script: Path, variables: dict[str, Path]) -> str:
-    """Run the project's copy of a skill script with the interpreter that runs this setup."""
-    return f"{portable(Path(sys.executable), variables)} -X utf8 -I -B {portable(script, variables)}"
+def shell_word(text: str, form: CommandForm) -> str:
+    """A plain argument as it is, or double-quoted when it holds anything but letters, digits and _ . / -."""
+    return text if re.fullmatch(r"[A-Za-z0-9_./-]+", text) else f'"{escaped(text, form.shell)}"'
+
+
+def tool_command(script: Path, form: CommandForm) -> str:
+    """Run the project's copy of a skill script with the interpreter that runs this setup. PowerShell reads a line that
+    starts with a quoted path as a string, so its form starts with the call operator, as in & "<python>" ..."""
+    run = f"{portable(Path(sys.executable), form)} -X utf8 -I -B {portable(script, form)}"
+    return f"& {run}" if form.shell == "powershell" else run
+
+
+def code_span(text: str) -> str:
+    """Markdown inline code for text, fenced with two backticks when the text holds one, such as a PowerShell escape."""
+    return f"`` {text} ``" if "`" in text else f"`{text}`"
 
 
 class SetupError(ValueError):
     """Raised when the manifest cannot be turned into a safe plan."""
+
+
+# The exit status of an --apply that finished with only template placeholders left, so a caller can tell it apart
+# from a setup that is done (0) or one with other failures (1).
+PLACEHOLDERS_LEFT = 3
 
 
 @dataclass
@@ -249,6 +304,12 @@ def merge_list(
             added.append(f"{'.'.join(key_path)} += {item!r}")
 
 
+def native_path(value: Any) -> Any:
+    """A path in this system's own form, so a manifest written with / for every system, such as the templates' temp
+    folders, gives Windows a path with \\ alone; anything else is returned as it is."""
+    return os.path.normpath(value) if isinstance(value, str) and value.strip() else value
+
+
 def same_path_value(left: Any, right: Any) -> bool:
     return isinstance(left, str) and isinstance(right, str) and V.canonical(left) == V.canonical(right)
 
@@ -342,8 +403,11 @@ def plan_workspace(plan: Plan, manifest: dict[str, Any]) -> None:
                 return False
 
         merge_value(data, [*settings_path, "python.defaultInterpreterPath"], contract["python_interpreter"], added, conflicts, resolves_to)
-    for pattern in V.require_list(contract.get("required_search_exclusions", []), "workspace.required_search_exclusions"):
-        merge_value(data, [*settings_path, "search.exclude", str(pattern)], True, added, conflicts)
+    # Each project skill link is excluded from search too, or a search walks into the skill folder it points to.
+    exclusions = [str(item) for item in V.require_list(contract.get("required_search_exclusions", []), "workspace.required_search_exclusions")]
+    exclusions += [entry["link"] for entry in manifest_skill_links(manifest)]
+    for pattern in dict.fromkeys(exclusions):
+        merge_value(data, [*settings_path, "search.exclude", pattern], True, added, conflicts)
     terminal = V.render_terminal(contract.get("terminal"), contract.get("terminal_cwd"))
     if terminal is not None:
         merge_value(data, [*settings_path, V.WINDOWS_DEFAULT_PROFILE], terminal[V.WINDOWS_DEFAULT_PROFILE], added, conflicts)
@@ -369,7 +433,7 @@ def plan_claude(plan: Plan, manifest: dict[str, Any]) -> None:
     before = copy.deepcopy(data)
     added: list[str] = []
     conflicts: list[str] = []
-    merge_value(data, ["env", "CLAUDE_CODE_TMPDIR"], contract.get("temp_dir"), added, conflicts, same_path_value)
+    merge_value(data, ["env", "CLAUDE_CODE_TMPDIR"], native_path(contract.get("temp_dir")), added, conflicts, same_path_value)
     merge_list(data, ["permissions", "additionalDirectories"], contract.get("access_roots", []), added, conflicts, V.canonical)
     merge_value(data, ["permissions", "blockWritesOutsideWorkingDirectories"], contract.get("block_writes_outside"), added, conflicts)
     merge_list(data, ["permissions", "deny"], contract.get("required_denials", []), added, conflicts)
@@ -400,7 +464,7 @@ def plan_codex(plan: Plan, manifest: dict[str, Any]) -> None:
     if contract.get("network_access") is not None:
         merge_value(data, [*sandbox, "network_access"], contract["network_access"], added, conflicts)
     for variable in ("TEMP", "TMP"):
-        merge_value(data, ["shell_environment_policy", "set", variable], contract.get("temp_dir"), added, conflicts, same_path_value)
+        merge_value(data, ["shell_environment_policy", "set", variable], native_path(contract.get("temp_dir")), added, conflicts, same_path_value)
     extra = V.settings_contract(contract.get("settings"), "providers.codex.settings", V.MANAGED_CODEX_SETTINGS) or {}
     for key, value in extra.items():
         merge_value(data, key.split("."), value, added, conflicts)
@@ -425,6 +489,10 @@ def plan_launcher(plan: Plan, manifest: dict[str, Any]) -> None:
     template = (ASSETS / "open-project-vscode.cmd.template").read_text(encoding="utf-8")
     text = template.replace("__WORKSPACE_RELATIVE__", str(contract["workspace_relative"]).replace("/", "\\"))
     text = text.replace("__CLAUDE_TEMP_RELATIVE__", str(contract["temp_relative"]).replace("/", "\\"))
+    try:
+        text = text.replace("__CODE_EXE__", V.launcher_code_exe(contract))
+    except ValueError as exc:
+        raise SetupError(str(exc)) from exc
     data = text_bytes(text)
     original = read_existing(path)
     if original is None:
@@ -459,11 +527,24 @@ def plan_folders(plan: Plan, manifest: dict[str, Any]) -> None:
             plan.act("MKDIR", folder)
 
 
+def manifest_skill_links(manifest: dict[str, Any]) -> list[dict[str, str]]:
+    try:
+        return V.project_skill_links(manifest)
+    except ValueError as exc:
+        raise SetupError(str(exc)) from exc
+
+
 def plan_skill_links(plan: Plan, manifest: dict[str, Any]) -> None:
-    for value in V.require_list(manifest.get("skill_links") or [], "skill_links"):
-        entry = V.require_mapping(value, "skill link")
-        location = V.skill_link_location(plan.root, str(entry.get("link", "")))
-        target = Path(str(entry.get("target", "")))
+    links = manifest_skill_links(manifest)
+    if not links:
+        plan.actions.append(("NOTE", "the manifest declares no project skill links, so skills load only from each harness's "
+                                     "user skill folder; add skill_links or skill_sources to link skills into this project"))
+    for entry in links:
+        try:
+            location = V.skill_link_location(plan.root, entry["link"])
+        except ValueError as exc:
+            raise SetupError(str(exc)) from exc
+        target = Path(entry["target"])
         if not target.is_absolute() or not (target / "SKILL.md").is_file():
             raise SetupError(f"skill link target must be an absolute folder holding SKILL.md: {target}")
         if os.path.lexists(location):
@@ -560,14 +641,14 @@ def seeded_documents(kind: str, root: Path, docs: Path) -> dict[Path, str]:
         return {docs / path.name: path.read_text(encoding="utf-8") for path in sorted(scratch.glob("*.md"))}
 
 
-def tree_route(router: Path, root: Path, docs: Path, document: Path, kind: str, variables: dict[str, Path]) -> str:
+def tree_route(router: Path, root: Path, docs: Path, document: Path, kind: str, form: CommandForm) -> str:
     """A router line to a main document, with the command that records its entries."""
     folder = os.path.relpath(docs, root).replace(os.sep, "/")
     script = docs / "scripts" / V.TREE_LINTS[kind].TOOL_FILE
-    command = f"{tool_command(script, variables)} --project-root {portable(root, variables)} --docs {folder}"
+    command = f"{tool_command(script, form)} --project-root {portable(root, form)} --docs {shell_word(folder, form)}"
     label = os.path.relpath(document, root).replace(os.sep, "/")
     return (
-        f"- [{label}]({relative_link(router, document)}): {TREE_TRIGGERS[kind]}; `{command}` records "
+        f"- [{label}]({relative_link(router, document)}): {TREE_TRIGGERS[kind]}; {code_span(command)} records "
         f"{TREE_RECORDS.get(kind, 'them')} from one JSON call "
         "on stdin, and its `--schema` lists the calls."
     )
@@ -581,21 +662,21 @@ HOOKS_TRIGGER = ("Open when a `[context hooks]` block, prompt line, Stop request
                  "changing either harness's hook file")
 
 
-def task_routes(router: Path, root: Path, docs: Path, variables: dict[str, Path]) -> str:
+def task_routes(router: Path, root: Path, docs: Path, form: CommandForm) -> str:
     """The router lines to the task list and the hooks manual, each with its command; none when the context folder is
     not context/, the only folder tasks.py and the hook scripts read."""
     if V.canonical(docs) != V.canonical(root / "context"):
         return ""
-    project = portable(root, variables)
+    project = portable(root, form)
     tasks = docs / TASKS_FILE
     label = os.path.relpath(tasks, root).replace(os.sep, "/")
-    run = tool_command(docs / "scripts" / "tasks.py", variables)
-    check = tool_command(docs / "scripts" / "check_hooks.py", variables)
+    run = code_span(f"{tool_command(docs / 'scripts' / 'tasks.py', form)} --project-root {project}")
+    check = code_span(f"{tool_command(docs / 'scripts' / 'check_hooks.py', form)} --project-root {project}")
     return (
-        f"- [{label}]({relative_link(router, tasks)}): {TASKS_TRIGGER}; `{run} --project-root {project}` records tasks "
+        f"- [{label}]({relative_link(router, tasks)}): {TASKS_TRIGGER}; {run} records tasks "
         "from one JSON call on stdin, and its `--schema` lists the calls.\n"
-        f"- [Hooks]({relative_link(router, docs / 'manuals' / 'hooks.md')}): {HOOKS_TRIGGER}; `{check} --project-root "
-        f"{project}` checks that both harnesses' hooks are installed and firing.\n"
+        f"- [Hooks]({relative_link(router, docs / 'manuals' / 'hooks.md')}): {HOOKS_TRIGGER}; {check} "
+        "checks that both harnesses' hooks are installed and firing.\n"
     )
 
 
@@ -606,12 +687,43 @@ def harness_name(router: str) -> str:
     return HARNESS_NAMES.get(Path(router).name.casefold(), Path(router).stem)
 
 
+# The brief's sections the manifest can fill through context.brief, and the placeholder each one replaces.
+BRIEF_SECTIONS = {
+    "purpose": "__PURPOSE_AND_NON_GOALS__",
+    "boundaries": "__OWNERSHIP_AND_CHANGE_BOUNDARIES__",
+    "publication": "__PUBLICATION_CONTROLS__",
+}
+
+
+def manifest_text(value: Any, label: str, one_line: bool = False) -> str | None:
+    """Text the manifest gives for a document, or None when it is null and the placeholder stays for later."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise SetupError(f"{label} must be text, or null to leave its placeholder")
+    found = V.TEMPLATE_PLACEHOLDER.search(value)
+    if found:
+        raise SetupError(f"{label} holds the template placeholder {found.group(0)}")
+    if one_line and ("\n" in value or "\r" in value):
+        raise SetupError(f"{label} must be one line")
+    if chr(0x2014) in value:
+        raise SetupError(f"{label} holds an em dash; use a comma or a new sentence")
+    return value.strip().replace("\r\n", "\n")
+
+
 def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
     context = manifest["context"]
-    variables = path_variables(context)
+    form = command_form(context)
     identity = str(manifest["project"].get("identity") or "")
     documents = V.require_mapping(context.get("documents") or {}, "context.documents")
     root = plan.root
+    brief_texts = V.require_mapping(context.get("brief") or {}, "context.brief")
+    unknown = sorted(set(brief_texts) - set(BRIEF_SECTIONS))
+    if unknown:
+        raise SetupError(f"context.brief has unknown keys {unknown}; it takes {sorted(BRIEF_SECTIONS)}")
+    brief_texts = {key: manifest_text(value, f"context.brief.{key}") for key, value in brief_texts.items()}
+    objectives = V.require_mapping(context.get("objectives") or {}, "context.objectives")
+    objectives = {str(key): manifest_text(value, f"context.objectives.{key}", one_line=True) for key, value in objectives.items()}
 
     def located(value: Any) -> Path | None:
         return V.project_path(root, str(value)) if isinstance(value, str) and value.strip() else None
@@ -623,6 +735,9 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
     checkpoints = {str(key): V.project_path(root, str(value)) for key, value in (context.get("checkpoints") or {}).items()}
     parity = context.get("router_parity") or {}
     routers = [str(item) for item in parity.get("routers") or V.require_list(list(context["router_targets"].keys()), "routers")]
+    strays = sorted(set(objectives) - set(routers))
+    if strays:
+        raise SetupError(f"context.objectives names {strays}, which are not routers; it takes {routers}")
     harness_sections = [str(item) for item in parity.get("harness_sections") or []]
     rendered: dict[Path, str] = {}
     stamp = FRONTMATTER.now()
@@ -648,12 +763,14 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
                 f"{harness} alone updates {owned} here."
             )
             # The document routes in the owner's order: the tree documents as TREE_LINTS lists them, then the decisions.
-            tree_routes = "\n".join(tree_route(router, root, docs, trees[kind][0], kind, variables) for kind in TREE_TOOLS)
+            tree_routes = "\n".join(tree_route(router, root, docs, trees[kind][0], kind, form) for kind in TREE_TOOLS)
             values = {
                 "__PROJECT_NAME__": identity,
                 "__ROUTER_OWNERSHIP_NOTE__": note,
                 "__HARNESS__": harness,
             }
+            if objectives.get(router_name):
+                values["__HARNESS_OBJECTIVE__"] = objectives[router_name]
             if tools_map is not None:
                 values["__TOOLS_PATH__"] = relative_link(router, tools_map)
                 values["__TOOLS_LABEL__"] = os.path.relpath(tools_map, root).replace(os.sep, "/")
@@ -666,7 +783,7 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
                 values["__CHECKPOINT_PATH__"] = relative_link(router, checkpoints[router_name])
             text = template
             text = text.replace("__TREE_ROUTES__", tree_routes)
-            text = text.replace("__TASK_ROUTES__\n", task_routes(router, root, docs, variables))
+            text = text.replace("__TASK_ROUTES__\n", task_routes(router, root, docs, form))
             for token, value in values.items():
                 text = text.replace(token, value)
             document(router, text, "router", f"Open before starting or resuming {harness} work in this project.")
@@ -695,13 +812,16 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
         access = "\n".join(
             [
                 f"- Claude Code access roots: {roots_text(providers['claude']['access_roots'])}. Claude Code edits and writes only inside workspace folders, so each of its access roots is also a workspace folder.",
-                f"- Claude Code temp files: `{providers['claude']['temp_dir']}`.",
-                f"- Codex writable roots: {roots_text(providers['codex']['access_roots'])}.",
-                f"- Codex TEMP and TMP: `{providers['codex']['temp_dir']}`.",
+                f"- Claude Code temp files: `{native_path(providers['claude']['temp_dir'])}`.",
+                f"- Codex writable roots: {roots_text(providers['codex']['access_roots'])}. Each is also a workspace folder or inside one.",
+                f"- Codex TEMP and TMP: `{native_path(providers['codex']['temp_dir'])}`.",
             ]
         )
         text = (ASSETS / "project-brief.md.template").read_text(encoding="utf-8")
         text = text.replace("__PROJECT_NAME__", identity).replace("__WORKSPACE_ROOTS__", "\n".join(lines))
+        for key, token in BRIEF_SECTIONS.items():
+            if brief_texts.get(key):
+                text = text.replace(token, brief_texts[key])
         document(
             brief, text.replace("__ACCESS_AND_TEMP__", access), "project-brief",
             "Open when checking the project's purpose, scope, workspace roots or provider access.",
@@ -717,12 +837,26 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
             "Open when the owner's intent, authorization or an earlier ruling matters.",
         )
 
-    checkpoint_template = (ASSETS / "checkpoint.md.template").read_text(encoding="utf-8")
+    # A real first checkpoint, "setup only", rather than the blank template an agent fills at each hand-off.
+    first = (ASSETS / "first-checkpoint.md.template").read_text(encoding="utf-8")
+    work_root = context.get("work_root")
     for router_name, path in checkpoints.items():
         if path not in rendered:
             harness = harness_name(router_name)
+            objective = objectives.get(router_name)
+            reopen = [router_name] + ([os.path.relpath(brief, root).replace(os.sep, "/")] if brief is not None else [])
+            filled = {
+                "__HARNESS__": harness,
+                "__OBJECTIVE__": objective.rstrip(". ") if objective else "none recorded yet; the owner sets the first one",
+                "__DATE__": datetime.now().date().isoformat(),
+                "__REOPEN__": ", ".join(f"`{item}`" for item in reopen),
+                "__WORK_FOLDER__": f"`{work_root}`" if isinstance(work_root, str) and work_root.strip() else "none declared",
+            }
+            text = first
+            for token, value in filled.items():
+                text = text.replace(token, value)
             document(
-                path, checkpoint_template.replace("# Current checkpoint", f"# {harness} checkpoint", 1), "checkpoint",
+                path, text, "checkpoint",
                 f"Open when resuming or handing off {harness} work to find the latest state, evidence and next action.",
             )
 
@@ -757,7 +891,8 @@ def plan_copies(plan: Plan, manifest: dict[str, Any]) -> None:
 
 
 def plan_tools(plan: Plan, manifest: dict[str, Any]) -> None:
-    """Write the project's tool map from the project's own tools in its tool folder."""
+    """Write the project's tool map from the project's own tools in its tool folder, and from its copies of the
+    skill's tools in <docs folder>/scripts, read from the skill so a copy planned in this run is mapped too."""
     context = manifest["context"]
     folder = tool_folder(plan.root, context)
     if folder is None:
@@ -770,7 +905,17 @@ def plan_tools(plan: Plan, manifest: dict[str, Any]) -> None:
     if not isinstance(value, str) or not value.strip():
         return
     map_path = V.project_path(plan.root, value)
-    maps, problems = TM.build_maps(plan.root, list(items.values()), folder.relative_to(plan.root).as_posix(), map_path, False)
+    copies = docs_folder(plan.root, context) / "scripts"
+    folders, listed = [folder], {folder: list(items.values())}
+    if V.canonical(copies) != V.canonical(folder):
+        copied = {rel: (path, rel) for path, rel in TM.folder_items(plan.root, copies)} if copies.is_dir() else {}
+        for source, copy in CT.targets().items():
+            if copy.startswith("scripts/") and copy.endswith(".py"):
+                rel = f"{copies.relative_to(plan.root).as_posix()}/{copy.removeprefix('scripts/')}"
+                copied[rel] = (CT.SKILL / source, rel)
+        folders.append(copies)
+        listed[copies] = list(copied.values())
+    maps, problems = TM.build_folders(plan.root, folders, map_path, False, listed)
     if problems:
         plan.conflict(map_path, f"the tool map cannot be built: {problems}")
         return
@@ -792,7 +937,7 @@ def check_manifest(manifest: Any, root: Path) -> dict[str, Any]:
         V.require_mapping(manifest.get(section), section)
     if not isinstance(manifest["context"].get("document_frontmatter", False), bool):
         raise SetupError("context.document_frontmatter must be a boolean")
-    path_variables(manifest["context"])
+    command_form(manifest["context"])
     project = manifest["project"]
     if V.canonical(project.get("context_root", "")) != V.canonical(root):
         raise SetupError(f"--project-root {root} differs from project.context_root {project.get('context_root')}")
@@ -803,14 +948,15 @@ def check_manifest(manifest: Any, root: Path) -> dict[str, Any]:
     if missing:
         raise SetupError(f"workspace folders outside the context root must already exist; this script never creates them: {missing}")
     outside = [
-        str(item)
-        for item in V.require_list(manifest["providers"]["claude"].get("access_roots"), "providers.claude.access_roots")
+        f"{provider}: {item}"
+        for provider in ("claude", "codex")
+        for item in V.require_list(manifest["providers"][provider].get("access_roots"), f"providers.{provider}.access_roots")
         if not any(V.is_within(folder, str(item)) for folder in order)
     ]
     if outside:
         raise SetupError(
-            "Claude Code edits and writes only inside workspace folders; add these access roots to "
-            f"workspace.folder_order or remove them: {outside}"
+            "every folder Claude Code or Codex writes to must also be a workspace folder or inside one; add these "
+            f"access roots to workspace.folder_order or remove them: {outside}"
         )
     return manifest
 
@@ -887,11 +1033,28 @@ def apply_plan(plan: Plan) -> None:
 
 def initialize(manifest_path: Path, root: Path, apply: bool, out: Callable[[str], None] = print,
                name_prefix: str | None = None) -> int:
-    """Return 0 when done (or planned) with only placeholders left, 1 on other validation failures, 2 on refusal."""
-    return execute(lambda: build_plan(manifest_path, root, name_prefix), manifest_path, apply, out)
+    """Return 0 when planned or done, 3 when done with only placeholders left to fill, 1 on other validation
+    failures and 2 on refusal."""
+    return execute(lambda where=root: build_plan(manifest_path, where, name_prefix), manifest_path, apply, out)
 
 
-def execute(builder: Callable[[], Plan], manifest_path: Path, apply: bool, out: Callable[[str], None]) -> int:
+def repeat_check(report: V.Report, builder: Callable[[Path], Plan], root: Path) -> None:
+    """Plan once more after applying and report whether a second run would change anything, in place of the
+    validator's not-run setup_idempotence row."""
+    try:
+        again = builder(root)
+    except (OSError, ValueError, KeyError) as exc:
+        result = ("failed", f"planning a second run was refused: {type(exc).__name__}: {exc}")
+    else:
+        changes = [f"{kind} {detail}" for kind, detail in again.actions if kind in ("CREATE", "UPDATE", "MKDIR", "LINK")]
+        changes += [f"CONFLICT {item}" for item in again.conflicts]
+        result = (("failed", f"a second run would still change: {'; '.join(changes[:5])}") if changes else
+                  ("passed", "setup planned again after applying and would change nothing"))
+    report.checks[:] = [check for check in report.checks if check.code != "setup_idempotence"]
+    report.add(result[0], "setup_idempotence", result[1])
+
+
+def execute(builder: Callable[..., Plan], manifest_path: Path, apply: bool, out: Callable[[str], None]) -> int:
     try:
         plan = builder()
     except (OSError, ValueError, KeyError) as exc:
@@ -913,18 +1076,83 @@ def execute(builder: Callable[[], Plan], manifest_path: Path, apply: bool, out: 
         return 0
     apply_plan(plan)
     report = V.validate_setup(Path(os.path.abspath(manifest_path)), plan.root)
+    repeat_check(report, builder, plan.root)
     for check in report.checks:
         out(f"{check.status.upper():8} {check.code}: {check.detail}")
     out(f"SUMMARY passed={report.count('passed')} failed={report.count('failed')} skipped={report.count('skipped')} not-run={report.count('not-run')}")
     remaining = report.failed_codes - {"context_placeholders"}
     if remaining:
         return 1
-    if "context_placeholders" in report.failed_codes:
-        out("NEXT     replace the listed __PLACEHOLDER__ text with project content, then run validate-project-setup.py")
-    return 0
+    for number, step in enumerate(closing_steps(report, manifest_path), 1):
+        out(f"NEXT     {number}. {step}")
+    return PLACEHOLDERS_LEFT if "context_placeholders" in report.failed_codes else 0
+
+
+def closing_steps(report: V.Report, manifest_path: Path) -> list[str]:
+    """What is still open after setup and who does it, in order: setup writes no hook file and cannot trust the
+    project for either harness, because each needs the owner."""
+    statuses = {check.code: check.status for check in report.checks}
+    try:
+        manifest = V.strict_json(manifest_path.read_bytes(), "setup manifest")
+        launcher = bool((manifest.get("launcher") or {}).get("enabled"))
+    except (OSError, ValueError, AttributeError):
+        launcher = False
+    steps = []
+    if statuses.get("context_placeholders") == "failed":
+        steps.append("(agent, with the owner's content) replace the listed __PLACEHOLDER__ text, then run "
+                     "validate-project-setup.py")
+    missing = [harness for harness in ("claude", "codex") if statuses.get(f"hooks_{harness}") == "not-run"]
+    if missing:
+        steps.append("(owner approves, agent runs) install the hook files: " + "; ".join(
+            f"python context/scripts/check_hooks.py --install {harness} --apply" for harness in missing))
+    if "codex_project_trust" in statuses and statuses["codex_project_trust"] != "passed":
+        steps.append("(owner) trust the project in Codex, which ignores .codex/config.toml and .codex/hooks.json until then")
+    if "hooks_codex" in statuses:
+        steps.append("(owner) allow the project's hooks in each Codex client: Settings > Hooks or Review hooks in the "
+                     "VS Code extension, /hooks in the CLI")
+    if "hooks_claude" in statuses:
+        steps.append("(owner) accept the folder's workspace trust in Claude Code")
+    if launcher:
+        steps.append("(owner) close the VS Code window and open the project again with its launcher")
+    if "hooks_claude" in statuses or "hooks_codex" in statuses:
+        steps.append("(agent) start a new session in each harness and run python context/scripts/check_hooks.py")
+    return steps
 
 
 # Self-test fixtures -------------------------------------------------------------------------
+
+
+ROUTER_COMMAND = re.compile(r"`([^`]+ -X utf8 -I -B [^`]+)`")
+# Each line of SETUP_PARSE_COMMANDS through PowerShell's parser; the exit status counts the lines it refuses.
+PARSE_POWERSHELL = (
+    "$failed = 0; foreach ($line in ($env:SETUP_PARSE_COMMANDS -split [char]10)) { $errors = $null; "
+    "[void][System.Management.Automation.Language.Parser]::ParseInput($line, [ref]$null, [ref]$errors); "
+    "if ($errors.Count) { $failed++; $line; $errors[0].Message } }; exit $failed"
+)
+RUN_POWERSHELL = "Invoke-Expression $env:SETUP_RUN_COMMAND; exit $LASTEXITCODE"
+HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def run_hidden(command: list[str], extra: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Run a self-test child without a console window or a shell of its own, with extra environment variables, for at
+    most two minutes."""
+    return subprocess.run(command, env={**os.environ, **extra}, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", creationflags=HIDDEN, timeout=120)
+
+
+def powershell_program() -> str | None:
+    """Windows PowerShell on Windows, or PowerShell 7 where it is installed."""
+    return (shutil.which("powershell.exe") if os.name == "nt" else None) or shutil.which("pwsh")
+
+
+def posix_program() -> str | None:
+    """A POSIX sh, such as Git for Windows' or the system's; on Windows never one under the Windows folder, where the
+    launchers of WSL live."""
+    program = shutil.which("sh")
+    windows = os.environ.get("SystemRoot")
+    if program and os.name == "nt" and windows and V.lexically_within(windows, program):
+        return None
+    return program
 
 
 def substitute(value: Any, replacements: dict[str, str]) -> Any:
@@ -1071,14 +1299,41 @@ def run_self_test(work: Path) -> int:
     def expect(code: str, condition: bool, detail: str) -> None:
         (summary.pass_ if condition else summary.fail)(code, detail)
 
+    # The validator reads Codex's trust from an empty Codex home of the self-test's own, never the user's.
+    saved_home = os.environ.get("CODEX_HOME")
+    os.environ["CODEX_HOME"] = str(temporary / "codex-home")
     try:
         base = temporary / "hub"
         manifest, root = fixture_manifest(base, "setup-manifest.template.json", hub=3, launcher=True, skill=True, terminal=True)
         status = initialize(manifest, root, apply=False, out=quiet)
         expect("init_dry_run", status == 0 and not root.exists(), f"dry run exits 0 and writes nothing (exit {status})")
-        status = initialize(manifest, root, apply=True, out=quiet)
+        printed: list[str] = []
+        status = initialize(manifest, root, apply=True, out=printed.append)
         codes = failed_codes(manifest, root)
-        expect("init_hub_apply", status == 0 and codes == {"context_placeholders"}, f"hub setup leaves only placeholders (exit {status}, failed {sorted(codes)})")
+        steps = [line for line in printed if line.startswith("NEXT ")]
+        expect(
+            "init_closing_list",
+            len(steps) == 7 and "--install claude --apply" in steps[1] and "--install codex --apply" in steps[1]
+            and "trust the project in Codex" in steps[2] and "launcher" in steps[5] and "check_hooks.py" in steps[6],
+            "apply ends with what is still open and who does it: placeholders, the hook files, Codex project trust, "
+            f"Codex hook trust, Claude Code workspace trust, the launcher and the hook check ({steps})",
+        )
+        rows = [line for line in printed if line.split(" ", 1)[0] in ("PASSED", "FAILED", "SKIPPED", "NOT-RUN")]
+        standalone = V.validate_setup(manifest, root)
+        repeated = [line for line in rows if " setup_idempotence:" in line]
+        expect(
+            "init_repeat_checked",
+            len(rows) == len(standalone.checks) and len(repeated) == 1 and repeated[0].startswith("PASSED"),
+            "apply plans a second run itself and reports setup_idempotence as passed, and its validation counts the "
+            f"same checks as the validator run alone ({len(rows)} and {len(standalone.checks)}; {repeated})",
+        )
+        claude_temp = json.loads(read_text(root / ".claude" / "settings.json") or "{}").get("env", {}).get("CLAUDE_CODE_TMPDIR", "")
+        expect(
+            "init_temp_native",
+            claude_temp == os.path.normpath(claude_temp) and claude_temp.endswith(os.path.join(".agent-temp", "claude")),
+            f"the template's temp folder, written with /, reaches Claude's settings in this system's own form ({claude_temp})",
+        )
+        expect("init_hub_apply", status == PLACEHOLDERS_LEFT and codes == {"context_placeholders"}, f"hub setup leaves only placeholders (exit {status}, failed {sorted(codes)})")
         workspace_file = V.project_path(root, json.loads(manifest.read_text(encoding="utf-8"))["paths"]["workspace"])
         written = json.loads(workspace_file.read_text(encoding="utf-8"))["settings"]
         command = (written.get(V.WINDOWS_PROFILES, {}).get(FIXTURE_PROFILE, {}).get("args") or [""])[-1]
@@ -1097,11 +1352,14 @@ def run_self_test(work: Path) -> int:
         expect(
             "init_launcher",
             templates_enable
+            and launcher_bytes.count(b'start "') == 1
             and b'start "" "%VSCODE_EXE%" --preserve-env "%WS%"\n' in launcher_bytes
             and b'set "CLAUDE_CODE_TMPDIR=%~dp0.agent-temp\\claude"\n' in launcher_bytes
+            and b'set "VSCODE_EXE="\n' in launcher_bytes and b"exit /b 1\n" in launcher_bytes
             and b"call " not in launcher_bytes and b"\r" not in launcher_bytes,
-            "both manifest templates enable the launcher, and setup renders it with the Claude temp folder and a "
-            "Code.exe --preserve-env start that does not wait, LF only",
+            "both manifest templates enable the launcher, and setup renders it with the Claude temp folder, one "
+            "Code.exe --preserve-env start that does not wait, and a stop instead of opening the workspace without "
+            "the flag when no Code.exe is found, LF only",
         )
         routers = [read_text(root / name) for name in ("AGENTS.md", "CLAUDE.md")]
         routed = [
@@ -1236,13 +1494,17 @@ def run_self_test(work: Path) -> int:
             f"each tool adds an entry to the document setup wrote, and validation still passes apart from placeholders: {replies} {sorted(codes)}",
         )
         tools = root / "support_scripts"
-        map_problems = TM.check(root, tools, root / "context" / "TOOLS.yaml") if tools.is_dir() else ["no tool folder"]
+        copied_tools = root / "context" / "scripts"
+        map_problems = TM.check(root, [tools, copied_tools], root / "context" / "TOOLS.yaml") if tools.is_dir() else ["no tool folder"]
+        copies_map = read_text(root / "context" / "TOOLS" / "context_scripts.yaml")
         expect(
             "init_project_tools",
             tools.is_dir() and not any(tools.rglob("*.py")) and not map_problems
+            and "path: context/scripts/tasks.py" in copies_map and "path: context/scripts/owner-decisions.py" in copies_map
+            and "  - context/TOOLS/context_scripts.yaml" in read_text(root / "context" / "TOOLS.yaml")
             and all("- [context/TOOLS.yaml](context/TOOLS.yaml): Open before running" in text for text in routers),
-            f"setup puts no tools in support_scripts/, context/TOOLS.yaml matches the empty support_scripts/ ({map_problems}), and both routers "
-            "route to it",
+            f"setup puts no tools in support_scripts/, and context/TOOLS.yaml maps it and lists context/TOOLS/context_scripts.yaml, "
+            f"the map of the copies in context/scripts, both matching the lint ({map_problems}); both routers route to it",
         )
         written = [path for path in root.rglob("*") if path.is_file() and ".claude" + os.sep + "skills" not in str(path)]
         clean = all(b"\r" not in path.read_bytes() and not path.read_bytes().startswith(b"\xef\xbb\xbf") for path in written)
@@ -1300,8 +1562,8 @@ def run_self_test(work: Path) -> int:
         loose = sorted(item.name for item in root.glob("*.md") if item.name not in ("AGENTS.md", "CLAUDE.md", "PROJECT_BRIEF.md"))
         expect(
             "init_split_root",
-            status == 0 and codes == {"context_placeholders"} and not loose
-            and docs == ["BLOCKERS.md", "CHECKPOINT_CLAUDE.md", "CHECKPOINT_CODEX.md", "DEFINITIONS.md", "FEATURES.md","GOTCHA.md", "OWNER_DECISIONS.md", "TASKS.json", "TOOLS.yaml", "UNIVERSAL.md", "VULNERABILITIES.md", "manuals", "scripts"],
+            status == PLACEHOLDERS_LEFT and codes == {"context_placeholders"} and not loose
+            and docs == ["BLOCKERS.md", "CHECKPOINT_CLAUDE.md", "CHECKPOINT_CODEX.md", "DEFINITIONS.md", "FEATURES.md","GOTCHA.md", "OWNER_DECISIONS.md", "TASKS.json", "TOOLS", "TOOLS.yaml", "UNIVERSAL.md", "VULNERABILITIES.md", "manuals", "scripts"],
             f"setup with separate context and source roots leaves only placeholders and starts context/ with the main documents (failed {sorted(codes)}, docs {docs}, loose {loose})",
         )
 
@@ -1313,7 +1575,7 @@ def run_self_test(work: Path) -> int:
         status = initialize(manifest, root, apply=True, out=quiet)
         merged = json.loads(claude_path.read_text(encoding="utf-8"))
         kept = merged.get("model") == "fixture-model" and "Bash(fixture *)" in merged["permissions"]["deny"]
-        expect("init_merge_preserves", status == 0 and kept, "Claude keys and denials the manifest does not name are kept in the merge")
+        expect("init_merge_preserves", status == PLACEHOLDERS_LEFT and kept, "Claude keys and denials the manifest does not name are kept in the merge")
 
         outcomes = []
         for label, relative in (("relative-python", "tools/python.exe"), ("relative-python-other", "other/python.exe")):
@@ -1336,7 +1598,7 @@ def run_self_test(work: Path) -> int:
             outcomes.append((status, kept_value == value))
         expect(
             "init_relative_python",
-            outcomes[0] == (0, True) and outcomes[1] == (2, True),
+            outcomes[0] == (PLACEHOLDERS_LEFT, True) and outcomes[1] == (2, True),
             f"a ${{workspaceFolder:...}} interpreter that resolves to the manifest's is kept, and one that resolves elsewhere is refused {outcomes}",
         )
 
@@ -1367,12 +1629,12 @@ def run_self_test(work: Path) -> int:
         status = initialize(manifest, root, apply=True, out=quiet, name_prefix="Kaizen_")
         saved = json.loads(manifest.read_text(encoding="utf-8"))
         codes = failed_codes(manifest, prefixed)
-        applied = (status == 0 and prefixed.is_dir() and not root.exists() and saved["project"]["name_prefix"] == "Kaizen_"
+        applied = (status == PLACEHOLDERS_LEFT and prefixed.is_dir() and not root.exists() and saved["project"]["name_prefix"] == "Kaizen_"
                    and saved["project"]["context_root"] == str(prefixed) and saved["workspace"]["folder_order"][0] == str(prefixed)
                    and codes == {"context_placeholders"})
         before, saved_bytes = tree_hashes(prefixed), manifest.read_bytes()
         again = initialize(manifest, prefixed, apply=True, out=quiet, name_prefix="Kaizen_")
-        repeat = again == 0 and tree_hashes(prefixed) == before and manifest.read_bytes() == saved_bytes
+        repeat = again == PLACEHOLDERS_LEFT and tree_hashes(prefixed) == before and manifest.read_bytes() == saved_bytes
         refusals = []
         manifest, root = fixture_manifest(temporary / "name-prefix-existing", "setup-manifest.template.json")
         root.mkdir(parents=True)
@@ -1403,39 +1665,231 @@ def run_self_test(work: Path) -> int:
         status = initialize(manifest, root, apply=True, out=quiet)
         expect("init_claude_root_refused", status == 2 and not root.exists(), f"a Claude root outside the workspace is refused before writing (exit {status})")
 
-        base = temporary / "path-variables"
+        base = temporary / "outside-codex-root"
         manifest, root = fixture_manifest(base, "setup-manifest.template.json")
         data = json.loads(manifest.read_text(encoding="utf-8"))
-        names = {"SETUP_FIXTURE_TOP": temporary, "SETUP_FIXTURE_HOME": base}
-        saved = {name: os.environ.get(name) for name in [*names, "SETUP_FIXTURE_UNSET"]}
-        try:
-            os.environ.pop("SETUP_FIXTURE_UNSET", None)
-            data["context"]["path_variables"] = ["SETUP_FIXTURE_UNSET"]
-            manifest.write_bytes(json_bytes(data))
-            unset = initialize(manifest, root, apply=True, out=quiet), root.exists()
-            os.environ.update({name: str(folder) for name, folder in names.items()})
-            data["context"]["path_variables"] = list(names)
+        stray = base / "not-a-workspace-folder"
+        stray.mkdir()
+        data["providers"]["codex"]["access_roots"].append(str(stray))
+        manifest.write_bytes(json_bytes(data))
+        status = initialize(manifest, root, apply=True, out=quiet)
+        expect("init_codex_root_refused", status == 2 and not root.exists(), f"a Codex root outside the workspace is refused before writing (exit {status})")
+
+        base = temporary / "command-shell"
+        manifest, root = fixture_manifest(base, "setup-manifest.template.json")
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data["context"]["command_shell"] = "cmd"
+        manifest.write_bytes(json_bytes(data))
+        status = initialize(manifest, root, apply=True, out=quiet)
+        expect("init_command_shell_refused", status == 2 and not root.exists(), f"a command shell other than powershell or posix is refused before writing (exit {status})")
+
+        # A skill source links each of its skills into both harness folders, less the excluded ones, and the workspace
+        # excludes each link from search. An unknown included skill and a link outside both skill folders are refused.
+        base = temporary / "skill-sources"
+        manifest, root = fixture_manifest(base, "setup-manifest.template.json")
+        skills = base / "skills"
+        for name in ("alpha", "beta"):
+            (skills / name).mkdir(parents=True)
+            (skills / name / "SKILL.md").write_text(f"---\nname: {name}\n---\n", encoding="utf-8", newline="\n")
+        (skills / "notes").mkdir()
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data["skill_sources"] = [{"root": str(skills), "exclude": ["beta"]}]
+        manifest.write_bytes(json_bytes(data))
+        status = initialize(manifest, root, apply=True, out=quiet)
+        codes = failed_codes(manifest, root)
+        links = [root / ".claude" / "skills" / "alpha", root / ".agents" / "skills" / "alpha"]
+        linked = all(os.path.lexists(link) and V.canonical(link) == V.canonical(skills / "alpha") for link in links)
+        left_out = not any(os.path.lexists(root / folder / "skills" / name) for folder in (".claude", ".agents") for name in ("beta", "notes"))
+        workspace_file = V.project_path(root, json.loads(manifest.read_text(encoding="utf-8"))["paths"]["workspace"])
+        excluded = json.loads(read_text(workspace_file) or "{}").get("settings", {}).get("search.exclude", {})
+        excludes = all(excluded.get(link) is True for link in (".claude/skills/alpha", ".agents/skills/alpha"))
+        refusals = []
+        for name, change in (
+            ("unknown-include", {"skill_sources": [{"root": str(skills), "include": ["gamma"]}]}),
+            ("wrong-folder", {"skill_links": [{"link": ".codex/skills/alpha", "target": str(skills / "alpha")}]}),
+        ):
+            other, other_root = fixture_manifest(temporary / f"skill-sources-{name}", "setup-manifest.template.json")
+            data = json.loads(other.read_text(encoding="utf-8"))
+            data.update(change)
+            other.write_bytes(json_bytes(data))
+            refusals.append(initialize(other, other_root, apply=True, out=quiet) == 2 and not other_root.exists())
+        expect(
+            "init_skill_sources",
+            status == PLACEHOLDERS_LEFT and codes == {"context_placeholders"} and linked and left_out and excludes and all(refusals),
+            "a skill source links alpha into .claude/skills and .agents/skills, leaves out the excluded skill and a folder "
+            "without SKILL.md, and excludes both links from search; an unknown included skill and a link in .codex/skills "
+            f"are refused before writing (exit {status}, failed {sorted(codes)}, linked {linked}, left out {left_out}, "
+            f"excluded {excludes}, refusals {refusals})",
+        )
+
+        # The workspace file's folder comes from paths.workspace: a workspace file in the project folder leaves no
+        # empty .vscode behind.
+        base = temporary / "workspace-in-root"
+        manifest, root = fixture_manifest(base, "setup-manifest.template.json")
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data["paths"]["workspace"] = "Fixture.code-workspace"
+        manifest.write_bytes(json_bytes(data))
+        status = initialize(manifest, root, apply=True, out=quiet)
+        codes = failed_codes(manifest, root)
+        expect(
+            "init_workspace_folder",
+            status == PLACEHOLDERS_LEFT and (root / "Fixture.code-workspace").is_file() and not (root / ".vscode").exists()
+            and codes == {"context_placeholders"},
+            f"a workspace file in the project folder makes no .vscode folder (exit {status}, .vscode "
+            f"{(root / '.vscode').exists()}, failed {sorted(codes)})",
+        )
+
+        # A manifest that gives the brief's sections and each harness's first objective leaves no placeholder, so a
+        # fresh setup ends with nothing failed and exit 0; bad values are refused before writing.
+        filled_brief = {"purpose": "Plan the fixture's exports.", "boundaries": "Only the fixture folder changes.",
+                        "publication": "Nothing is published."}
+        filled_objectives = {"AGENTS.md": "Draft the export plan.", "CLAUDE.md": "Review the export plan."}
+        base = temporary / "brief-filled"
+        manifest, root = fixture_manifest(base, "setup-manifest.template.json")
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data["context"]["brief"], data["context"]["objectives"] = filled_brief, filled_objectives
+        manifest.write_bytes(json_bytes(data))
+        status = initialize(manifest, root, apply=True, out=quiet)
+        codes = failed_codes(manifest, root)
+        claude_checkpoint = read_text(root / "context" / "CHECKPOINT_CLAUDE.md")
+        written_ok = (
+            "Plan the fixture's exports." in read_text(root / "PROJECT_BRIEF.md")
+            and "- Review the export plan." in read_text(root / "CLAUDE.md")
+            and "- Draft the export plan." in read_text(root / "AGENTS.md")
+            and "Current objective: Review the export plan." in claude_checkpoint
+            and "Initial checkpoint, setup only" in claude_checkpoint
+        )
+        refusals = []
+        for name, change in (
+            ("objective-two-lines", {"objectives": {"CLAUDE.md": "one\ntwo"}}),
+            ("objective-not-router", {"objectives": {"GEMINI.md": "Plan."}}),
+            ("brief-placeholder", {"brief": {"purpose": "__PURPOSE_AND_NON_GOALS__"}}),
+            ("brief-unknown", {"brief": {"audience": "Owners."}}),
+        ):
+            other, other_root = fixture_manifest(temporary / f"brief-{name}", "setup-manifest.template.json")
+            data = json.loads(other.read_text(encoding="utf-8"))
+            data["context"].update(change)
+            other.write_bytes(json_bytes(data))
+            refusals.append(initialize(other, other_root, apply=True, out=quiet) == 2 and not other_root.exists())
+        expect(
+            "init_brief_and_objectives",
+            status == 0 and not codes and written_ok and all(refusals),
+            "context.brief and context.objectives fill the brief, both routers and a first checkpoint that says setup "
+            "only, so setup ends with nothing failed and exit 0; an objective of two lines or for a router that does not "
+            f"exist, a placeholder and an unknown brief key are refused (exit {status}, failed {sorted(codes)}, written "
+            f"{written_ok}, refusals {refusals})",
+        )
+
+        # A portable VS Code that is not on PATH: launcher.code_exe goes into the launcher as given; a path that is not
+        # Code.exe is refused before writing.
+        outcomes = []
+        for name, value in (("named", "%FIXTURE_TOOLS%\\VSCode\\Code.exe"), ("wrong", "C:\\Tools\\notepad.exe")):
+            base = temporary / f"launcher-code-exe-{name}"
+            manifest, root = fixture_manifest(base, "setup-manifest.template.json", launcher=True)
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            data["launcher"]["code_exe"] = value
             manifest.write_bytes(json_bytes(data))
             status = initialize(manifest, root, apply=True, out=quiet)
+            launcher = root / "open_Fixture_vscode.cmd"
+            outcomes.append((status, launcher.read_bytes() if launcher.is_file() else None, root.exists()))
+        named, wrong = outcomes
+        expect(
+            "init_launcher_code_exe",
+            named[0] == PLACEHOLDERS_LEFT and named[1] is not None and b'set "VSCODE_EXE=%FIXTURE_TOOLS%\\VSCode\\Code.exe"\n' in named[1]
+            and wrong[0] == 2 and not wrong[2],
+            "launcher.code_exe is written into the launcher as given, and a path that is not Code.exe is refused "
+            f"before writing (exits {named[0]} and {wrong[0]})",
+        )
+
+        # Path variables, once for each shell: an unset one is refused, and a set one names the scripts and the project
+        # root in that shell's form.
+        sep = os.sep
+        expected = {
+            "powershell": (f'`& "{sys.executable}" -X utf8 -I -B "$env:SETUP_FIXTURE_HOME{sep}Fixture_Project{sep}context'
+                           f'{sep}scripts{sep}features.py" --project-root "$env:SETUP_FIXTURE_HOME{sep}Fixture_Project" '
+                           "--docs context`"),
+            "posix": (f'`"{Path(sys.executable).as_posix()}" -X utf8 -I -B "$SETUP_FIXTURE_HOME/Fixture_Project/context/'
+                      'scripts/features.py" --project-root "$SETUP_FIXTURE_HOME/Fixture_Project" --docs context`'),
+        }
+        homes: dict[str, Path] = {}
+        written: dict[str, tuple[Any, int, list[str]]] = {}
+        saved = {name: os.environ.get(name) for name in ("SETUP_FIXTURE_TOP", "SETUP_FIXTURE_HOME", "SETUP_FIXTURE_UNSET")}
+        try:
+            for shell in COMMAND_SHELLS:
+                base = homes[shell] = temporary / f"path-variables-{shell}"
+                manifest, root = fixture_manifest(base, "setup-manifest.template.json")
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+                data["context"]["command_shell"] = shell
+                os.environ.pop("SETUP_FIXTURE_UNSET", None)
+                data["context"]["path_variables"] = ["SETUP_FIXTURE_UNSET"]
+                manifest.write_bytes(json_bytes(data))
+                unset = initialize(manifest, root, apply=True, out=quiet), root.exists()
+                os.environ.update({"SETUP_FIXTURE_TOP": str(temporary), "SETUP_FIXTURE_HOME": str(base)})
+                data["context"]["path_variables"] = ["SETUP_FIXTURE_TOP", "SETUP_FIXTURE_HOME"]
+                manifest.write_bytes(json_bytes(data))
+                status = initialize(manifest, root, apply=True, out=quiet)
+                written[shell] = (unset, status, [read_text(root / name) if (root / name).is_file() else "" for name in ("AGENTS.md", "CLAUDE.md")])
         finally:
             for name, value in saved.items():
                 if value is None:
                     os.environ.pop(name, None)
                 else:
                     os.environ[name] = value
-        routers = [read_text(root / name) if (root / name).is_file() else "" for name in ("AGENTS.md", "CLAUDE.md")]
-        expected = (" -X utf8 -I -B $SETUP_FIXTURE_HOME/Fixture_Project/context/scripts/features.py "
-                    "--project-root $SETUP_FIXTURE_HOME/Fixture_Project --docs context`")
-        expect(
-            "init_path_variables",
-            unset == (2, False) and status == 0 and all(expected in text for text in routers),
-            "an unset path variable is refused before writing, and the longest folder a set one holds names the "
-            f"scripts and the project root in both routers' commands (unset {unset}, exit {status})",
-        )
+        for shell in COMMAND_SHELLS:
+            unset, status, routers = written[shell]
+            expect(
+                f"init_path_variables_{shell}",
+                unset == (2, False) and status == PLACEHOLDERS_LEFT and all(expected[shell] in text for text in routers),
+                f"an unset path variable is refused before writing, and in {shell} form the longest folder a set one "
+                f"holds names the scripts and the project root in both routers' commands (unset {unset}, exit {status})",
+            )
+
+        # Each shell reads every command the routers give: its parser accepts all eight, and the task list's command,
+        # run with --schema, finds the interpreter and the script through the variables.
+        commands = {shell: sorted({line for text in written[shell][2] for line in ROUTER_COMMAND.findall(text)})
+                    for shell in COMMAND_SHELLS}
+        variables = {shell: {"SETUP_FIXTURE_TOP": str(temporary), "SETUP_FIXTURE_HOME": str(homes[shell])} for shell in COMMAND_SHELLS}
+        for shell, program in (("powershell", powershell_program()), ("posix", posix_program())):
+            if program is None:
+                summary.skip(f"init_commands_{shell}", f"no {shell} shell to check the commands with on this system")
+                continue
+            if shell == "powershell":
+                parsed = run_hidden([program, "-NoProfile", "-NonInteractive", "-Command", PARSE_POWERSHELL],
+                                    {"SETUP_PARSE_COMMANDS": "\n".join(commands[shell])})
+                bad = parsed.stdout.strip() if parsed.returncode else ""
+            else:
+                bad = "; ".join(c for c in commands[shell] if run_hidden([program, "-n", "-c", c], {}).returncode)
+            task_command = next((c for c in commands[shell] if f"scripts{'/' if shell == 'posix' else sep}tasks.py" in c), "")
+            ran = run_hidden(
+                [program, "-NoProfile", "-NonInteractive", "-Command", RUN_POWERSHELL] if shell == "powershell"
+                else [program, "-c", 'eval "$SETUP_RUN_COMMAND"'],
+                {**variables[shell], "SETUP_RUN_COMMAND": f"{task_command} --schema"},
+            )
+            expect(
+                f"init_commands_{shell}",
+                len(commands[shell]) == 8 and not bad and ran.returncode == 0 and ran.stdout.lstrip().startswith("{"),
+                f"{program} parses all {len(commands[shell])} router commands and runs the task list's with --schema "
+                f"(parse errors: {bad[:200] or 'none'}; run exit {ran.returncode}: {(ran.stderr or ran.stdout).strip()[:200]})",
+            )
 
         sample = {"top": 1, "name": "it's", "path": "C:\\x", "nested": {"flag": True, "list": ["a", 2], "deeper": {"value": 1.5}}}
         expect("init_toml_round_trip", tomllib.loads(dump_toml(sample)) == sample, "the TOML writer reads back the tables, strings and arrays it writes")
+
+        late = V.Report()
+        late.not_run("setup_idempotence", "not tried")
+        changing = Plan(root=temporary)
+        changing.act("CREATE", temporary / "late.md")
+        repeat_check(late, lambda _where: changing, temporary)
+        expect(
+            "init_repeat_change_fails",
+            [(check.status, check.code) for check in late.checks] == [("failed", "setup_idempotence")],
+            f"a second plan that would still create a file fails setup_idempotence ({late.checks})",
+        )
     finally:
+        if saved_home is None:
+            os.environ.pop("CODEX_HOME", None)
+        else:
+            os.environ["CODEX_HOME"] = saved_home
         if os.path.commonpath((V.canonical(work), V.canonical(temporary))) == V.canonical(work):
             shutil.rmtree(temporary)
     V.emit(summary)
@@ -1449,6 +1903,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--name-prefix", help="text to put in front of the project folder's name, such as Kaizen_; "
                         "setup moves the manifest's paths inside the project to the prefixed folder and saves the manifest")
     parser.add_argument("--apply", action="store_true", help="make the planned changes, then run the validator")
+    parser.add_argument("--report", type=Path, help="also save the output to this new file, headed by the command "
+                        "line, the interpreter and the exit status")
     parser.add_argument("--self-test", action="store_true", help="run the self-test on sample projects")
     parser.add_argument("--work", type=Path, help="an approved folder for the self-test's sample files")
     return parser.parse_args()
@@ -1456,6 +1912,10 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    return V.run_with_report(args.report, lambda: setup_main(args))
+
+
+def setup_main(args: argparse.Namespace) -> int:
     if sys.version_info < (3, 12):
         print(f"REFUSED  Python 3.12+ required; running {sys.version.split()[0]}")
         return 2

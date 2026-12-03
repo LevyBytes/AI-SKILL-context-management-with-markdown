@@ -4,18 +4,23 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
+import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import tomllib
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 from unittest import mock
 
 sys.dont_write_bytecode = True
@@ -292,6 +297,22 @@ def compare_unique_path_set(
     else:
         report.pass_(f"{code}_duplicates", "each harness access root is listed once, in the settings and in the manifest")
     compare(report, code, set(actual_paths), set(expected_paths), detail)
+
+
+def compare_with_workspace(report: Report, code: str, agent: str, roots: Iterable[Any], workspace_roots: list[str]) -> None:
+    """Every folder an agent writes to must be a VS Code workspace folder or inside one, besides being in its settings."""
+    if not workspace_roots:
+        report.not_run(code, f"workspace folders were not resolved, so {agent}'s roots were not compared with them")
+        return
+    outside = [str(value) for value in roots if not any(is_within(folder, str(value)) for folder in workspace_roots)]
+    if outside:
+        report.fail(
+            code,
+            f"a folder {agent} writes to must also be a VS Code workspace folder or inside one; these access roots "
+            f"are not: {outside}",
+        )
+    else:
+        report.pass_(code, f"every {agent} access root is a workspace folder or inside one")
 
 
 WORKSPACE_TOKEN = re.compile(r"\$\{workspaceFolder:([^}]+)\}")
@@ -608,16 +629,175 @@ def lexically_within(root: str | Path, candidate: str | Path) -> bool:
 
 
 def skill_link_location(root: Path, relative: str) -> Path:
-    """Resolve where a skill link sits without following links; the link itself points outside the root."""
+    """Resolve where a skill link sits without following links; the link itself points outside the root. A link must
+    be a skill folder directly in .claude/skills or .agents/skills, the folders Claude Code and Codex read project
+    skills from; anywhere else, such as .codex/skills, it would load in neither."""
     candidate = Path(relative.replace("/", os.sep))
     if not relative.strip() or candidate.is_absolute():
         raise ValueError(f"skill link must be a nonempty project-relative path: {relative!r}")
     location = Path(os.path.abspath(root / candidate))
     if not lexically_within(root, location) or lexical_path(location) == lexical_path(root):
         raise ValueError(f"skill link escapes the context root: {relative}")
+    folder = Path(os.path.relpath(location.parent, os.path.abspath(root))).as_posix()
+    if folder not in SKILL_FOLDERS.values():
+        raise ValueError(
+            f"skill link {relative} is not a skill folder directly in .claude/skills or .agents/skills, where Claude "
+            "Code and Codex read project skills, so it would load in neither"
+        )
     if not is_within(root, location.parent):
         raise ValueError(f"skill link parent folder resolves outside the context root: {relative}")
     return location
+
+
+# The folder in a project that each harness reads skills from.
+SKILL_FOLDERS = {"claude": ".claude/skills", "codex": ".agents/skills"}
+SKILL_SOURCE_KEYS = {"root", "harnesses", "include", "exclude"}
+
+
+def expand_folder(value: str, label: str) -> Path:
+    """An absolute folder, or one written as $NAME or $NAME/<rest> with an environment variable, such as $DEVSKILLS."""
+    match = re.fullmatch(r"\$([A-Za-z_][A-Za-z0-9_]*)((?:[\\/].*)?)", value)
+    if match:
+        base = os.environ.get(match.group(1), "")
+        if not os.path.isabs(base):
+            raise ValueError(f"{label} names ${match.group(1)}, which is not set to an absolute folder")
+        rest = match.group(2).strip("\\/")
+        return Path(base) / rest if rest else Path(base)
+    if not os.path.isabs(value):
+        raise ValueError(f"{label} must be an absolute folder or start with $NAME: {value}")
+    return Path(value)
+
+
+def project_skill_links(manifest: dict[str, Any]) -> list[dict[str, str]]:
+    """Every project skill link the manifest declares, as {link, target}: the skill_links entries, then for each
+    skill_sources entry each skill folder in its root that holds SKILL.md, every one unless include names some and
+    without the ones exclude names, in the skills folder of each harness it names (both when it names none). A link
+    declared twice with different targets is refused."""
+    links: dict[str, str] = {}
+
+    def add(link: str, target: str) -> None:
+        key = link.replace("\\", "/")
+        if key in links and canonical(links[key]) != canonical(target):
+            raise ValueError(f"skill link {key} is declared for both {links[key]} and {target}")
+        links.setdefault(key, target)
+
+    for value in require_list(manifest.get("skill_links") or [], "skill_links"):
+        entry = require_mapping(value, "skill link")
+        link, target = entry.get("link"), entry.get("target")
+        if not isinstance(link, str) or not isinstance(target, str) or not target.strip():
+            raise ValueError("each skill link needs string link and target fields")
+        add(link, target)
+    for value in require_list(manifest.get("skill_sources") or [], "skill_sources"):
+        entry = require_mapping(value, "skill source")
+        unknown = sorted(set(entry) - SKILL_SOURCE_KEYS)
+        if unknown:
+            raise ValueError(f"a skill source has unknown keys {unknown}; it takes {sorted(SKILL_SOURCE_KEYS)}")
+        root_value = entry.get("root")
+        if not isinstance(root_value, str) or not root_value.strip():
+            raise ValueError("each skill source needs root, the folder that holds the skills")
+        root = expand_folder(root_value, "skill source root")
+        if not root.is_dir():
+            raise ValueError(f"skill source root {root_value} is not a folder: {root}")
+        harnesses = [str(item) for item in require_list(entry.get("harnesses") or list(SKILL_FOLDERS), "skill source harnesses")]
+        if any(harness not in SKILL_FOLDERS for harness in harnesses):
+            raise ValueError(f"skill source harnesses must name claude, codex or both: {harnesses}")
+        include = [str(item) for item in require_list(entry.get("include") or [], "skill source include")]
+        exclude = {str(item) for item in require_list(entry.get("exclude") or [], "skill source exclude")}
+        available = sorted(path.name for path in root.iterdir() if path.is_dir() and (path / "SKILL.md").is_file())
+        unknown_skills = [name for name in include if name not in available]
+        if unknown_skills:
+            raise ValueError(f"skill source {root_value} has no skill folder named {unknown_skills}")
+        for name in include or available:
+            if name not in exclude:
+                for harness in harnesses:
+                    add(f"{SKILL_FOLDERS[harness]}/{name}", str(root / name))
+    return [{"link": link, "target": target} for link, target in links.items()]
+
+
+# The hook file each harness reads. Setup never writes them: installing hooks needs the owner's approval.
+HOOK_FILES = {"claude": ".claude/settings.local.json", "codex": ".codex/hooks.json"}
+
+
+def codex_home() -> Path:
+    value = os.environ.get("CODEX_HOME")
+    return Path(value) if value else Path(os.path.expanduser("~")) / ".codex"
+
+
+def check_hook_setup(report: Report, manifest: dict[str, Any], root: Path) -> None:
+    """The owner's steps after setup: each harness's hook file and Codex's trust in the project. Until they are taken
+    the rows are not run, with the step that takes them, rather than failed; a hook file the harness cannot read
+    fails. check_hooks.py compares every handler and whether the hooks fire."""
+    providers = manifest.get("providers") if isinstance(manifest.get("providers"), dict) else {}
+    for harness, relative in HOOK_FILES.items():
+        if harness not in providers:
+            continue
+        code, path = f"hooks_{harness}", root / relative
+        install = f"once the owner approves, run python context/scripts/check_hooks.py --install {harness} --apply"
+        if not path.is_file():
+            report.not_run(code, f"{relative} is missing, so no {harness} hook runs; {install}")
+            continue
+        try:
+            data = json.loads(path.read_bytes().decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            report.fail(code, f"{relative} is not UTF-8 JSON without a byte order mark, so {harness} reads no hook from "
+                              f"it ({exc}); {install}, which rewrites it")
+            continue
+        hooks = data.get("hooks") if isinstance(data, dict) else None
+        if "context_hooks.py" in json.dumps(hooks or {}):
+            report.pass_(code, f"{relative} runs context_hooks.py; check_hooks.py compares each handler and whether they fire")
+        else:
+            report.not_run(code, f"{relative} holds no hook that runs context_hooks.py; {install}")
+    if "codex" not in providers:
+        return
+    config = codex_home() / "config.toml"
+    effect = ("Codex ignores the project's .codex/config.toml and .codex/hooks.json until the project is trusted, so "
+              "the writable roots, TEMP and TMP checked above are not in effect yet")
+    try:
+        projects = tomllib.loads(config.read_text(encoding="utf-8")).get("projects", {})
+    except FileNotFoundError:
+        report.not_run("codex_project_trust", f"{config} does not exist yet. {effect}: trust the project when Codex first opens it")
+        return
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        report.not_run("codex_project_trust", f"{config} could not be read ({exc}), so the project's trust is unknown. {effect}")
+        return
+    here = os.path.normcase(os.path.normpath(str(root)))
+    trusted = isinstance(projects, dict) and any(
+        isinstance(entry, dict) and entry.get("trust_level") == "trusted"
+        and os.path.normcase(os.path.normpath(str(path))) == here
+        for path, entry in projects.items()
+    )
+    if trusted:
+        report.pass_("codex_project_trust", f"{config} trusts the project, so Codex reads its .codex settings and hooks")
+    else:
+        report.not_run("codex_project_trust", f"{config} does not trust the project. {effect}: trust the project in Codex")
+
+
+# Where the launcher looks for Code.exe after launcher.code_exe: beside the code.cmd that PATH finds, then the per-user
+# and the system installation folders.
+LAUNCHER_FINDERS = (
+    "if not defined VSCODE_EXE for /f \"delims=\" %%I in ('where code.cmd 2^>nul') do if exist \"%%~dpI..\\Code.exe\" "
+    "set \"VSCODE_EXE=%%~dpI..\\Code.exe\"",
+    'if not defined VSCODE_EXE if exist "%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe" '
+    'set "VSCODE_EXE=%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe"',
+    'if not defined VSCODE_EXE if exist "%ProgramFiles%\\Microsoft VS Code\\Code.exe" '
+    'set "VSCODE_EXE=%ProgramFiles%\\Microsoft VS Code\\Code.exe"',
+)
+LAUNCHER_CODE_EXE = re.compile(r"(?:[A-Za-z]:\\|%[A-Za-z_][A-Za-z0-9_]*%\\)[^\"%\r\n]*\\Code\.exe", re.IGNORECASE)
+
+
+def launcher_code_exe(contract: dict[str, Any]) -> str:
+    """launcher.code_exe as the launcher writes it: empty when it is null or left out, or else a Windows path to
+    Code.exe, absolute or starting with a %NAME%\\ variable that CMD expands when the launcher runs, such as a portable
+    VS Code that is not on PATH."""
+    value = contract.get("code_exe")
+    if value is None:
+        return ""
+    if not isinstance(value, str) or not LAUNCHER_CODE_EXE.fullmatch(value):
+        raise ValueError(
+            f"launcher.code_exe is {value!r}; give null, or a path to Code.exe that is absolute or starts with %NAME%\\, "
+            "with no quotes or other % signs"
+        )
+    return value
 
 
 def create_directory_link(link: Path, target: Path) -> None:
@@ -712,6 +892,8 @@ def check_main_documents(root: Path, context: dict[str, Any], inputs: Inputs, re
 
 def validate_setup(manifest_path: Path, project_root: Path) -> Report:
     report = Report()
+    # Reported here rather than by main, so the validation setup runs after --apply counts the same checks.
+    report.pass_("python_version", f"validator ran with Python {sys.version.split()[0]}")
     inputs = Inputs()
     root = Path(os.path.abspath(project_root))
 
@@ -928,15 +1110,23 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
                     "automatic Python activation matches the manifest",
                 )
             exclusions = require_mapping(settings.get("search.exclude", {}), "settings.search.exclude")
+            try:
+                # Each project skill link is excluded on its own, because search would follow it into the skill.
+                link_exclusions = [entry["link"] for entry in project_skill_links(manifest)]
+            except ValueError:
+                link_exclusions = []  # the skill_links check reports the manifest's problem
             missing_exclusions = [
                 item
-                for item in require_list(workspace_contract.get("required_search_exclusions", []), "workspace.required_search_exclusions")
+                for item in [
+                    *require_list(workspace_contract.get("required_search_exclusions", []), "workspace.required_search_exclusions"),
+                    *link_exclusions,
+                ]
                 if exclusions.get(item) is not True
             ]
             if missing_exclusions:
                 report.fail("search_exclusions", f"required search exclusions are absent or false: {missing_exclusions}")
             else:
-                report.pass_("search_exclusions", "every search exclusion the manifest requires is on")
+                report.pass_("search_exclusions", "every search exclusion the manifest requires, and one for each skill link, is on")
             try:
                 terminal_settings = render_terminal(workspace_contract.get("terminal"), workspace_contract.get("terminal_cwd"))
             except ValueError as exc:
@@ -963,22 +1153,7 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
             actual_roots = require_list(permissions.get("additionalDirectories"), "Claude additionalDirectories")
             expected_access = require_list(claude_contract.get("access_roots"), "Claude manifest access_roots")
             compare_unique_path_set(report, "claude_access", actual_roots, expected_access, "Claude's access roots match providers.claude")
-            if workspace_folder_roots:
-                outside_workspace = [
-                    str(value)
-                    for value in actual_roots
-                    if not any(is_within(folder, str(value)) for folder in workspace_folder_roots)
-                ]
-                if outside_workspace:
-                    report.fail(
-                        "claude_workspace_folders",
-                        "Claude Edit and Write reach only VS Code workspace folders; these access roots are not "
-                        f"workspace folders or inside one: {outside_workspace}",
-                    )
-                else:
-                    report.pass_("claude_workspace_folders", "every Claude access root is a workspace folder or inside one")
-            else:
-                report.not_run("claude_workspace_folders", "workspace folders were not resolved, so Claude roots were not compared with them")
+            compare_with_workspace(report, "claude_workspace_folders", "Claude", actual_roots, workspace_folder_roots)
             actual_temp = env.get("CLAUDE_CODE_TMPDIR")
             expected_temp = claude_contract.get("temp_dir")
             if not isinstance(actual_temp, str) or not actual_temp.strip() or not isinstance(expected_temp, str) or not expected_temp.strip():
@@ -1017,6 +1192,7 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
             actual_roots = require_list(sandbox.get("writable_roots"), "Codex writable_roots")
             expected_access = require_list(codex_contract.get("access_roots"), "Codex manifest access_roots")
             compare_unique_path_set(report, "codex_access", actual_roots, expected_access, "Codex's writable roots match providers.codex")
+            compare_with_workspace(report, "codex_workspace_folders", "Codex", actual_roots, workspace_folder_roots)
             exclude_tmpdir_expected = codex_contract.get("exclude_tmpdir_env_var")
             if not isinstance(exclude_tmpdir_expected, bool):
                 raise ValueError("Codex manifest exclude_tmpdir_env_var must be a boolean")
@@ -1246,11 +1422,18 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
         elif not project_path(root, tools_root_value).is_dir():
             report.fail("tool_map", f"the tool folder for {tools_value} is missing: {tools_root_value}")
         else:
-            map_problems = TOOL_MAP_MODULE.check(root, project_path(root, tools_root_value), project_path(root, tools_value))
+            # The map covers the project's own tools and its copies of the skill's tools in <docs folder>/scripts.
+            folders = [project_path(root, tools_root_value)]
+            docs_value = context.get("docs_folder")
+            copies = project_path(root, docs_value) / "scripts" if isinstance(docs_value, str) and docs_value.strip() else None
+            if copies is not None and copies.is_dir() and canonical(copies) != canonical(folders[0]):
+                folders.append(copies)
+            covered = " and ".join(os.path.relpath(folder, root).replace(os.sep, "/") for folder in folders)
+            map_problems = TOOL_MAP_MODULE.check(root, folders, project_path(root, tools_value))
             if map_problems:
-                report.fail("tool_map", f"{tools_value} does not match {tools_root_value}: {map_problems[:4]}")
+                report.fail("tool_map", f"{tools_value} does not match {covered}: {map_problems[:4]}")
             else:
-                report.pass_("tool_map", f"{tools_value} matches every tool in {tools_root_value}")
+                report.pass_("tool_map", f"{tools_value} matches every tool in {covered}")
         decisions_value = documents_value.get("decisions") if isinstance(documents_value, dict) else None
         if not isinstance(decisions_value, str) or not decisions_value.strip():
             report.skip("decision_record", "manifest declares no decision record")
@@ -1288,7 +1471,8 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
         try:
             if not isinstance(workspace_relative_value, str) or not workspace_relative_value.strip():
                 raise ValueError("launcher.workspace_relative must be a nonempty relative path")
-            launcher_workspace_target = project_path(launcher_path.parent, workspace_relative_value)
+            # The launcher is a CMD file, so its relative paths may use backslashes; read them the same on every system.
+            launcher_workspace_target = project_path(launcher_path.parent, workspace_relative_value.replace("\\", "/"))
             compare(
                 report,
                 "launcher_workspace_target",
@@ -1302,7 +1486,7 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
         try:
             if not isinstance(temp_relative_value, str) or not temp_relative_value.strip():
                 raise ValueError("launcher.temp_relative must be a nonempty relative path")
-            launcher_temp_target = project_path(launcher_path.parent, temp_relative_value)
+            launcher_temp_target = project_path(launcher_path.parent, temp_relative_value.replace("\\", "/"))
             if not isinstance(claude_contract, dict):
                 raise ValueError("checking the launcher's temp folder needs providers.claude")
             claude_temp_target = claude_contract.get("temp_dir")
@@ -1348,61 +1532,49 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
                 for line in launcher_lines
                 if not line.casefold().startswith(("rem ", "::", "echo "))
             ]
-            folded_lines = {line.casefold() for line in executable_lines}
-            required_lines = [
-                "setlocal EnableExtensions DisableDelayedExpansion",
-                f'set "WS=%~dp0{relative_workspace}"',
-                'cd /d "%~dp0"',
-                f'set "CLAUDE_CODE_TMPDIR=%~dp0{relative_temp}"',
-                'if not exist "%CLAUDE_CODE_TMPDIR%\\" mkdir "%CLAUDE_CODE_TMPDIR%"',
-                'set "VSCODE_EXE="',
-                'start "" "%VSCODE_EXE%" --preserve-env "%WS%"',
-                'start "" "%WS%"',
-                "endlocal",
-            ]
-            absent = [line for line in required_lines if line.casefold() not in folded_lines]
-            expected_prefix = [
+            absent: list[str] = []
+            try:
+                code_exe = launcher_code_exe(launcher_contract)
+            except ValueError as exc:
+                code_exe = ""
+                absent.append(str(exc))
+            if launcher_contract.get("resolve_code_from_code_cmd") is not True:
+                absent.append("manifest resolve_code_from_code_cmd=true")
+            # The template's command lines in order: launcher.code_exe, then the finders, and with no Code.exe a stop
+            # that says so. There is no fallback that opens the workspace file, because that window would not get the
+            # launcher's environment.
+            expected_lines = [
                 "@echo off",
                 "setlocal EnableExtensions DisableDelayedExpansion",
                 f'set "WS=%~dp0{relative_workspace}"',
                 'cd /d "%~dp0"',
                 f'set "CLAUDE_CODE_TMPDIR=%~dp0{relative_temp}"',
                 'if not exist "%CLAUDE_CODE_TMPDIR%\\" mkdir "%CLAUDE_CODE_TMPDIR%"',
-                'set "VSCODE_EXE="',
-            ]
-            expected_resolver = (
-                'for /f "delims=" %%I in (\'where code.cmd 2^>nul\') '
-                'do if exist "%%~dpI..\\Code.exe" set "VSCODE_EXE=%%~dpI..\\Code.exe"'
-            )
-            folded_executable = [line.casefold() for line in executable_lines]
-            if folded_executable[: len(expected_prefix)] != [line.casefold() for line in expected_prefix]:
-                absent.append("the launcher's opening commands")
-            if launcher_contract.get("resolve_code_from_code_cmd") is not True:
-                absent.append("manifest resolve_code_from_code_cmd=true")
-            elif (
-                len(executable_lines) <= len(expected_prefix)
-                or executable_lines[len(expected_prefix)].casefold() != expected_resolver.casefold()
-            ):
-                absent.append("the for /f line that sets VSCODE_EXE from where code.cmd")
-            expected_tail = [
-                "if defined VSCODE_EXE (",
-                'start "" "%VSCODE_EXE%" --preserve-env "%WS%"',
-                ") else (",
-                'start "" "%WS%"',
+                f'set "VSCODE_EXE={code_exe}"',
+                'if not exist "%VSCODE_EXE%" set "VSCODE_EXE="',
+                *LAUNCHER_FINDERS,
+                "if not defined VSCODE_EXE (",
+                "pause",
+                "exit /b 1",
                 ")",
+                'start "" "%VSCODE_EXE%" --preserve-env "%WS%"',
                 "endlocal",
             ]
-            if folded_executable[-len(expected_tail) :] != [line.casefold() for line in expected_tail]:
-                absent.append("the closing if/else that starts Code.exe with --preserve-env, or the workspace file without it")
-            expected_line_count = len(expected_prefix) + 1 + len(expected_tail)
-            if len(executable_lines) != expected_line_count:
-                absent.append(f"{expected_line_count} command lines in the launcher; found {len(executable_lines)}")
+            folded_expected = [line.casefold() for line in expected_lines]
+            folded_executable = [line.casefold() for line in executable_lines]
+            if folded_executable != folded_expected:
+                missing = [line for line in expected_lines if line.casefold() not in folded_executable]
+                extra = [line for line in executable_lines if line.casefold() not in folded_expected]
+                absent.append(
+                    f"the template's {len(expected_lines)} command lines in order (found {len(executable_lines)}); "
+                    f"missing {missing}; unexpected {extra}"
+                )
             start_count = sum(line.casefold().startswith("start ") for line in executable_lines)
             call_count = sum(line.casefold().startswith("call ") for line in executable_lines)
-            if start_count != 2 or call_count:
+            if start_count != 1 or call_count:
                 absent.append(
-                    f"exactly two conditional start commands and no call, which would hold the console open; "
-                    f"found {start_count} start and {call_count} call"
+                    f"exactly one start command, Code.exe with --preserve-env, and no call, which would hold the console "
+                    f"open; found {start_count} start and {call_count} call"
                 )
             if absent:
                 report.fail("launcher_behavior", f"the launcher lacks required command lines: {absent}")
@@ -1530,17 +1702,13 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
         report.fail("preservation_contract", str(exc))
 
     try:
-        links_value = manifest.get("skill_links")
-        if links_value is None or links_value == []:
-            report.skip("skill_links", "manifest declares no project skill links")
+        declared_links = project_skill_links(manifest)
+        if not declared_links:
+            report.skip("skill_links", "manifest declares no project skill links or skill sources")
         else:
             link_problems: list[str] = []
-            for value in require_list(links_value, "skill_links"):
-                entry = require_mapping(value, "skill link")
-                link_value = entry.get("link")
-                target_value = entry.get("target")
-                if not isinstance(link_value, str) or not isinstance(target_value, str) or not target_value.strip():
-                    raise ValueError("each skill link needs string link and target fields")
+            for entry in declared_links:
+                link_value, target_value = entry["link"], entry["target"]
                 location = skill_link_location(root, link_value)
                 if not Path(target_value).is_absolute():
                     raise ValueError(f"skill link target must be absolute: {target_value}")
@@ -1556,10 +1724,36 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
                 report.pass_("skill_links", "every manifest skill link resolves to its skill folder")
     except ValueError as exc:
         report.fail("skill_links", str(exc))
+    check_hook_setup(report, manifest, root)
     report.not_run("setup_idempotence", "setup was not run a second time; only the manifest's statement that a second run changes nothing was checked")
 
     inputs.unchanged(report)
     return report
+
+
+def run_with_report(report_file: Path | None, body: Callable[[], int]) -> int:
+    """Run body as usual; with --report, also save what it printed to that new file as UTF-8 with LF, headed by the
+    command line, the interpreter and the exit status, so the evidence needs no shell redirection. An existing file
+    is refused, so earlier evidence is never overwritten."""
+    if report_file is None:
+        return body()
+    target = Path(os.path.abspath(report_file))
+    if target.exists() or not target.parent.is_dir():
+        reason = "it already exists; name a new file" if target.exists() else "its folder does not exist"
+        print(f"REFUSED  --report {target}: {reason}")
+        return 2
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        status = body()
+    captured = buffer.getvalue()
+    sys.stdout.write(captured)
+    command = subprocess.list2cmdline(sys.orig_argv) if os.name == "nt" else shlex.join(sys.orig_argv)
+    header = (f"command: {command}\npython: {sys.version.split()[0]} ({sys.executable})\n"
+              f"finished: {datetime.now().astimezone().isoformat(timespec='seconds')}\nexit: {status}\n\n")
+    partial = target.with_name(target.name + ".partial")
+    partial.write_bytes((header + captured).replace("\r\n", "\n").encode("utf-8"))
+    os.replace(partial, target)
+    return status
 
 
 def emit(report: Report, prefix: str = "") -> None:
@@ -1586,8 +1780,17 @@ def write_json(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
+# A portable VS Code under a tools folder variable, as launcher.code_exe names one.
+FIXTURE_CODE_EXE = "%FIXTURE_TOOLS%\\VSCode\\Code.exe"
+
+
 def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
     project = container / "project"
+    # The project's skill links: the manifest declares them, setup makes them and the workspace excludes each from search.
+    fixture_links = {
+        "skill-sources": [".agents/skills/fixture-skill"],
+        "skill-link-wrong-folder": [".codex/skills/fixture-skill"],
+    }.get(str(mutation), [".claude/skills/fixture-skill"])
     source = project if mutation == "single-root" else container / "source"
     auxiliary = container / "auxiliary"
     rogue = container / "rogue"
@@ -1632,7 +1835,7 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
             "files.eol": "\n",
             "python.defaultInterpreterPath": sys.executable,
             "python.terminal.activateEnvironment": False,
-            "search.exclude": {"**/scratch": True},
+            "search.exclude": {"**/scratch": True, **({} if mutation == "skill-link-unexcluded" else {link: True for link in fixture_links})},
         },
     }
     if mutation == "workspace-crlf-eol":
@@ -1707,9 +1910,11 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
         claude_roots.append(outside_root)
     if mutation == "valid-claude-subfolder-root":
         claude_roots.append(project / "keep")
-    if mutation == "valid-codex-root-not-workspace":
+    if mutation == "codex-root-not-workspace":
         outside_root.mkdir(parents=True, exist_ok=True)
         codex_roots.append(outside_root)
+    if mutation == "valid-codex-subfolder-root":
+        codex_roots.append(project / "keep")
     write_json(
         project / ".claude" / "settings.json",
         {
@@ -1739,43 +1944,62 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
     launcher_enabled = mutation != "launcher-disabled"
     launcher_filename = "open_fixture_vscode.txt" if mutation == "launcher-wrong-extension" else "open_fixture_vscode.cmd"
     if launcher_enabled:
-        resolver_line = "for /f \"delims=\" %%I in ('where code.cmd 2^>nul') do if exist \"%%~dpI..\\Code.exe\" set \"VSCODE_EXE=%%~dpI..\\Code.exe\""
+        # The template's lines; each launcher mutation breaks one thing the validator must catch.
+        finders = list(LAUNCHER_FINDERS)
         if mutation == "inert-launcher-behavior":
-            resolver_line = "rem where code.cmd"
+            finders[0] = "rem where code.cmd"
         if mutation == "launcher-resolver-injection":
-            resolver_line += " & echo injected"
-        launcher_lines = [
+            finders[0] += " & echo injected"
+        start = 'start "" "%VSCODE_EXE%" --preserve-env "%WS%"'
+        if mutation == "inert-launcher-behavior":
+            start = 'start "" "C:\\Windows\\notepad.exe"'
+        elif mutation == "launcher-without-preserve-env":
+            # Without the flag, a running VS Code drops the launcher's variables for the window it opens.
+            start = 'start "" "%VSCODE_EXE%" "%WS%"'
+        opening = [
             "@echo off",
             "setlocal EnableExtensions DisableDelayedExpansion",
             'set "WS=%~dp0_workspace\\project.code-workspace"',
             'cd /d "%~dp0"',
             'set "CLAUDE_CODE_TMPDIR=%~dp0.agent-temp\\claude"',
             'if not exist "%CLAUDE_CODE_TMPDIR%\\" mkdir "%CLAUDE_CODE_TMPDIR%"',
-            'set "VSCODE_EXE="',
-            resolver_line,
-            "if defined VSCODE_EXE (",
+        ]
+        launcher_lines = [
+            *opening,
+            f'set "VSCODE_EXE={FIXTURE_CODE_EXE if mutation == "launcher-code-exe" else ""}"',
+            'if not exist "%VSCODE_EXE%" set "VSCODE_EXE="',
+            *finders,
+            "if not defined VSCODE_EXE (",
+            "  echo Code.exe was not found, so VS Code was not started.",
+            "  pause",
+            "  exit /b 1",
+            ")",
         ]
         if mutation == "launcher-path-mutation":
             launcher_lines.append('set "PATH=C:\\unapproved"')
         if mutation == "launcher-cmd-path-mutation":
             launcher_lines.append("path C:\\unapproved")
-        if mutation == "inert-launcher-behavior":
-            launcher_lines.append('start "" "C:\\Windows\\notepad.exe"')
-        elif mutation == "launcher-without-preserve-env":
-            # Without the flag, a running VS Code drops the launcher's variables for the window it opens.
-            launcher_lines.append('start "" "%VSCODE_EXE%" "%WS%"')
-        else:
-            launcher_lines.append('start "" "%VSCODE_EXE%" --preserve-env "%WS%"')
-        launcher_lines.extend((") else (", 'start "" "%WS%"', ")"))
+        launcher_lines.append(start)
         if mutation == "launcher-double-start":
             launcher_lines.append('start "" "%WS%"')
         launcher_lines.append("endlocal")
         if mutation == "launcher-call-code-cmd":
             # Calling code.cmd from the launcher keeps the launcher's console window open.
-            launcher_lines[6] = 'set "CODE_CMD="'
-            launcher_lines[7] = "for /f \"delims=\" %%I in ('where code.cmd 2^>nul') do if not defined CODE_CMD set \"CODE_CMD=%%I\""
-            launcher_lines[8] = "if defined CODE_CMD ("
-            launcher_lines[9] = 'call "%CODE_CMD%" "%WS%"'
+            launcher_lines[-2] = 'call code.cmd "%WS%"'
+        if mutation == "launcher-silent-fallback":
+            # The earlier template: with no Code.exe on PATH it opened the workspace file, whose window lacks the
+            # launcher's environment, without saying so.
+            launcher_lines = [
+                *opening,
+                'set "VSCODE_EXE="',
+                "for /f \"delims=\" %%I in ('where code.cmd 2^>nul') do if exist \"%%~dpI..\\Code.exe\" set \"VSCODE_EXE=%%~dpI..\\Code.exe\"",
+                "if defined VSCODE_EXE (",
+                'start "" "%VSCODE_EXE%" --preserve-env "%WS%"',
+                ") else (",
+                'start "" "%WS%"',
+                ")",
+                "endlocal",
+            ]
         newline = "\r\n" if mutation == "launcher-crlf" else "\n"
         (project / launcher_filename).write_bytes((newline.join(launcher_lines) + newline).encode("utf-8"))
 
@@ -1876,7 +2100,13 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
     (other_target / "SKILL.md").write_text("---\nname: other-skill\n---\n", encoding="utf-8", newline="\n")
     if mutation != "skill-link-missing":
         linked = other_target if mutation == "skill-link-wrong-target" else skill_target
-        create_directory_link(project / ".claude" / "skills" / "fixture-skill", linked)
+        for link in fixture_links:
+            create_directory_link(project / Path(link), linked)
+    skill_sources = {
+        # every skill in the folder but other-skill, for Codex only
+        "skill-sources": [{"root": str(container / "skills"), "harnesses": ["codex"], "exclude": ["other-skill"]}],
+        "skill-source-unknown-include": [{"root": str(container / "skills"), "include": ["missing-skill"]}],
+    }.get(str(mutation), [])
 
     workspace_roots = [str(project)]
     workspace_names = ["Fixture"]
@@ -1933,7 +2163,8 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
                 "settings": {"personality": "pragmatic"},
             },
         },
-        "skill_links": [{"link": ".claude/skills/fixture-skill", "target": str(skill_target)}],
+        "skill_links": [] if skill_sources else [{"link": fixture_links[0], "target": str(skill_target)}],
+        "skill_sources": skill_sources,
         "required_folders": [".claude", ".codex", "context", "_workspace", ".agent-temp/claude", ".agent-temp/codex"],
         "context": {
             "router_ownership": "hand-maintained" if mutation == "hand-maintained-router" else "generated",
@@ -1956,6 +2187,11 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
             "require_bomless": True,
             "line_endings": "lf",
             "resolve_code_from_code_cmd": True,
+            "code_exe": {
+                "launcher-code-exe": FIXTURE_CODE_EXE,
+                "launcher-code-exe-mismatch": FIXTURE_CODE_EXE,
+                "launcher-code-exe-invalid": "C:\\Tools\\notepad.exe",
+            }.get(mutation),
             "launch_during_validation": False,
         },
         "path_policy": {
@@ -2067,6 +2303,71 @@ def run_self_test(work: Path) -> int:
     if os.path.commonpath((canonical(work), canonical(temporary))) != canonical(work):
         raise RuntimeError("a sample folder is outside the --work folder")
     summary = Report()
+    # A skill source's root may name its folder through an environment variable, which must hold an absolute folder.
+    saved = os.environ.get("FIXTURE_SKILLS_ROOT")
+    try:
+        os.environ["FIXTURE_SKILLS_ROOT"] = str(temporary)
+        named = expand_folder("$FIXTURE_SKILLS_ROOT/group", "root") == temporary / "group"
+        refused = []
+        for value in ("$FIXTURE_SKILLS_UNSET", "relative/skills"):
+            try:
+                expand_folder(value, "root")
+            except ValueError:
+                refused.append(value)
+    finally:
+        if saved is None:
+            os.environ.pop("FIXTURE_SKILLS_ROOT", None)
+        else:
+            os.environ["FIXTURE_SKILLS_ROOT"] = saved
+    (summary.pass_ if named and len(refused) == 2 else summary.fail)(
+        "skill_source_root",
+        f"a skill source root written as $NAME/<rest> expands, and an unset variable and a relative folder are refused (refused {refused})",
+    )
+    # Hooks and Codex trust are the owner's steps after setup: not run until taken, passed once taken, and failed for
+    # a hook file the harness cannot read.
+    saved = os.environ.get("CODEX_HOME")
+    hook_root, codex_folder = temporary / "hook-rows", temporary / "hook-rows-codex"
+    handler = b'{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python context/scripts/context_hooks.py"}]}]}}'
+
+    def hook_rows() -> dict[str, str]:
+        report = Report()
+        check_hook_setup(report, {"providers": {"claude": {}, "codex": {}}}, hook_root)
+        return {check.code: check.status for check in report.checks}
+
+    try:
+        for folder in (hook_root / ".claude", hook_root / ".codex", codex_folder):
+            folder.mkdir(parents=True)
+        os.environ["CODEX_HOME"] = str(codex_folder)
+        before = hook_rows()
+        (hook_root / ".claude" / "settings.local.json").write_bytes(b"\xef\xbb\xbf" + handler)
+        (hook_root / ".codex" / "hooks.json").write_bytes(handler)
+        (codex_folder / "config.toml").write_bytes(f"[projects.'{hook_root}']\ntrust_level = \"trusted\"\n".encode("utf-8"))
+        after = hook_rows()
+    finally:
+        if saved is None:
+            os.environ.pop("CODEX_HOME", None)
+        else:
+            os.environ["CODEX_HOME"] = saved
+    wanted_before = {"hooks_claude": "not-run", "hooks_codex": "not-run", "codex_project_trust": "not-run"}
+    wanted_after = {"hooks_claude": "failed", "hooks_codex": "passed", "codex_project_trust": "passed"}
+    (summary.pass_ if before == wanted_before and after == wanted_after else summary.fail)(
+        "hook_setup_rows",
+        "missing hook files and an untrusted project are not run; a hook file that runs context_hooks.py and a trusted "
+        f"project pass, and a hook file with a byte order mark fails (before {before}, after {after})",
+    )
+    # --report saves the output with its command line, interpreter and exit status, and never overwrites a file.
+    report_path = temporary / "evidence" / "report.txt"
+    report_path.parent.mkdir()
+    with contextlib.redirect_stdout(io.StringIO()):
+        first = run_with_report(report_path, lambda: (print("PASSED   sample: one"), 1)[1])
+        again = run_with_report(report_path, lambda: 0)
+    saved_bytes = report_path.read_bytes()
+    (summary.pass_ if first == 1 and again == 2 and saved_bytes.startswith(b"command: ") and b"\npython: " in saved_bytes
+     and b"\nexit: 1\n\nPASSED   sample: one\n" in saved_bytes and b"\r" not in saved_bytes else summary.fail)(
+        "report_file",
+        f"--report saves the output after the command line, interpreter and exit status, with LF, and refuses an existing "
+        f"file (exit {first}, then {again}; {saved_bytes[:60]!r})",
+    )
     if physical_containment_fixture(temporary):
         summary.pass_(
             "fixture_configured_path_link_escape",
@@ -2082,6 +2383,7 @@ def run_self_test(work: Path) -> int:
         ("valid-frontmatter-generated-router", "frontmatter-generated-router", None),
         ("valid-single-root", "single-root", None),
         ("valid-launcher-disabled", "launcher-disabled", None),
+        ("valid-launcher-code-exe", "launcher-code-exe", None),
         ("valid-hand-maintained-router", "hand-maintained-router", None),
         ("legacy-schema-3", "legacy-schema-3", "manifest_schema"),
         ("trees-missing-docs-folder", "trees-missing-docs-folder", "docs_folder"),
@@ -2116,6 +2418,9 @@ def run_self_test(work: Path) -> int:
         ("launcher-path-mutation", "launcher-path-mutation", "launcher_path_mutation"),
         ("launcher-cmd-path-mutation", "launcher-cmd-path-mutation", "launcher_path_mutation"),
         ("inert-launcher-behavior", "inert-launcher-behavior", "launcher_behavior"),
+        ("launcher-silent-fallback", "launcher-silent-fallback", "launcher_behavior"),
+        ("launcher-code-exe-mismatch", "launcher-code-exe-mismatch", "launcher_behavior"),
+        ("launcher-code-exe-invalid", "launcher-code-exe-invalid", "launcher_behavior"),
         ("workspace-path-append", "workspace-path-append", "unapproved_process_path_mutation"),
         ("workspace-terminal-path-key", "workspace-terminal-path-key", "unapproved_process_path_mutation"),
         ("workspace-profile-path-key", "workspace-profile-path-key", "unapproved_process_path_mutation"),
@@ -2134,8 +2439,9 @@ def run_self_test(work: Path) -> int:
         ("codex-tmpdir-inheritance", "codex-tmpdir-inheritance", "codex_exclude_tmpdir_env"),
         ("missing-provider-matrix", "missing-provider-matrix", "manifest_provider_contracts"),
         ("valid-claude-subfolder-root", "valid-claude-subfolder-root", None),
-        ("valid-codex-root-not-workspace", "valid-codex-root-not-workspace", None),
+        ("valid-codex-subfolder-root", "valid-codex-subfolder-root", None),
         ("claude-root-not-workspace", "claude-root-not-workspace", "claude_workspace_folders"),
+        ("codex-root-not-workspace", "codex-root-not-workspace", "codex_workspace_folders"),
         ("router-shared-drift", "router-shared-drift", "router_parity"),
         ("router-missing-harness-section", "router-missing-harness-section", "router_parity"),
         ("shared-checkpoint", "shared-checkpoint", "router_checkpoints"),
@@ -2145,6 +2451,10 @@ def run_self_test(work: Path) -> int:
         ("managed-setting-override", "managed-setting-override", "claude_settings_values"),
         ("skill-link-missing", "skill-link-missing", "skill_links"),
         ("skill-link-wrong-target", "skill-link-wrong-target", "skill_links"),
+        ("valid-skill-sources", "skill-sources", None),
+        ("skill-link-wrong-folder", "skill-link-wrong-folder", "skill_links"),
+        ("skill-link-unexcluded", "skill-link-unexcluded", "search_exclusions"),
+        ("skill-source-unknown-include", "skill-source-unknown-include", "skill_links"),
         ("valid-terminal-profile", "terminal-profile", None),
         ("terminal-profile-drift", "terminal-profile-drift", "workspace_terminal"),
         ("valid-decision-record", "decision-record", None),
@@ -2167,6 +2477,7 @@ def run_self_test(work: Path) -> int:
         "decision-record-unsourced": {"decision_record"},
         "decision-record-old-sources": {"decision_record"},
         "claude-root-not-workspace": {"claude_workspace_folders"},
+        "codex-root-not-workspace": {"codex_workspace_folders"},
         "router-shared-drift": {"router_parity"},
         "router-missing-harness-section": {"router_parity"},
         "shared-checkpoint": {"router_checkpoints"},
@@ -2176,6 +2487,9 @@ def run_self_test(work: Path) -> int:
         "managed-setting-override": {"claude_settings_values"},
         "skill-link-missing": {"skill_links"},
         "skill-link-wrong-target": {"skill_links"},
+        "skill-link-wrong-folder": {"skill_links"},
+        "skill-link-unexcluded": {"search_exclusions"},
+        "skill-source-unknown-include": {"skill_links"},
         "legacy-schema-3": {"manifest_schema"},
         "trees-missing-docs-folder": {"docs_folder"},
         "trees-retired-keys": {"docs_folder"},
@@ -2188,6 +2502,9 @@ def run_self_test(work: Path) -> int:
         "trees-retired-issue-records": {"docs_folder"},
     }
     tree_codes = {"docs_folder", "main_document_routes", *(f"{kind}_documents" for kind in TREE_LINTS)}
+    # The samples read an empty Codex home of their own, never the user's.
+    saved_home = os.environ.get("CODEX_HOME")
+    os.environ["CODEX_HOME"] = str(temporary / "codex-home")
     try:
         for name, mutation, expected_failure in cases:
             case_root = temporary / name
@@ -2219,6 +2536,10 @@ def run_self_test(work: Path) -> int:
                     f"the expected failure {expected_failure} did not occur; got {sorted(result.failed_codes)}",
                 )
     finally:
+        if saved_home is None:
+            os.environ.pop("CODEX_HOME", None)
+        else:
+            os.environ["CODEX_HOME"] = saved_home
         if os.path.commonpath((canonical(work), canonical(temporary))) == canonical(work):
             shutil.rmtree(temporary)
     emit(summary)
@@ -2229,6 +2550,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, help="the setup manifest")
     parser.add_argument("--project-root", type=Path, help="the project's context root; it must equal project.context_root")
+    parser.add_argument("--report", type=Path, help="also save the output to this new file, headed by the command "
+                        "line, the interpreter and the exit status")
     parser.add_argument("--self-test", action="store_true", help="run the self-test on sample projects")
     parser.add_argument("--work", type=Path, help="an approved folder for the self-test's sample files")
     return parser.parse_args()
@@ -2236,6 +2559,10 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    return run_with_report(args.report, lambda: validate_main(args))
+
+
+def validate_main(args: argparse.Namespace) -> int:
     if sys.version_info < (3, 12):
         print(f"FAILED   python_version: Python 3.12+ required; running {sys.version.split()[0]}")
         print("SUMMARY passed=0 failed=1 skipped=0 not-run=0")
@@ -2261,7 +2588,6 @@ def main() -> int:
         print(f"FAILED   validator_exception: {type(exc).__name__}: {exc}")
         print("SUMMARY passed=0 failed=1 skipped=0 not-run=0")
         return 2
-    report.pass_("python_version", f"validator ran with Python {sys.version.split()[0]}")
     emit(report)
     return 1 if report.count("failed") else 0
 

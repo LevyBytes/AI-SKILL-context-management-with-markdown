@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import re
@@ -232,6 +234,37 @@ def self_test(work: Path) -> int:
             with self.assertRaisesRegex(ValueError, "Document Type must be 'router'"):
                 check(rendered, "router")
 
+        def test_all_documents(self) -> None:
+            # A project with two stale headers, a document without one, and a linked skill folder outside it.
+            folder = Path(tempfile.mkdtemp(prefix="frontmatter-all-", dir=work))
+            project, skill = folder / "project", folder / "skill"
+            managed = render(self.body, self.stamp, "features", "Open when reading the fixture.")
+            for path, text in ((project / "stale.md", managed), (project / "sub" / "deep.md", managed),
+                               (project / "plain.md", self.body), (skill / "SKILL.md", managed)):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(text.encode("utf-8"))
+            link = project / "linked"
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(skill), str(link))
+            else:
+                link.symlink_to(skill, target_is_directory=True)
+            with contextlib.redirect_stdout(io.StringIO()) as first:
+                self.assertEqual(main(["--project-root", str(project), "--all", "--apply"]), 0)
+            with contextlib.redirect_stdout(io.StringIO()) as second:
+                self.assertEqual(main(["--project-root", str(project), "--all", "--apply"]), 0)
+            for path in (project / "stale.md", project / "sub" / "deep.md"):
+                self.assertEqual(check(path.read_text(encoding="utf-8"))["last_modified"],
+                                 timestamp(path.stat().st_mtime_ns // 1_000_000_000))
+            self.assertEqual((project / "plain.md").read_bytes(), self.body.encode("utf-8"))
+            self.assertEqual((skill / "SKILL.md").read_bytes(), managed.encode("utf-8"))
+            self.assertIn("UPDATED  sub/deep.md", first.getvalue())
+            self.assertNotIn("linked", first.getvalue())
+            self.assertIn("SUMMARY  documents=2 updated=2 refused=0", first.getvalue())
+            self.assertNotIn("UPDATED", second.getvalue())
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                main(["--project-root", str(project), "--all", "--description", "Open when reading."])
+
         def test_keep_extra_fields_and_body(self) -> None:
             legacy = "---\n# Retain this comment\nauthor: Owner\ntags: [one]\n---\n\n" + self.body
             revised = render(legacy, self.stamp, "router", "Open before work.")
@@ -309,10 +342,37 @@ def self_test(work: Path) -> int:
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 
 
+SKIPPED_FOLDERS = {".git", "node_modules", "__pycache__"}
+
+
+def managed_documents(root: Path) -> list[Path]:
+    """Every Markdown file under root whose header already holds all three fields, relative to root. Links and
+    junctions are never followed, so a linked skill folder's documents are left alone."""
+    root = root.resolve(strict=True)
+    found = []
+    for current, directories, names in os.walk(root):
+        directories[:] = sorted(name for name in directories if name not in SKIPPED_FOLDERS
+                                and not Path(current, name).is_symlink() and not Path(current, name).is_junction())
+        for name in sorted(names):
+            path = Path(current, name)
+            if not name.lower().endswith(".md") or path.is_symlink():
+                continue
+            try:
+                header = parse(path.read_bytes().decode("utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                continue
+            if header is not None and all(key in header.positions for key in FIELDS):
+                found.append(path.relative_to(root))
+    return found
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-root", type=Path, help="the context root containing the document")
-    parser.add_argument("--document", type=Path, help="Markdown path relative to the context root")
+    parser.add_argument("--document", type=Path, action="append", help="Markdown path relative to the context root; "
+                        "repeat it to refresh several documents")
+    parser.add_argument("--all", action="store_true", help="refresh every Markdown document under --project-root whose "
+                        "header holds all three fields, never following a link or junction")
     parser.add_argument("--document-type", help="the document's role; required when the document has none")
     parser.add_argument("--description", help="the document's domain or opening condition, under 1024 characters")
     parser.add_argument("--apply", action="store_true", help="write the header; by default only print what would change")
@@ -323,17 +383,29 @@ def main(argv: list[str] | None = None) -> int:
         if args.work is None:
             parser.error("--self-test requires --work")
         return self_test(args.work)
-    if args.project_root is None or args.document is None:
-        parser.error("provide --project-root and --document")
+    if args.project_root is None or (args.document is None) == (not args.all):
+        parser.error("provide --project-root and either --document or --all")
+    if (args.document_type or args.description) and (args.all or len(args.document) > 1):
+        parser.error("--document-type and --description go with one --document")
     try:
-        path = document_path(args.project_root, args.document)
-        changed = update(path, args.document_type, args.description, args.apply)
-    except (OSError, ValueError, OverflowError) as exc:
-        print(f"REFUSED  {args.document}: {exc}")
+        documents = managed_documents(args.project_root) if args.all else args.document
+    except OSError as exc:
+        print(f"REFUSED  {args.project_root}: {exc}")
         return 2
-    result = "UPDATED" if args.apply else "PLAN"
-    print(f"{result if changed else 'KEEP':8} {args.document}")
-    return 0
+    refused = changed = 0
+    for document in documents:
+        try:
+            path = document_path(args.project_root, document)
+            done = update(path, args.document_type, args.description, args.apply)
+        except (OSError, ValueError, OverflowError) as exc:
+            print(f"REFUSED  {document.as_posix()}: {exc}")
+            refused += 1
+            continue
+        changed += done
+        print(f"{('UPDATED' if args.apply else 'PLAN') if done else 'KEEP':8} {document.as_posix()}")
+    if len(documents) != 1:
+        print(f"SUMMARY  documents={len(documents)} {'updated' if args.apply else 'planned'}={changed} refused={refused}")
+    return 2 if refused else 0
 
 
 if __name__ == "__main__":

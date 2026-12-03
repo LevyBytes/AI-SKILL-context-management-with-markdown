@@ -33,10 +33,10 @@
       "keywords": ["document frontmatter", "rule metadata", "last_modified", "origin", "features.py", "blockers.py", "gotcha.py", "vulnerabilities.py", "universal.py", "definitions.py", "MAST failure modes"]
     },
     {
-      "topic": "Project setup",
+      "topic": "Machine and project setup",
       "file": "references/topics-setup.json",
-      "summary": "Open when setting up, refreshing or checking a project: its workspace and access, path variables, folder layout and folder prefix, Windows launcher, setup script and validator.",
-      "keywords": ["setup manifest", "initialize-project.py", "workspace", "access", "path variables", "folder layout", "launcher", "validation", "--name-prefix"]
+      "summary": "Open when setting up a machine or a project, refreshing or checking a project, or trying setup on a throwaway machine: the master setup, the VS Code workspace and access, skill links, path variables, folder layout and folder prefix, the Windows launcher, the setup script and validator, and test sandboxes and their .wsb files.",
+      "keywords": ["master setup", "setup manifest", "initialize-project.py", "VS Code workspace", "access", "skill links", "path variables", "folder layout", "launcher", "validation", "--name-prefix", "test machines", "Windows Sandbox"]
     },
     {
       "topic": "Recycling",

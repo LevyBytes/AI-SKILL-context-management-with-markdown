@@ -10,3 +10,41 @@ tools:
     tags: [implementation]
     lint: none
     usage: references/self-tests.md
+  - name: wsbctl
+    path: scripts/testing/wsbctl.py
+    purpose: "Control a throwaway Windows Sandbox for tests: write its .wsb, start it, run commands with their output kept, answer a console program's prompts, take screenshots, list its windows and stop it."
+    commands:
+      operations: "python scripts/testing/wsbctl.py operations"
+      new: "python scripts/testing/wsbctl.py new [--folder <folder>] [--name <name>] [--memory-mb <memory-mb>] [--inside <inside>] [--no-network] [--smart-app-control {off|on}]"
+      start: "python scripts/testing/wsbctl.py start [--folder <folder>] [<config>] [--min-free-gb <min-free-gb>]"
+      wait: "python scripts/testing/wsbctl.py wait [--folder <folder>] [--id <id>] [--timeout <timeout>]"
+      connect: "python scripts/testing/wsbctl.py connect [--folder <folder>] [--id <id>] [--timeout <timeout>] [--minimize]"
+      status: "python scripts/testing/wsbctl.py status [--folder <folder>] [--id <id>]"
+      stop: "python scripts/testing/wsbctl.py stop [--folder <folder>] [--id <id>]"
+      screenshot: "python scripts/testing/wsbctl.py screenshot [--folder <folder>] [--id <id>] [--out <out>] [--timeout <timeout>]"
+      windows: "python scripts/testing/wsbctl.py windows [--folder <folder>] [--id <id>] [--timeout <timeout>]"
+      console: "python scripts/testing/wsbctl.py console [--folder <folder>] [--id <id>] --steps <steps> [--as {system|user}] [--cores <cores>] [--columns <columns>] [--rows <rows>] [--timeout <timeout>] <command>"
+      exec: "python scripts/testing/wsbctl.py exec [--folder <folder>] [--id <id>] [--as {system|user}] [--cwd <cwd>] [--cores <cores>] [--timeout <timeout>] [--tail <tail>] <command>"
+      result: "python scripts/testing/wsbctl.py result [--folder <folder>] [--id <id>] <run> [--tail <tail>]"
+      share: "python scripts/testing/wsbctl.py share [--folder <folder>] [--id <id>] <host> <sandbox> [--write]"
+      self_test: "python scripts/testing/wsbctl.py --self-test --work <work>"
+    tags: [implementation]
+    lint: none
+    usage: references/test-machines.md
+  - name: wslctl
+    path: scripts/testing/wslctl.py
+    purpose: "Control a throwaway WSL distribution for tests: import it from a checked image, copy files in and out, run commands held to a few processors and stop it."
+    commands:
+      operations: "python scripts/testing/wslctl.py operations"
+      create: "python scripts/testing/wslctl.py create [--folder <folder>] --name <name> --image <image> [--sha256 <sha256>] [--sums <sums>] [--user <user>] [--packages <packages>]"
+      adopt: "python scripts/testing/wslctl.py adopt [--folder <folder>] --name <name> [--user <user>]"
+      push: "python scripts/testing/wslctl.py push [--folder <folder>] <source> [--to <to>] [--replace]"
+      run: "python scripts/testing/wslctl.py run [--folder <folder>] [--as {user|root}] [--cwd <cwd>] [--cores <cores>] [--timeout <timeout>] [--tail <tail>] <command>"
+      result: "python scripts/testing/wslctl.py result [--folder <folder>] <run> [--tail <tail>]"
+      pull: "python scripts/testing/wslctl.py pull [--folder <folder>] <path> --to <to> [--exclude <exclude>]..."
+      status: "python scripts/testing/wslctl.py status [--folder <folder>]"
+      stop: "python scripts/testing/wslctl.py stop [--folder <folder>]"
+      self_test: "python scripts/testing/wslctl.py --self-test --work <work>"
+    tags: [implementation]
+    lint: none
+    usage: references/test-machines.md

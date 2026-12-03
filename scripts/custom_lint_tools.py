@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lint a tool map: it must match the tools in its folder, and every tool with an entry point must declare TOOL_MAP.
 
-In a skill (a root holding SKILL.md) the defaults are scripts/ and references/tools.yaml, and each usage reference must exist. In a project, pass the tool folder and context/TOOLS.yaml. It reads each tool's parser the way tool_map.py does, by running its entry point with parse_args intercepted, so no tool does any work.
+In a skill (a root holding SKILL.md) the defaults are scripts/ and references/tools.yaml, and each usage reference must exist. In a project, pass each tool folder the map covers, its own tool folder first and then context/scripts, and context/TOOLS.yaml. It reads each tool's parser the way tool_map.py does, by running its entry point with parse_args intercepted, so no tool does any work.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ TOOL_MAP = {
 }
 
 
-def lint(root: Path, scripts: Path, map_path: Path, out=print) -> int:
+def lint(root: Path, scripts: Path | list[Path], map_path: Path, out=print) -> int:
     problems = tool_map.check(root, scripts, map_path)
     for problem in problems:
         out(f"FAILED   tool_map: {problem}")
@@ -65,6 +65,16 @@ def run_self_test(work: Path) -> int:
     project_map.write_bytes(project_text.encode("utf-8"))
     (project / "references" / "fixture.md").unlink()
     expect("lint_project_usage", lint(project, project_scripts, project_map, quiet) == 0, "in a project, a usage reference that names a skill's page is not checked, since the project does not hold it")
+    copies = project / "context" / "scripts"
+    copies.mkdir(parents=True)
+    (copies / "copied_tool.py").write_bytes(tool_map.FIXTURE_TOOL.encode("utf-8"))
+    missing_copies = lint(project, [project_scripts, copies], project_map, quiet)
+    maps, _ = tool_map.build_folders(project, [project_scripts, copies], project_map, False)
+    for path, text in maps.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+    expect("lint_project_two_folders", missing_copies == 1 and lint(project, [project_scripts, copies], project_map, quiet) == 0,
+           f"a project map that leaves out the copies' folder fails, and one written for both folders passes (first exit {missing_copies})")
     for code, condition, detail in results:
         print(f"{'PASSED' if condition else 'FAILED':8} {code}: {detail}")
     failed = sum(1 for _, condition, _ in results if not condition)
@@ -77,7 +87,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--self-test", action="store_true", help="run the self-test on sample scripts")
     parser.add_argument("--work", type=Path, help="an approved folder for the self-test's sample files")
     parser.add_argument("--root", type=Path, help="the skill or project root")
-    parser.add_argument("--scripts", type=Path, help="the tool folder, relative to --root (default in a skill: scripts)")
+    parser.add_argument("--scripts", type=Path, action="append", help="the tool folder, relative to --root (default in a "
+                        "skill: scripts); repeat it for each folder the map covers")
     parser.add_argument("--map", type=Path, help="the tool map, relative to --root (default in a skill: references/tools.yaml)")
     return parser.parse_args(argv)
 
@@ -97,12 +108,13 @@ def main(argv: list[str] | None = None) -> int:
     if not in_skill and (args.scripts is None or args.map is None):
         print("REFUSED  outside a skill, pass --scripts and --map")
         return 2
-    scripts = tool_map.resolve(root, args.scripts or Path("scripts"))
+    folders = [tool_map.resolve(root, value) for value in args.scripts or [Path("scripts")]]
     map_path = tool_map.resolve(root, args.map or Path("references/tools.yaml"))
-    if not scripts.is_dir():
-        print(f"REFUSED  {scripts} is not a folder")
-        return 2
-    return lint(root, scripts, map_path)
+    for scripts in folders:
+        if not scripts.is_dir():
+            print(f"REFUSED  {scripts} is not a folder")
+            return 2
+    return lint(root, folders, map_path)
 
 
 if __name__ == "__main__":

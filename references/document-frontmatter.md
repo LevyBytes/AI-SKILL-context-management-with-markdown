@@ -27,18 +27,19 @@ These fields are YAML strings of one line. A rule's `edited` and `origin` fields
 
 Setup writes the header of each context document it creates. The main document scripts keep their own documents' headers, including `last_modified`, the count and the hash; change such a description with the script's `frontmatter` call. For a generated router, change the source through the workflow that generates it, then refresh the header that workflow writes.
 
-Run the skill's [frontmatter.py](../scripts/document_metadata/frontmatter.py) with Python 3.12 or newer; the routers give the full command. The examples run from the project's folder, with `<skill>` standing for the skill's folder. The first command shows what adding a header to an existing document would do; add `--apply` once the plan is right. The second refreshes an existing header with its current Document Type and description. The third checks the headers of the named documents.
+Run the skill's [frontmatter.py](../scripts/document_metadata/frontmatter.py) with Python 3.12 or newer; the routers give the full command. The examples run from the project's folder, with `<skill>` standing for the skill's folder. The first command shows what adding a header to an existing document would do; add `--apply` once the plan is right. The second refreshes an existing header with its current Document Type and description; `--document` can be repeated. The third refreshes every Markdown document in the project whose header already holds all three fields, without following a link or junction, so a linked skill's documents are left alone. The fourth checks the headers of the named documents.
 
 ```text
 python <skill>/scripts/document_metadata/frontmatter.py --project-root . --document PROJECT_BRIEF.md --document-type project-brief --description "Open when checking the project's purpose, scope, workspace roots or provider access."
 python <skill>/scripts/document_metadata/frontmatter.py --project-root . --document PROJECT_BRIEF.md --apply
+python <skill>/scripts/document_metadata/frontmatter.py --project-root . --all --apply
 python <skill>/scripts/document_metadata/custom_lint_frontmatter.py --project-root . PROJECT_BRIEF.md AGENTS.md
 ```
 
-The updater takes the time from the saved file's modification time, and a refresh keeps that file time, so running the command again leaves the bytes unchanged. It keeps the document's body and any other header fields, and it changes only the documents it is given.
+The updater takes the time from the saved file's modification time, and a refresh keeps that file time, so running the command again leaves the bytes unchanged. It keeps the document's body and any other header fields, and it changes only the documents it is given or, with `--all`, the ones that already have a full header.
 
 ## Checking setup and existing documents
 
 Both setup manifest templates set `context.document_frontmatter` to `true`, so the setup validator checks every declared Markdown document that shapes the project and the Document Type of each known kind. An existing project can turn the check on once its documents have headers. The standalone lint checks the fields of the documents named to it and exits with status 1 when it finds a problem. Both check the format of the time. A checkout can give a file a new modification time, so refresh the field whenever the document is edited.
 
-`frontmatter.py --self-test --work <empty folder>`, run with the project's interpreter, checks the 1023 and 1024 character limits, that the body and the file time are kept, that a refresh can be repeated, and that the lint only reads.
+`frontmatter.py --self-test --work <empty folder>`, run with the project's interpreter, checks the 1023 and 1024 character limits, that the body and the file time are kept, that a refresh can be repeated, that `--all` refreshes only documents with a full header and never one behind a link, and that the lint only reads.

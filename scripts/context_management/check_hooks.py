@@ -4,6 +4,8 @@
 Usage:
   python check_hooks.py --project-root <root>                       static and live checks, a table, exit 1 on a failure
   python check_hooks.py --project-root <root> --print-expected claude|codex   the exact hook file to install
+  python check_hooks.py --project-root <root> --install claude|codex [--replace] [--apply]   write that hook file
+  python check_hooks.py --self-test --work <folder>
 
 The expected hooks run context/scripts/context_hooks.py by absolute paths, with the interpreter that runs this check, so
 run it with the project's Python. Claude Code's go in .claude/settings.local.json and Codex's in .codex/hooks.json.
@@ -13,14 +15,29 @@ fired since its hook file last changed, because neither Claude Code's workspace 
 be read from a file. For Codex it also names the client of each session, such as the VS Code extension or the terminal,
 from the session_meta line of the session's rollout file under the Codex sessions folder, so a run in one client is not
 taken as proof for another. Codex keeps hook trust per hooks.json path as each client spells it, and on Windows the VS
-Code extension spells the drive letter in lower case, so the check counts the trusted handlers under each spelling. The
-script reads files only: it starts no process, writes nothing and runs no Git.
+Code extension spells the drive letter in lower case, so the check counts the trusted handlers under each spelling.
+
+--install plans the harness's hook file from the expected one and, with --apply, writes it: UTF-8 without a byte order
+mark, with LF, by atomic replace, so no shell can change its bytes on the way. In .claude/settings.local.json it replaces
+only the hooks object and keeps the other settings. Hooks that differ from the expected ones are refused unless --replace
+is given, and a Claude settings file that is not valid JSON is always refused. A file that holds the expected hooks in a
+byte order mark, UTF-16 or carriage returns, as Windows PowerShell 5.1's > and Out-File write, is rewritten clean.
+
+--report <file> also saves the output to that new file, headed by the command line, the interpreter and the exit status.
+
+Apart from those two files, the script reads files only: it starts no process, writes nothing and runs no Git.
 """
 import argparse
+import contextlib
+import io
 import json
 import os
 import re
+import shlex
+import shutil
+import subprocess
 import sys
+import tempfile
 import tomllib
 from datetime import datetime
 from pathlib import Path
@@ -371,12 +388,246 @@ def check(root: Path):
     return rows
 
 
+HOOK_FILES = {"claude": Path(".claude") / "settings.local.json", "codex": Path(".codex") / "hooks.json"}
+NEXT_STEPS = {
+    "claude": "Next: accept the folder's workspace trust in Claude Code, start a new session there, then run this check "
+              "without --install.",
+    "codex": "Next: trust the project in Codex, allow each hook in every Codex client you use (Settings > Hooks or "
+             "Review hooks in the VS Code extension, /hooks in the CLI), start a new session there, then run this check "
+             "without --install.",
+}
+
+
+def file_bytes(value) -> bytes:
+    """A JSON value as a hook file holds it: two-space indent, UTF-8 without a byte order mark, LF."""
+    return (json.dumps(value, indent=2) + "\n").encode("utf-8")
+
+
+def decode_json_bytes(raw: bytes):
+    """The text of a JSON file and what is wrong with its bytes: a UTF-8 byte order mark, UTF-16 or carriage returns,
+    which Windows PowerShell 5.1's > and Out-File write. Raises ValueError when the bytes are not text."""
+    problems = []
+    if raw.startswith(b"\xef\xbb\xbf"):
+        text, problems = raw[3:].decode("utf-8"), ["a UTF-8 byte order mark"]
+    elif raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text, problems = raw.decode("utf-16"), ["UTF-16"]
+    else:
+        text = raw.decode("utf-8")
+    if "\r" in text:
+        problems.append("carriage returns")
+    return text, problems
+
+
+def install_plan(harness: str, root: Path, replace: bool):
+    """What --install does to the harness's hook file: (action, path, the bytes to write or None, why). The action is
+    CREATE, UPDATE, REPAIR, KEEP or REFUSED."""
+    wanted = expected(harness, root)
+    path = root / HOOK_FILES[harness]
+    if not path.exists():
+        return "CREATE", path, file_bytes(wanted), "from the expected hooks"
+    try:
+        text, problems = decode_json_bytes(path.read_bytes())
+        current = json.loads(text)
+    except ValueError as error:
+        if harness == "codex" and replace:
+            return "UPDATE", path, file_bytes(wanted), f"replacing a file that is not valid JSON ({error})"
+        return "REFUSED", path, None, (
+            f"not valid JSON ({error}); fix it by hand, since it holds other settings" if harness == "claude"
+            else f"not valid JSON ({error}); fix it by hand, or rerun with --replace to replace the whole file")
+    if harness == "claude":
+        if not isinstance(current, dict):
+            return "REFUSED", path, None, "its JSON is not an object; fix it by hand"
+        if current.get("hooks") == wanted["hooks"]:
+            new = current
+        elif "hooks" in current and not replace:
+            diff = differences(current["hooks"], wanted["hooks"])
+            return "REFUSED", path, None, (f"its hooks differ from the expected ones ({'; '.join(diff[:3])}); compare "
+                                           "them, then rerun with --replace to replace only the hooks object")
+        else:
+            new = {**current, "hooks": wanted["hooks"]}
+    elif current == wanted:
+        new = current
+    elif not replace:
+        diff = differences(current, wanted, "hooks.json")
+        return "REFUSED", path, None, (f"it differs from the expected file ({'; '.join(diff[:3])}); compare them, then "
+                                       "rerun with --replace to replace it")
+    else:
+        new = wanted
+    if new is current:
+        if problems:
+            return "REPAIR", path, file_bytes(current), f"it holds the expected hooks; rewriting it without {' and '.join(problems)}"
+        return "KEEP", path, None, "it already holds the expected hooks"
+    return "UPDATE", path, file_bytes(new), ("replacing the hooks object and keeping the other settings"
+                                             if harness == "claude" else "replacing the file")
+
+
+def install(harness: str, root: Path, replace: bool, apply: bool, out=print) -> int:
+    """Print the plan for the harness's hook file and, with apply, write it. Exit status 1 when it is refused."""
+    action, path, data, detail = install_plan(harness, root, replace)
+    out(f"{action:<8} {path}: {detail}")
+    if action == "REFUSED":
+        out("Nothing was written.")
+        return 1
+    if data is None:
+        return 0
+    if not apply:
+        out("DRY-RUN  nothing was written; rerun with --apply to write it")
+        return 0
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pending = path.with_name(path.name + ".writing")
+    pending.write_bytes(data)
+    os.replace(pending, path)
+    out(f"WROTE    {path}")
+    out(NEXT_STEPS[harness])
+    return 0
+
+
+def run_self_test(work: Path) -> int:
+    """Install both hook files in a sample project under work and check each plan, the bytes written and the refusals."""
+    work = Path(os.path.abspath(work))
+    work.mkdir(parents=True, exist_ok=True)
+    temporary = Path(tempfile.mkdtemp(prefix="check-hooks-", dir=work))
+    results = []
+
+    def expect(name, ok, detail):
+        results.append((name, bool(ok), detail))
+
+    def quiet(_line):
+        pass
+
+    try:
+        root = temporary / "project"
+        (root / "context" / "scripts").mkdir(parents=True)
+        claude_file, codex_file = root / HOOK_FILES["claude"], root / HOOK_FILES["codex"]
+        wanted = {harness: expected(harness, root) for harness in HOOK_FILES}
+        written = {harness: file_bytes(value) for harness, value in wanted.items()}
+
+        status = install("claude", root, False, False, quiet)
+        expect("install_dry_run", status == 0 and not claude_file.exists(), "without --apply nothing is written")
+        statuses = [install(harness, root, False, True, quiet) for harness in HOOK_FILES]
+        expect("install_create",
+               statuses == [0, 0] and claude_file.read_bytes() == written["claude"]
+               and codex_file.read_bytes() == written["codex"] and load_json(claude_file)[1] is None
+               and not differences(load_json(codex_file)[0], wanted["codex"], "hooks.json"),
+               "both files are written as --print-expected prints them, and the check reads them back")
+        before = {path: path.read_bytes() for path in (claude_file, codex_file)}
+        plans = [install_plan(harness, root, False)[0] for harness in HOOK_FILES]
+        again = [install(harness, root, False, True, quiet) for harness in HOOK_FILES]
+        expect("install_keep", plans == ["KEEP", "KEEP"] and again == [0, 0]
+               and all(path.read_bytes() == data for path, data in before.items()),
+               f"a second run keeps both files byte for byte (plans {plans})")
+
+        other = {"permissions": {"allow": ["Read"]}, "env": {"EXAMPLE": "1"}}
+        claude_file.write_bytes(file_bytes(other))
+        status = install("claude", root, False, True, quiet)
+        expect("install_merge", status == 0 and json.loads(claude_file.read_text(encoding="utf-8"))
+               == {**other, "hooks": wanted["claude"]["hooks"]},
+               "hooks are added to an existing Claude settings file, and its other settings stay")
+
+        changed = {**other, "hooks": {"Stop": []}}
+        claude_file.write_bytes(file_bytes(changed))
+        refused = install("claude", root, False, True, quiet), claude_file.read_bytes() == file_bytes(changed)
+        replaced = install("claude", root, True, True, quiet)
+        expect("install_replace", refused == (1, True) and replaced == 0
+               and json.loads(claude_file.read_text(encoding="utf-8")) == {**other, "hooks": wanted["claude"]["hooks"]},
+               f"different hooks are refused and left alone, then --replace replaces only the hooks object "
+               f"(refused {refused}, replaced {replaced})")
+
+        # What Windows PowerShell 5.1 writes for `--print-expected claude > file`: UTF-16 with a byte order mark and
+        # CRLF, or UTF-8 with one when a profile sets Out-File's encoding.
+        text = json.dumps(wanted["claude"], indent=2).replace("\n", "\r\n") + "\r\n"
+        for name, raw in (("utf16", b"\xff\xfe" + text.encode("utf-16-le")), ("utf8_bom", b"\xef\xbb\xbf" + text.encode("utf-8"))):
+            claude_file.write_bytes(raw)
+            broken = load_json(claude_file)[1] is not None
+            plan = install_plan("claude", root, False)[0]
+            status = install("claude", root, False, True, quiet)
+            expect(f"install_repair_{name}", broken and plan == "REPAIR" and status == 0
+                   and claude_file.read_bytes() == written["claude"],
+                   f"a file the check cannot read ({name}) is rewritten clean (plan {plan}, exit {status})")
+
+        claude_file.write_bytes(b"{not json")
+        status = install("claude", root, True, True, quiet)
+        expect("install_claude_unreadable", status == 1 and claude_file.read_bytes() == b"{not json",
+               "a Claude settings file that is not valid JSON is refused, even with --replace, and left alone")
+
+        codex_file.write_bytes(file_bytes({"hooks": {}}))
+        refused = install("codex", root, False, True, quiet)
+        replaced = install("codex", root, True, True, quiet)
+        expect("install_codex_replace", refused == 1 and replaced == 0 and codex_file.read_bytes() == written["codex"],
+               f"a different Codex file is refused, then replaced with --replace (exits {refused} and {replaced})")
+        expect("install_no_leftovers", not list(root.rglob("*.writing")), "no partly written file is left behind")
+
+        report_path = temporary / "report.txt"
+        with contextlib.redirect_stdout(io.StringIO()):
+            first = run_with_report(report_path, lambda: (print("PASS  sample  one"), 1)[1])
+            again = run_with_report(report_path, lambda: 0)
+        saved = report_path.read_bytes()
+        expect("report_file", first == 1 and again == 2 and saved.startswith(b"command: ")
+               and b"\nexit: 1\n\nPASS  sample  one\n" in saved and b"\r" not in saved,
+               f"--report saves the output after the command line, interpreter and exit status, with LF, and refuses an "
+               f"existing file (exit {first}, then {again})")
+    finally:
+        if os.path.commonpath((os.path.normcase(work), os.path.normcase(temporary))) == os.path.normcase(work):
+            shutil.rmtree(temporary)
+    for name, ok, detail in results:
+        print(f"{'PASSED' if ok else 'FAILED':<8} {name}: {detail}")
+    failed = sum(not ok for _, ok, _ in results)
+    print(f"SUMMARY passed={len(results) - failed} failed={failed} skipped=0 not-run=0")
+    return 1 if failed else 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--project-root", type=Path, required=True)
+    parser.add_argument("--project-root", type=Path)
     parser.add_argument("--print-expected", choices=("claude", "codex"))
+    parser.add_argument("--install", choices=("claude", "codex"),
+                        help="plan that harness's hook file from the expected one; --apply writes it")
+    parser.add_argument("--replace", action="store_true", help="with --install, replace hooks that differ")
+    parser.add_argument("--apply", action="store_true", help="with --install, write the planned file")
+    parser.add_argument("--report", type=Path, help="also save the output to this new file, headed by the command "
+                        "line, the interpreter and the exit status")
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--work", type=Path, help="approved folder for --self-test fixtures")
     args = parser.parse_args()
+    if args.report is not None and args.print_expected:
+        parser.error("--report does not combine with --print-expected, whose output is the hook file itself")
+    return run_with_report(args.report, lambda: run(parser, args))
+
+
+def run_with_report(report_file, body) -> int:
+    """Run body as usual; with --report, also save what it printed to that new file as UTF-8 with LF, headed by the
+    command line, the interpreter and the exit status. An existing file is refused, so earlier evidence stays."""
+    if report_file is None:
+        return body()
+    target = Path(os.path.abspath(report_file))
+    if target.exists() or not target.parent.is_dir():
+        reason = "it already exists; name a new file" if target.exists() else "its folder does not exist"
+        print(f"REFUSED  --report {target}: {reason}")
+        return 2
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        status = body()
+    captured = buffer.getvalue()
+    sys.stdout.write(captured)
+    command = subprocess.list2cmdline(sys.orig_argv) if os.name == "nt" else shlex.join(sys.orig_argv)
+    header = (f"command: {command}\npython: {sys.version.split()[0]} ({sys.executable})\n"
+              f"finished: {datetime.now().astimezone().isoformat(timespec='seconds')}\nexit: {status}\n\n")
+    partial = target.with_name(target.name + ".partial")
+    partial.write_bytes((header + captured).replace("\r\n", "\n").encode("utf-8"))
+    os.replace(partial, target)
+    return status
+
+
+def run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    if args.self_test:
+        if args.work is None:
+            parser.error("--self-test needs --work, an approved folder for its sample files")
+        return run_self_test(args.work)
+    if args.project_root is None:
+        parser.error("--project-root is required")
     root = args.project_root.resolve()
+    if args.install:
+        return install(args.install, root, args.replace, args.apply)
     if args.print_expected:
         # Bytes, so Windows does not turn the line endings into CRLF when the output is saved as the hook file.
         sys.stdout.buffer.write((json.dumps(expected(args.print_expected, root), indent=2) + "\n").encode("utf-8"))
