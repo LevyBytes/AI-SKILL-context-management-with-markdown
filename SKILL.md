@@ -3,7 +3,7 @@ name: context-management-with-markdown
 description: "Use when setting up a machine or a project's context for Claude Code and Codex in plain Markdown, without plugins, or restructuring or checking it and its VS Code workspace: a master setup that sets DEVROOT, DEVSKILLS and DEVTOOLS and installs Python, VS Code, Git, Claude Code or Codex where missing; short AGENTS.md and CLAUDE.md routers; feature, blocker, gotcha, vulnerability, universal rule and definition documents; checkpoints; an approved task list and its session hooks; owner rules citing their session log lines; single-root, split-root or hub workspaces; project setup from a manifest; skill links; recycling removed files with their SHA-256; growing session log copies; separate access and temp folders for each provider; folder layout; keeping context current; YouTube transcripts as research evidence; and a Windows launcher giving each VS Code window its own Claude temp folder. Not for ordinary documentation edits, just opening a workspace, writing source code, deploying a skill or publishing."
 license: Apache-2.0
 metadata:
-  last-updated: "2026-12-02"
+  last-updated: "2026-12-03"
 ---
 
 # Context Router

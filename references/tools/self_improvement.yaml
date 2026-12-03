@@ -26,7 +26,7 @@ tools:
     path: scripts/self_improvement/research/studies/study_fetch.py
     purpose: "Save one study, opinion or documentation page into the research store, with its records and summary."
     commands:
-      run: "python scripts/self_improvement/research/studies/study_fetch.py [<study>] [--out-dir <out-dir>] [--field <field>] [--kind {documentation|opinion|study}] [--name <name>] [--page <page>] [--add-file <add-file>]... [--add-file-as <name> <path>]... [--no-document] [--links <links>] [--keys <keys>] [--check-keys] [--plan]"
+      run: "python scripts/self_improvement/research/studies/study_fetch.py [<study>] [--out-dir <out-dir>] [--field <field>] [--kind {documentation|opinion|study}] [--name <name>] [--title <title>] [--page <page>] [--add-file <add-file>]... [--add-file-as <name> <path>]... [--no-document] [--links <links>] [--keys <keys>] [--check-keys] [--plan]"
       self_test: "python scripts/self_improvement/research/studies/study_fetch.py --self-test --work <work>"
     tags: [design]
     lint: none

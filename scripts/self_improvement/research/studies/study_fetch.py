@@ -17,7 +17,7 @@ What the record needs from OpenAlex, arXiv, doi.org or the page is read into it;
 Usage (run the script by its path, with the interpreter named):
   python study_fetch.py <arXiv-ID|DOI|OpenAlex-ID|PMC-ID|pmid:N|URL> --out-dir <research-store>
                         [--field <subject>/<topic>] [--kind study|opinion|documentation] [--name <folder-name>]
-                        [--page <saved-page>]
+                        [--title <title>] [--page <saved-page>]
                         [--add-file <path> ...] [--no-document] [--keys <keys-folder>] [--plan]
   python study_fetch.py --links <links-file> --out-dir <research-store> [--keys <keys-folder>] [--plan]
   python study_fetch.py --check-keys [--keys <keys-folder>]
@@ -37,13 +37,15 @@ Notes for agents driving this script
     (doi.org: entry, entry-dictionary, entry-encyclopedia or standard), or when a web page declares itself
     documentation. Any other type stops the script until --kind names the kind. A stored work keeps its kind; --kind
     with another kind moves its folder to that kind's tree, keeping its field and name.
-  - A web address that is not arXiv, doi.org, OpenAlex or PubMed is a web page. A page that declares itself a dated
-    article (og:type article, or a JSON-LD Article, NewsArticle, BlogPosting, Report or other news article type, with
-    a publication date) is an opinion, and one that declares itself documentation (JSON-LD TechArticle or
-    APIReference) is documentation; any other page needs --kind opinion or --kind documentation after reading it, as
-    does a dated article that is a reference page, such as a fact sheet. A page with a DOI in its own metadata stops
-    the script so the DOI is saved instead. --page <file> reads a page saved earlier instead of fetching it; the
-    address is still the work's address.
+  - A web address that is not arXiv, doi.org, OpenAlex or PubMed is a web page, and so is a page of arXiv, OpenAlex,
+    PubMed, PubMed Central or Europe PMC that names no work, such as NCBI's Bookshelf or arXiv's help; an address
+    shaped like a work's whose ID cannot be read stops the script. A page that declares itself a dated article
+    (og:type article, or a JSON-LD Article, NewsArticle, BlogPosting, Report or other news article type, with a
+    publication date) is an opinion, and one that declares itself documentation (JSON-LD TechArticle or APIReference)
+    is documentation; any other page needs --kind opinion or --kind documentation after reading it, as does a dated
+    article that is a reference page, such as a fact sheet. A page with a DOI in its own metadata stops the script so
+    the DOI is saved instead. --page <file> reads a page saved earlier instead of fetching it; the address is still
+    the work's address.
   - No bot check or empty page is saved. A page, fetched, given with --page or added as an HTML file, stops the script
     when its title is a bot check (a CAPTCHA, "Just a moment", "Checking your browser" and the like) or an error or
     redirect page (an HTTP status, "Page not found", "Redirect notice"), or when it holds under 400 characters of
@@ -79,6 +81,14 @@ Notes for agents driving this script
     every tree. A work already stored is updated in its folder, which keeps its field and name even when OpenAlex's
     field or the title changes later. IDs that point to two folders, or a stored ID that differs from the fetched
     one, stop the script.
+  - Title: the record keeps the title of its first save. On a later save of a scholarly work, the source's current
+    title is compared with it, ignoring case, punctuation, markup and accents, and a difference is printed as a note,
+    never taken on its own: a source's new title can be the right one or carry a publisher's stray footnote mark. Read
+    the work and give --title with its title as published; the record marks it as given and the note stops.
+  - Venue: OpenAlex's primary source, unless that source is a repository and OpenAlex does not type the work as a
+    preprint. Then the journal, conference or book series among the work's other OpenAlex locations is the venue,
+    else, for a work with a PubMed ID, PubMed's abbreviation of its journal (one request to NCBI's E-utilities); a
+    repository with neither stays, as arXiv does for a preprint.
   - Every record is fetched and every file read before anything is written; each file is written beside its final name
     and then replaced. The root, tree, field and work folders must be plain directories, not symlinks or junctions.
   - --add-file copies a local file into the work's folder under its own name, and --add-file-as <name> <path> under a
@@ -163,10 +173,12 @@ Notes for agents driving this script
   times, waiting longer each time. Crossref's public pool allows five requests a second for one record each, one at a time;
   the script sends its Crossref requests one at a time, a quarter second apart, and no contact details. OpenAIRE's
   Graph API states its limit in X-RateLimit-Limit, 7,200 requests an hour without a token when checked on 2026-11-27;
-  the script starts them 0.6 seconds apart.
+  the script starts them 0.6 seconds apart. NCBI's E-utilities allow three requests a second per IP address without
+  a key (https://www.ncbi.nlm.nih.gov/books/NBK25497/) and state it in X-RateLimit-Limit when checked on 2026-12-03;
+  the script asks PubMed only for a venue, at most once a work, half a second apart, and sends no contact details.
 
-This is an original implementation written from arXiv's, OpenAlex's, CORE's, Semantic Scholar's, OpenAIRE's and
-Crossref's public API documentation.
+This is an original implementation written from arXiv's, OpenAlex's, CORE's, Semantic Scholar's, OpenAIRE's,
+Crossref's and NCBI's public API documentation.
 """
 from __future__ import annotations
 
@@ -214,6 +226,8 @@ S2_PAPER = "https://api.semanticscholar.org/graph/v1/paper/DOI:{doi}?fields=open
 S2_BATCH = "https://api.semanticscholar.org/graph/v1/paper/batch?fields=openAccessPdf"
 OPENAIRE_PRODUCTS = "https://api.openaire.eu/graph/v2/researchProducts?pid={pids}&pageSize=50"
 CROSSREF_WORK = "https://api.crossref.org/works/{doi}"
+PUBMED_SUMMARY = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&retmode=json&id={pmid}"
+VENUE_SOURCE_TYPES = ("journal", "conference", "book series")  # OpenAlex source types that name where a work appeared
 PDF_ACCEPT = "application/pdf,*/*;q=0.5"
 JSON_ACCEPT = "application/json"
 OPENALEX_WORK = "https://api.openalex.org/works/{key}"
@@ -246,6 +260,7 @@ OPENALEX_INTERVAL = 0.11  # OpenAlex allows 10 requests a second per IP address;
 OPENAIRE_BATCH = 10  # DOIs per OpenAIRE request in prefetch, comma-separated in one pid; 11 answer HTTP 400
 OPENAIRE_PAGE = BATCH_MAX  # products per OpenAIRE request, the pageSize in OPENAIRE_PRODUCTS
 OPENAIRE_INTERVAL = 0.6  # OpenAIRE's Graph API stated 7,200 requests an hour without a token
+PUBMED_INTERVAL = 0.5  # NCBI's E-utilities: three requests a second per IP address without a key
 DOI_QUERY_RE = re.compile(r'^10\.[^\s"\\]+$')
 ATOM = "{http://www.w3.org/2005/Atom}"
 ARXIV_NS = "{http://arxiv.org/schemas/atom}"
@@ -488,6 +503,11 @@ def _arxiv(text: str) -> Optional[dict]:
     return None
 
 
+# The paths by which arXiv, OpenAlex, PubMed, PubMed Central and Europe PMC address a work; a scholarly host's other
+# pages are web pages.
+WORK_PATH_RE = re.compile(r"^/(?:(?:abs|pdf|html|works|pmc|pubmed|articles?|abstract)(?:/|$)|[Ww]\d|\d)", re.I)
+
+
 def parse_identifier(value: str) -> dict:
     """Read a scholarly ID, bare, prefixed or as a URL, or a web article's address, into {type, value, version}."""
     text = value.strip()
@@ -523,6 +543,11 @@ def parse_identifier(value: str) -> dict:
             if match:
                 return {"type": "pmid", "value": match.group(1), "version": None}
         else:
+            normalize_url(text)
+            return {"type": "web", "value": text, "version": None}
+        if host not in ("doi.org", "dx.doi.org") and not WORK_PATH_RE.match(path):
+            # A page of a scholarly host that names no work, such as NCBI's Bookshelf or arXiv's help, is a web
+            # page; an address shaped like a work's whose ID cannot be read is refused below, as a typo would be.
             normalize_url(text)
             return {"type": "web", "value": text, "version": None}
     match = ARXIV_DOI_RE.match(text)
@@ -767,6 +792,7 @@ _last_s2 = [0.0]
 _last_crossref = [0.0]
 _last_openalex = [0.0]
 _last_openaire = [0.0]
+_last_pubmed = [0.0]
 _keys = {"folder": None, "read": {}}
 _pace_lock, _arxiv_lock, _crossref_lock = threading.Lock(), threading.Lock(), threading.Lock()
 _core_cache, _s2_cache, _openaire_cache = {}, {}, {}  # prefetched answers by lowercase DOI, for this process
@@ -949,6 +975,18 @@ def openalex_get(key: str) -> Optional[bytes]:
     if api_key:
         url += "?api_key=" + urllib.parse.quote(api_key, safe="")
     return http_get(url, "OpenAlex")
+
+
+def pubmed_journal(pmid: str, sleep: Optional[Callable] = None, clock: Optional[Callable] = None) -> str:
+    """PubMed's abbreviation of the journal that published pmid, its esummary "source" (such as "AMIA Annu Symp
+    Proc"), or "" when PubMed has none; requests start PUBMED_INTERVAL seconds apart and carry no contact details."""
+    _reserve(_last_pubmed, PUBMED_INTERVAL, sleep, clock)
+    raw = http_get(PUBMED_SUMMARY.format(pmid=urllib.parse.quote(str(pmid), safe="")), "PubMed")
+    try:
+        found = ((json.loads(raw.decode("utf-8")).get("result") or {}).get(str(pmid)) or {}) if raw else {}
+    except ValueError:
+        found = {}
+    return re.sub(r"\s+", " ", found.get("source") or "").strip() if isinstance(found, dict) else ""
 
 
 def core_get(url: str, sleep: Optional[Callable] = None, clock: Optional[Callable] = None,
@@ -1950,12 +1988,51 @@ def work_title(id_kind: str, fetched: dict) -> str:
             or (fetched["arxiv"] or {}).get("title", ""))
 
 
+def comparable_title(title: str) -> str:
+    """A title's words alone: markup, entities, accents, case and punctuation removed, so two spellings of one title
+    compare equal and a changed word or a trailing footnote mark does not."""
+    text = html.unescape(re.sub(r"<[^>]+>", " ", title or ""))
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return " ".join(re.findall(r"\w+", text.casefold()))
+
+
+def work_venue(work: dict, pmid: Optional[str]) -> str:
+    """Where the work appeared: OpenAlex's primary source, unless that source is a repository and OpenAlex does not type
+    the work as a preprint. Then the journal, conference or book series among its other locations, else, for a work
+    with a PubMed ID, PubMed's abbreviation of its journal; a repository with neither stays."""
+    primary = (work.get("primary_location") or {}).get("source") or {}
+    name = re.sub(r"\s+", " ", primary.get("display_name") or "").strip()
+    if not name or primary.get("type") != "repository" or work.get("type") == "preprint":
+        return name
+    for location in work.get("locations") or []:
+        source = (location or {}).get("source") or {}
+        published = re.sub(r"\s+", " ", source.get("display_name") or "").strip()
+        if source.get("type") in VENUE_SOURCE_TYPES and published:
+            return published
+    if pmid:
+        try:
+            journal = pubmed_journal(pmid)
+        except StudyError as err:
+            print("note: PubMed gave no journal for PMID {0} ({1}); the venue stays {2}.".format(pmid, err, name),
+                  file=sys.stderr)
+            journal = ""
+        if journal:
+            return journal
+    return name
+
+
 def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files: tuple = (), want_document: bool = True,
                plan: bool = False, today: Optional[str] = None, kind: Optional[str] = None,
-               page: Optional[str] = None, name: Optional[str] = None, links: tuple = ()) -> dict:
+               page: Optional[str] = None, name: Optional[str] = None, links: tuple = (),
+               title: Optional[str] = None) -> dict:
     """Fetch one study, opinion or documentation page and save or update its folder; return what was written. links,
-    (label, address) pairs, are tried for the study itself after the platforms find no copy."""
+    (label, address) pairs, are tried for the study itself after the platforms find no copy. title, the work's title
+    as published, replaces the source's and is recorded as given."""
     given_name = name
+    given_title = None if title is None else re.sub(r"\s+", " ", title).strip()
+    if given_title is not None and not comparable_title(given_title):
+        raise StudyError("--title must hold the work's title: {0!r}".format(title))
     today = today or time.strftime("%Y-%m-%d")
     root = Path(out_dir)
     if root.name.lower() in TREES.values():
@@ -2027,7 +2104,7 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
             if os.path.lexists(study_dir):
                 raise StudyError("{0} already exists, so {1} cannot move there.".format(study_dir, existing))
     else:
-        title = work_title(id_kind, fetched)
+        title = given_title or work_title(id_kind, fetched)
         new_kind, basis = classify(kind, title)
         folder, field_name, subfield_name, field_source = resolve_field(field, fetched["openalex"], web=bool(web))
         site = site_words(web.get("site") or "", fetched["address"]) if web else None
@@ -2036,6 +2113,15 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
         record = {"id": folder_id, "title": title, "field": folder, "field_name": field_name,
                   "subfield_name": subfield_name, "field_source": field_source, "ids": ids, "files": []}
     record["folder_name"], record["name_basis"] = folder_name, name_basis
+    # The record keeps its first title; a scholarly source's different current title is reported, never taken, and
+    # --title records the title as published.
+    title_current = ""
+    if given_title is not None:
+        record["title"], record["title_basis"] = given_title, "given"
+    elif existing is not None and not web and record.get("title_basis") != "given":
+        source_title = work_title(id_kind, fetched)
+        if source_title and comparable_title(source_title) != comparable_title(record.get("title", "")):
+            title_current = source_title
     current_dir = existing if existing is not None else study_dir
     record["kind"], record["kind_basis"] = new_kind, basis
     openalex = fetched["openalex"] or {}
@@ -2058,7 +2144,7 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
                    or csl_authors(csl) or record.get("authors", []),
         "published": (page_meta.get("published") or arxiv_meta.get("published") or openalex.get("publication_date")
                       or csl_date(csl) or record.get("published", "")),
-        "venue": (page_meta.get("site") or ((openalex.get("primary_location") or {}).get("source") or {}).get("display_name")
+        "venue": (page_meta.get("site") or work_venue(openalex, record["ids"].get("pmid"))
                   or csl_text(csl.get("container-title")) or record.get("venue", "")),
         "type": page_type or openalex.get("type") or csl.get("type") or record.get("type", ""),
         "license": ((openalex.get("primary_location") or {}).get("license")
@@ -2178,7 +2264,7 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
                                  (summary_path.name, render_summary(record, today, body).encode("utf-8"), "")]
     result = {"directory": study_dir, "existing": existing is not None, "moved_from": moved_from, "id": folder_id,
               "field": record["field"], "kind": new_kind, "files": [name for name, _, _ in outputs],
-              "skipped": skipped, "record": record, "tried": tried, "renamed": renames}
+              "skipped": skipped, "record": record, "tried": tried, "renamed": renames, "title_current": title_current}
     if plan:
         return result
 
@@ -2287,6 +2373,8 @@ def main(argv=None) -> int:
     parser.add_argument("--name", help="the work's folder name, 1 to {0} words joined by -, when its title gives none "
                                        "that fits or that is free; on a stored work, renames its folder".format(
                                            NAME_MAX_WORDS))
+    parser.add_argument("--title", help="the work's title as published, after reading the work, when the source's "
+                                        "title is wrong; recorded as given, and on a stored work it replaces the title")
     parser.add_argument("--page", help="a web article's page saved earlier, read instead of fetching the address")
     parser.add_argument("--add-file", action="append", default=[], help="local file to copy into the work's folder")
     parser.add_argument("--add-file-as", nargs=2, action="append", default=[], metavar=("NAME", "PATH"),
@@ -2324,7 +2412,7 @@ def main(argv=None) -> int:
         return 1 if any(r.startswith("FAIL") for _, r in results) else 0
     if args.links is not None:
         others = [flag for flag, used in (("a work's ID", args.study), ("--field", args.field), ("--kind", args.kind),
-                                          ("--name", args.name), ("--page", args.page),
+                                          ("--name", args.name), ("--title", args.title), ("--page", args.page),
                                           ("--add-file", args.add_file or args.add_file_as),
                                           ("--no-document", args.no_document)) if used]
         if others or args.out_dir is None:
@@ -2342,6 +2430,10 @@ def main(argv=None) -> int:
             print("error: {0}".format(err), file=sys.stderr)
             return 1
         for value, result, why in results:
+            if not why and result.get("title_current"):
+                print("{0}: note: the source's title is now {1!r}; the record keeps {2!r}. Read the work and give "
+                      "--title with its title as published.".format(value, result["title_current"],
+                                                                     result["record"].get("title", "")), file=sys.stderr)
             if why:
                 print("{0}: error: {1}".format(value, why), file=sys.stderr)
             elif result["record"].get("document"):
@@ -2370,7 +2462,7 @@ def main(argv=None) -> int:
         use_keys(project_keys(args.keys))
         added = tuple(args.add_file) + tuple((name, path) for name, path in args.add_file_as)
         result = save_study(args.study, args.out_dir, args.field, added, not args.no_document, args.plan,
-                            kind=args.kind, page=args.page, name=args.name)
+                            kind=args.kind, page=args.page, name=args.name, title=args.title)
     except StudyError as err:
         print("error: {0}".format(err), file=sys.stderr)
         return 1
@@ -2383,6 +2475,9 @@ def main(argv=None) -> int:
         print("  - {0}".format(name), file=sys.stderr)
     for name in result["skipped"]:
         print("  = {0} (same bytes already there)".format(name), file=sys.stderr)
+    if result["title_current"]:
+        print("  note: the source's title is now {0!r}; the record keeps {1!r}. Read the work and give --title with its "
+              "title as published.".format(result["title_current"], result["record"].get("title", "")), file=sys.stderr)
     if result["record"].get("document"):
         print("  the study itself: {0}".format(result["record"]["document"]), file=sys.stderr)
     elif "document" in result["record"]:
@@ -2492,6 +2587,7 @@ def run_self_test(work: Path) -> int:
 
     def run(patch, func):
         _last_arxiv[0] = _last_core[0] = _last_s2[0] = _last_crossref[0] = _last_openalex[0] = _last_openaire[0] = 0.0
+        _last_pubmed[0] = 0.0
         _last_arxiv_page[0], _arxiv_refused[0] = 0.0, ""
         _arxiv_cache.clear()
         _core_cache.clear()
@@ -2531,6 +2627,19 @@ def run_self_test(work: Path) -> int:
                 and raises(lambda: parse_identifier("ftp://example.test/paper"), "Could not read")
                 and raises(lambda: parse_identifier("https://example.test:99999/x"), "Not a web address")
                 and raises(lambda: parse_identifier("not an id"), "Could not read"))
+
+    @check("scholarly_host_pages", "a scholarly host's page that names no work is a web page; a work's address "
+                                   "without a readable ID is refused")
+    def _():
+        pages = ["https://www.ncbi.nlm.nih.gov/books/NBK25497/", "https://arxiv.org/help/api/user-manual",
+                 "https://pubmed.ncbi.nlm.nih.gov/help/", "https://europepmc.org/RestfulWebService"]
+        works = ["https://arxiv.org/abs/not-an-id", "https://www.ncbi.nlm.nih.gov/pmc/articles/12345/",
+                 "https://pmc.ncbi.nlm.nih.gov/articles/", "https://openalex.org/works/X1",
+                 "https://europepmc.org/article/MED/35308941", "https://doi.org/not-a-doi",
+                 "https://pubmed.ncbi.nlm.nih.gov/3530894l/", "https://www.ncbi.nlm.nih.gov/pubmed/35308941"]
+        return (all(parse_identifier(v) == {"type": "web", "value": v, "version": None} for v in pages)
+                and all(raises(lambda v=v: parse_identifier(v), "Could not read") for v in works)
+                and parse_identifier("https://pmc.ncbi.nlm.nih.gov/articles/PMC8861750/")["type"] == "pmcid")
 
     @check("folder_id", "DOI first, then arXiv, then OpenAlex; old-style arXiv and long DOIs stay stable")
     def _():
@@ -2876,6 +2985,78 @@ def run_self_test(work: Path) -> int:
                 / "readability-app-descriptions"
                 and ids["pmcid"] == "PMC8861750" and ids["pmid"] == "35308941" and second["existing"]
                 and second["directory"] == first["directory"])
+
+    @check("repository_venue", "a repository is the venue only for a preprint or with nothing better: the journal among "
+                               "the work's other locations, else PubMed's abbreviation, replaces it; a refusal keeps it")
+    def _():
+        root = temporary / "venue"
+        topic = work_doi["primary_topic"]
+        central = {"display_name": "Central Archive", "type": "repository"}
+        pubmed_url = PUBMED_SUMMARY.format(pmid="31000001")
+        answer = json.dumps({"result": {"uids": ["31000001"],
+                                        "31000001": {"source": "Proc Annu Symp Test"}}}).encode("utf-8")
+
+        def work(number: int, title: str, kind: str, primary: dict, others: tuple = (), pmid: bool = True) -> dict:
+            ids = {"pmid": "https://pubmed.ncbi.nlm.nih.gov/3100000{0}".format(number)} if pmid else {}
+            return {"id": "https://openalex.org/W90000000{0}".format(number), "doi": None, "display_name": title,
+                    "type": kind, "ids": ids, "primary_topic": topic, "primary_location": {"source": primary},
+                    "locations": [{"source": primary}] + [{"source": s} for s in others]}
+
+        def venue(number: int, item: dict, served: Optional[dict] = None) -> tuple:
+            calls = []
+            result = run(network({"W90000000{0}".format(number): item}, calls=calls, served=served),
+                         lambda: save_study("W90000000{0}".format(number), root, want_document=False))
+            return result["record"]["venue"], "PubMed" in calls
+
+        from_pubmed = venue(1, work(1, "Readable Symposium Paper", "article", central), {pubmed_url: answer})
+        from_location = venue(2, work(2, "Located Proceedings Paper", "article", central,
+                                      ({"display_name": None, "type": None},
+                                       {"display_name": "Proceedings of Testing", "type": "conference"})))
+        preprint = venue(3, work(3, "Early Preprint Draft", "preprint", {"display_name": "arXiv", "type": "repository"}))
+        journal = venue(4, work(4, "Plain Journal Article", "article", {"display_name": "Journal of Tests",
+                                                                        "type": "journal"}))
+        alone = venue(5, work(5, "Lone Thesis Copy", "dissertation", central, pmid=False))
+        refusing_work = work(6, "Refused Lookup Paper", "article", central)
+
+        def refusing(url: str, label: str, accept: Optional[str] = None, **_):
+            if label == "PubMed":
+                raise Refused("PubMed request failed (HTTP 503).", 503)
+            return json.dumps(refusing_work).encode("utf-8") if url.endswith("W900000006") else None
+        kept = run(mock.patch.object(module, "http_get", side_effect=refusing),
+                   lambda: save_study("W900000006", root, want_document=False))["record"]["venue"]
+        return (from_pubmed == ("Proc Annu Symp Test", True)
+                and from_location == ("Proceedings of Testing", False)
+                and preprint == ("arXiv", False) and journal == ("Journal of Tests", False)
+                and alone == ("Central Archive", False) and kept == "Central Archive")
+
+    @check("title_compared", "a stored title stays; a source's different title is reported, the same words spelled "
+                             "otherwise are not, and --title records the title as published")
+    def _():
+        root = temporary / "titles"
+        key, doi = "doi:10.1509/jmr.13.0350", "10.1509/jmr.13.0350"
+
+        def save(display_name: str, title: Optional[str] = None) -> dict:
+            return run(network({key: dict(work_doi, display_name=display_name)}),
+                       lambda: save_study(doi, root, want_document=False, title=title))
+
+        first = save("Valuable Virality")
+        same = save("<i>valuable</i> VIRALITY.")
+        changed = save("Valuable Virality1")
+        given = save("Valuable Virality1", title="Valuable Virality: What Makes Content Shared")
+        after = save("Valuable Virality1")
+        summary = (given["directory"] / "SUMMARY_10.1509_jmr.13.0350.md").read_text(encoding="utf-8")
+        fresh_work = dict(work_doi, id="https://openalex.org/W5000000005", doi="https://doi.org/10.1000/fresh.1",
+                          display_name="Fresh Findings1")
+        fresh = run(network({"doi:10.1000/fresh.1": fresh_work}),
+                    lambda: save_study("10.1000/fresh.1", root, want_document=False, title="Fresh Findings"))
+        return (first["title_current"] == "" and same["title_current"] == ""
+                and changed["title_current"] == "Valuable Virality1" and changed["record"]["title"] == "Valuable Virality"
+                and given["record"]["title"] == "Valuable Virality: What Makes Content Shared"
+                and given["record"]["title_basis"] == "given" and given["title_current"] == ""
+                and after["title_current"] == "" and after["record"]["title"] == given["record"]["title"]
+                and 'title: "Valuable Virality: What Makes Content Shared"' in summary
+                and fresh["record"]["title"] == "Fresh Findings" and fresh["directory"].name == "fresh-findings"
+                and raises(lambda: save("Valuable Virality", title=" -- "), "--title must hold"))
 
     @check("lookup_reuse", "a stored study is found by another of its IDs and never moves")
     def _():
