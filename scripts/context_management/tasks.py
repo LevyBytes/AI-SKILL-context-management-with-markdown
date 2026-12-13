@@ -499,10 +499,19 @@ class TaskList:
                     entry = json.loads(line)
                     have.add((entry.get("field"), json.dumps(entry.get("value"), sort_keys=True)))
         stamp = now()
+        cut = False   # a last row a call that stopped cut short: the next rows start on a line of their own
+        if path.exists() and path.stat().st_size:
+            with path.open("rb") as tail:
+                tail.seek(-1, os.SEEK_END)
+                cut = tail.read(1) != b"\n"
         with path.open("a", encoding="utf-8", newline="\n") as handle:
+            if cut:
+                handle.write("\n")
             for field, value in moved:
-                if field in LOG_FIELDS or (field, json.dumps(value, sort_keys=True)) not in have:
+                key = (field, json.dumps(value, sort_keys=True))
+                if field in LOG_FIELDS or key not in have:
                     handle.write(json.dumps({"field": field, "moved": stamp, "value": value}, ensure_ascii=False) + "\n")
+                    have.add(key)   # a list value repeated in this call is written once
 
     def claim_status(self, item):
         claim = item.get("claim") or {}
@@ -1071,6 +1080,28 @@ def self_test(work: Path) -> int:
                     and side.run({"action": "show", "id": trimmed})["task"]["pending"] == ["one"], "reply": reply})
     results.append({"case": "trimmed_list_still_valid", "passed": not side.run({"action": "check"})["problems"],
                     "reply": side.run({"action": "check"})})
+    # A row cut short by a call that stopped leaves every later row whole and readable.
+    with side.overflow_file(trimmed).open("ab") as handle:
+        handle.write(b'{"field": "progress", "moved": "x", "va')
+    side.run({"action": "step", "id": trimmed, **t, "text": "after a cut row", "next": "n", "files": None,
+              "pending": None, "questions": None})
+    rows = side.overflow_file(trimmed).read_text(encoding="utf-8").splitlines()
+    unreadable = []
+    for row in rows:
+        try:
+            json.loads(row)
+        except ValueError:
+            unreadable.append(row)
+    results.append({"case": "cut_overflow_row_leaves_later_rows_whole", "passed":
+                    unreadable == ['{"field": "progress", "moved": "x", "va'], "reply": unreadable})
+    # A list value repeated within one call is written once, as it is across calls.
+    for repeats in (["R", "R"], ["R"]):
+        side.run({"action": "step", "id": trimmed, **t, "text": "repeats", "next": "n", "files": None,
+                  "pending": many[:12] + repeats, "questions": None})
+    written = [json.loads(row) for row in side.overflow_file(trimmed).read_text(encoding="utf-8").splitlines()
+               if row.startswith('{"field": "pending"') and row.endswith("}")]
+    results.append({"case": "list_value_repeated_in_one_call_written_once", "passed":
+                    [row["value"] for row in written].count("R") == 1, "reply": [row["value"] for row in written]})
     wide = [f"docs/file_{k}.md" for k in range(FILES_SHOWN + 5)]
     reply = side.run({"action": "step", "id": trimmed, **t, "text": "many files", "next": "n", "files": wide,
                       "pending": None, "questions": None})

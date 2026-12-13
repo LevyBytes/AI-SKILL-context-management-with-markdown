@@ -622,7 +622,7 @@ class Workspace:
         """Stage every changed document beside its target, then swap them all in. No document is written past its
         limit. A failure while staging leaves every document as it was, and a failed swap puts back the documents
         already swapped, from their bytes as this call read them. A process stopped between two swaps can leave a
-        change across documents, such as a move, half made: the lint then reports the entry twice or not at all."""
+        move with its entry in both documents, which the lint reports as duplicate_id."""
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         changed = [doc for doc in self.cache.values() if doc.changed]
         for doc in changed:
@@ -637,9 +637,10 @@ class Workspace:
                     raise Refusal("document_text", f"{doc.name} would hold a carriage return or an em dash",
                                   fix="repair the document by hand; see the manual")
                 original = doc.path.read_bytes() if doc.path.exists() else None
+                before = entry_count(Doc(doc.path, original.decode("utf-8").splitlines())) if original else 0
                 # A short name of its own, so a long document name never makes the temporary name too long.
                 handle, name = tempfile.mkstemp(prefix=".w", suffix=".tmp", dir=doc.path.parent)
-                staged.append((Path(name), doc.path, original))
+                staged.append((Path(name), doc.path, original, entry_count(doc) - before))
                 with os.fdopen(handle, "wb") as out:
                     out.write(text.encode("utf-8"))
                     out.flush()
@@ -647,17 +648,20 @@ class Workspace:
                 # An existing document keeps its mode; a new one gets the mode the caller's umask gives a new file.
                 os.chmod(name, doc.path.stat().st_mode & 0o7777 if original is not None else new_file_mode())
         except BaseException:
-            for temporary, _, _ in staged:
+            for temporary, *_ in staged:
                 with contextlib.suppress(OSError):
                     temporary.unlink()
             raise
+        # The documents that gain entries go first: a process stopped during a move leaves the entry in both
+        # documents, which the lint reports as duplicate_id, never in neither.
+        staged.sort(key=lambda item: -item[3])
         swapped = []
         try:
-            for temporary, target, original in staged:
+            for temporary, target, original, _ in staged:
                 os.replace(temporary, target)
                 swapped.append((target, original))
         except BaseException:
-            for temporary, _, _ in staged:
+            for temporary, *_ in staged:
                 with contextlib.suppress(OSError):
                     temporary.unlink()
             for target, original in reversed(swapped):
@@ -738,10 +742,9 @@ def require(call: dict[str, Any], required: tuple[str, ...], optional: tuple[str
 def full(lines: list[str]) -> bool:
     """Whether a document of these lines passes its line limit or its size limit as finish_document writes it: a copy
     is finished, with its hash, last_modified and refreshed count, and measured. A document of exactly the limit fits."""
-    if lines[:1] == ["---"] and frontmatter_end(lines):
-        probe = Doc(Path(PROBE_NAME), list(lines))
-        finish_document(probe, PROBE_STAMP)
-        lines = probe.lines
+    probe = Doc(Path(PROBE_NAME), list(lines))   # without frontmatter, finish_document adds it
+    finish_document(probe, PROBE_STAMP)
+    lines = probe.lines
     return len(lines) > MAX_LINES or sum(len(line) + 1 for line in lines) > MAX_CHARS
 
 
@@ -1885,6 +1888,29 @@ def self_test(work: Path) -> int:
             checks.assertEqual({name: (docs / name).read_bytes() for name in names}, before)
             checks.assertEqual(sorted(path.name for path in docs.glob(".[wb]*.tmp")), [])
             results.append("a failed swap puts back what it swapped")
+            # A move swaps in the document that gains the entry first, so a stop between the two swaps leaves the
+            # entry in both documents, never in neither.
+            moving = Workspace(home, docs)
+            source = next(doc for doc in tool_documents(moving)
+                          if any(is_entry(doc.lines[i]) for i in section_items(doc, "## Entries")))
+            gaining = next(doc for doc in tool_documents(moving) if doc.name > source.name)   # swapped later by name
+            moved_line = source.lines.pop(next(i for i in section_items(source, "## Entries") if is_entry(source.lines[i])))
+            append_item(gaining, "## Entries", moved_line)
+            source.changed = gaining.changed = True
+            order = []
+
+            def first_swap_stops(source_path, target):
+                order.append(Path(target).name)
+                raise OSError("stopped")
+            os.replace = first_swap_stops
+            try:
+                with checks.assertRaises(OSError):
+                    moving.write()
+            finally:
+                os.replace = real_replace
+            checks.assertEqual(order, [gaining.name])
+            checks.assertEqual(sorted(path.name for path in docs.glob(".w*.tmp")), [])
+            results.append("a move swaps in the document that gains the entry first")
             # The temporary name is short whatever the document's, and a new document honors the caller's umask.
             created = []
             real_mkstemp = tempfile.mkstemp
@@ -1988,11 +2014,14 @@ def self_test(work: Path) -> int:
             checks.assertIn("Open when working on flat and an agent finds any structural",
                             (docs / "BLOCKERS.md").read_text(encoding="utf-8"))
             MAX_LINES = saved[0]
+            # A document without frontmatter is measured as written, frontmatter added.
+            checks.assertTrue(globals()["full"](["# Title"] * (MAX_LINES - 2)))   # `full` here is a reply
+            checks.assertFalse(globals()["full"](["# Title"] * 10))
             results.append("full document refusal")
 
             # The size limit counts characters, so a document of long lines is full well under the line limit.
             long_line, over_limit = "x" * 999, globals()["full"]   # this test has a local named full
-            checks.assertFalse(over_limit([long_line] * (MAX_CHARS // 1000)))
+            checks.assertFalse(over_limit([long_line] * (MAX_CHARS // 1000 - 1)))   # room for the frontmatter
             checks.assertTrue(over_limit([long_line] * (MAX_CHARS // 1000 + 1)))
             checks.assertLess(MAX_CHARS // 1000 + 1, MAX_LINES)
             # The size is measured as the document is written: a finished document of exactly MAX_CHARS fits, and one

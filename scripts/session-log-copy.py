@@ -599,9 +599,13 @@ def run_self_test(work: Path) -> int:
             partial.write_bytes(paginated[: paginated.index(b"\n") + 7])  # stopped partway through a record
             assert call_log(halted) == 0, quiet
             assert target.read_bytes() == paginated and not partial.exists()
-            os.link(target, partial)  # stopped after naming the new copy, before removing its temporary name
-            assert call_log(halted) == 0, quiet
-            assert not partial.exists() and target.read_bytes() == paginated
+            try:
+                os.link(target, partial)  # stopped after naming the new copy, before removing its temporary name
+            except OSError:
+                pass   # a volume without hard links: only this leftover case is left out
+            else:
+                assert call_log(halted) == 0, quiet
+                assert not partial.exists() and target.read_bytes() == paginated
             assert first.read_bytes() == legacy and first.stat().st_mtime_ns == stamp
             assert family(halted) == {first.name, target.name}
             return "an interrupted recovery leaves no new copy, and running again finishes it with the earlier copy intact and no third copy"

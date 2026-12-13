@@ -327,6 +327,13 @@ def publish(texts: dict) -> None:
     targets = {}
     for path, text in texts.items():
         targets.setdefault(path.resolve(), text)
+    # Only this project's routers are written: a router that links anywhere else is refused before any write.
+    allowed = {os.path.normcase(str(path.parent.resolve() / name)) for path in texts for name in ROUTERS}
+    outside = [str(path) for path in targets if os.path.normcase(str(path)) not in allowed]
+    if outside:
+        raise Refusal("router_link", f"a router leads to {outside[0]}, which is not this project's "
+                      f"{' or '.join(ROUTERS)}", "make the router a file, or a link to the other router, then send "
+                      "the call again")
     done = []
     try:
         for path, text in targets.items():
@@ -640,6 +647,29 @@ def self_test(work: Path) -> int:
                                 "trigger": "Open when alpha."})
         expect("linked_router_stays_linked", added["ok"] and (linked / "CLAUDE.md").is_symlink()
                and (linked / "AGENTS.md").read_text(encoding="utf-8").count("- alpha rules") == 1, added)
+    # Nothing but this project's routers is written: a target that is not a router is refused before any write.
+    outside_file = work / "outside_router.md"
+    outside_file.write_text("keep me", encoding="utf-8")
+    before_pair = (pair / "CLAUDE.md").read_bytes()
+    try:
+        publish({pair / "CLAUDE.md": "replaced", outside_file: "replaced"})
+        escaped = "written"
+    except Refusal as refusal:
+        escaped = refusal.error
+    expect("non_router_target_refused", escaped == "router_link" and outside_file.read_text(encoding="utf-8") == "keep me"
+           and (pair / "CLAUDE.md").read_bytes() == before_pair, escaped)
+    if can_link:
+        # A router that links outside the project is refused, and the file it links to keeps its text.
+        escaping = work / "escaping"
+        escaping.mkdir()
+        (escaping / "AGENTS.md").write_text(router, encoding="utf-8", newline="\n")
+        os.symlink(outside_file, escaping / "CLAUDE.md")
+        linked_out = answer(escaping, {"action": "add", "name": "alpha", "source": str(repo / "AGENTS.md"),
+                                       "trigger": "Open when alpha."})
+        expect("router_linking_outside_refused", linked_out.get("error") == "router_link"
+               and outside_file.read_text(encoding="utf-8") == "keep me", linked_out)
+    else:
+        skipped.append({"case": "router_linking_outside_refused", "why": "no symbolic links here"})
     # Two adds at once both land: each call holds the lock from its read to its write.
     import threading
     both = work / "both"
