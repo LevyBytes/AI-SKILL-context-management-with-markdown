@@ -201,9 +201,14 @@ def command_tokens(text: str) -> list:
     lexer.whitespace_split = True
     lexer.commenters = ""   # a # inside an argument, such as a fragment or a format string, is not a comment
     try:
-        return list(lexer)
+        tokens = list(lexer)
     except ValueError:
-        return text.split()
+        tokens = text.split()
+    # As in a shell, an unquoted word that starts with # opens a comment, which runs to the end of the command.
+    for index, token in enumerate(tokens):
+        if token.startswith("#"):
+            return tokens[:index]
+    return tokens
 
 
 def ignored_folders(root: Path) -> set:
@@ -391,6 +396,7 @@ def self_test(work: Path) -> int:
         "```bash",
         "$ python src/old_tool.py --check",
         "python src/app.py",
+        "python src/app.py # retired: src/comment_only.py",
         "```",
         "```json",
         "{\"path\": \"src/never.py\"}",

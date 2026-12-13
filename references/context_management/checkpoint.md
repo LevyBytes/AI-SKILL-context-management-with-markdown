@@ -41,7 +41,7 @@ python context/scripts/checkpoint.py --schema
 | `resolve` | The entry `id` leaves the checkpoint, with a `reason` | No entry has that id |
 | `show`, `check` | Nothing. `check` fails on a hand edit, a file over its budget, or two entries where one is allowed. | |
 
-`add`, `supersede` and `resolve` name the caller with `harness` and `session`, as `tasks.py` calls do; `session` may be null in the harness's own shell. When a task in progress names the file as its checkpoint, only the session holding that task may change it, and any other session's call is refused with `not_claimed`. Any session may send `show` and `check`.
+`add`, `supersede` and `resolve` name the caller with `harness` and `session`, as `tasks.py` calls do; `session` may be null in the harness's own shell. When a task in progress names the file as its checkpoint, only the session holding that task may change it, and any other session's call is refused with `not_claimed`. Any session may send `show` and `check`. A name that reaches the same file, through a link or a second hard link, counts as the same checkpoint each time a task starts or unblocks, a call writes, or the hooks send it; the hooks send a checkpoint that two sessions' tasks reach to neither, and say which task shares it.
 
 ```json
 {"action": "create", "file": "work/202601010900_changelog/checkpoint.md"}

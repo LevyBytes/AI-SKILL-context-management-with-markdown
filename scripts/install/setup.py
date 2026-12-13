@@ -59,6 +59,7 @@ SKILL_ROOT = Path(__file__).resolve().parents[2]
 VARIABLES = ("DEVROOT", "DEVSKILLS", "DEVTOOLS")
 VENV = ("Python", "venvs", "cm")
 TOOLS_VENV_FILE = ("cm-setup", "tools-venv.txt")   # under DEVTOOLS: an existing venv the owner chose for the tools
+PYTHON_PROBE = "import sys; print(*sys.version_info[:2])"   # prints an interpreter's major and minor version
 VSCODE_API = "https://update.code.visualstudio.com/api/update"
 CLAUDE_BASE = "https://downloads.claude.ai/claude-code-releases"
 GITHUB_LATEST = "https://api.github.com/repos/{}/releases/latest"
@@ -249,6 +250,7 @@ class Session:
         self.project_dry_run = ""
         self.hooks_installed = False
         self.free: Callable[[Path], tuple[int, int] | None] = free_mb
+        self.probed: dict[Path, str | None] = {}   # tools_python_problem's answer for each venv it ran
 
     # The answer given, else the suggested one, so --detect and the plan can describe later questions.
     def value(self, qid: str) -> Any:
@@ -271,15 +273,37 @@ class Session:
         return venv / ("Scripts/python.exe" if self.m.windows else "bin/python")
 
     def saved_venv(self) -> Path:
-        """The tools' venv: the existing one the owner chose, saved in DEVTOOLS/cm-setup/tools-venv.txt, while it
-        still has its interpreter; else DEVTOOLS/Python/venvs/cm."""
+        """The tools' venv: the existing one the owner chose, saved in DEVTOOLS/cm-setup/tools-venv.txt, while its
+        interpreter still runs Python 3.12 or newer; else DEVTOOLS/Python/venvs/cm, and the question is asked again."""
         try:
             folder = Path(self.tools_dir().joinpath(*TOOLS_VENV_FILE).read_text(encoding="utf-8").strip())
         except OSError:
             folder = None
-        if folder and folder.is_absolute() and self.interpreter(folder).is_file():
+        if folder and folder.is_absolute() and not self.tools_python_problem(folder):
             return folder
         return self.tools_dir().joinpath(*VENV)
+
+    def tools_python_problem(self, venv: Path) -> str | None:
+        """Why a venv cannot run the context tools, or None when its interpreter runs Python 3.12 or newer. Each
+        venv's interpreter is run once a session."""
+        if venv not in self.probed:
+            python = self.interpreter(venv)
+            if not python.is_file():
+                self.probed[venv] = f"{venv} has no {python.relative_to(venv)}"
+            else:
+                try:
+                    done = self.runner.run([str(python), "-c", PYTHON_PROBE])
+                    parts = (done.stdout or "").split() if done.returncode == 0 else []
+                except OSError as error:
+                    parts, done = [], subprocess.CompletedProcess([], 1, "", str(error))
+                if len(parts) != 2 or not all(part.isascii() and part.isdigit() for part in parts):
+                    self.probed[venv] = (f"{python} does not run: "
+                                         f"{((done.stderr or done.stdout) or '').strip()[-200:] or 'no version printed'}")
+                elif (int(parts[0]), int(parts[1])) < (3, 12):
+                    self.probed[venv] = f"{python} is Python {parts[0]}.{parts[1]}; the context tools need 3.12 or newer"
+                else:
+                    self.probed[venv] = None
+        return self.probed[venv]
 
     def tools_venv(self) -> Path:
         chosen = self.answers.get("tools_venv")
@@ -580,6 +604,9 @@ def check_answer(s: Session, q: Question, raw: Any) -> Any:
         path = absolute(text, q.id)
         if not (path / "pyvenv.cfg").is_file():
             raise SetupStop(f"{q.id}: {path} holds no pyvenv.cfg, so it is no venv; give a venv's folder, or n")
+        problem = s.tools_python_problem(path) if q.id == "tools_venv" else None
+        if problem:
+            raise SetupStop(f"{q.id}: {problem}; give another venv's folder, or n")
         return str(path)
     raise ValueError(q.kind)
 
@@ -1042,8 +1069,9 @@ def write_variables(s: Session, values: dict[str, str]) -> str:
 
 
 def save_tools_venv(s: Session, venv: Path) -> str:
-    if not s.interpreter(venv).is_file():
-        raise StepFailed(f"{venv} has no {s.interpreter(venv).relative_to(venv)}, so it cannot run the tools")
+    problem = s.tools_python_problem(venv)
+    if problem:
+        raise StepFailed(f"{problem}, so it cannot run the tools; nothing was saved")
     saved = s.tools_dir().joinpath(*TOOLS_VENV_FILE)
     saved.parent.mkdir(parents=True, exist_ok=True)
     saved.write_text(f"{venv}\n", encoding="utf-8", newline="\n")
@@ -1614,6 +1642,11 @@ class FakeRunner(Runner):
             return subprocess.CompletedProcess(command, 0, "installed", "")
         if "--install-extension" in command or command[0] in ("sudo", "apt-get"):
             return subprocess.CompletedProcess(command, 0, "ok", "")
+        if command[1:] == ["-c", PYTHON_PROBE] and Path(command[0]).is_file():
+            # A fixture interpreter is a text file naming the version it stands for.
+            fixture = re.fullmatch(r"fixture python (\d+ \d+)\s*", Path(command[0]).read_text(errors="replace"))
+            if fixture:
+                return subprocess.CompletedProcess(command, 0, fixture.group(1) + "\n", "")
         return super().run(command, env=env, console=False, cwd=cwd)
 
 
@@ -2076,17 +2109,23 @@ def self_test(work: Path) -> int:
     # The tools' venv: asked on Linux while none exists; an existing one is saved, used, and not asked for again.
     lm = machine("tools_venv", env={"DEVROOT": str(work / "tv" / "dev"), "DEVSKILLS": str(work / "tv" / "skills"),
                                     "DEVTOOLS": str(work / "tv" / "tools")})
-    own = work / "tv" / "own-venv"
-    (own / "bin").mkdir(parents=True, exist_ok=True)
-    (own / "pyvenv.cfg").write_text("home = fixture\n", encoding="utf-8")
-    (own / "bin" / "python").write_text("", encoding="utf-8")
+    tv = FakeRunner(lm.home)   # answers the version probe for the fixture interpreters below
+
+    def fixture_venv(name: str, version: str) -> Path:
+        folder = work / "tv" / name
+        (folder / "bin").mkdir(parents=True, exist_ok=True)
+        (folder / "pyvenv.cfg").write_text("home = fixture\n", encoding="utf-8")
+        (folder / "bin" / "python").write_text(f"fixture python {version}\n", encoding="utf-8")
+        return folder
+
+    own = fixture_venv("own-venv", "3 12")
     question = QUESTIONS_BY_ID["tools_venv"]
-    asked = question.applies(Session(lm))
-    chosen_s = Session(lm, {"tools_venv": check_answer(Session(lm), question, str(own))})
+    asked = question.applies(Session(lm, runner=tv))
+    chosen_s = Session(lm, {"tools_venv": check_answer(Session(lm, runner=tv), question, str(own))}, runner=tv)
     titles = [step.title for step in build_plan(chosen_s)]
-    default_titles = [step.title for step in build_plan(Session(lm, {"tools_venv": "n"}))]
+    default_titles = [step.title for step in build_plan(Session(lm, {"tools_venv": "n"}, runner=tv))]
     saved = save_tools_venv(chosen_s, own)
-    later = Session(lm)
+    later = Session(lm, runner=tv)
     expect("tools_venv_asked_and_saved",
            asked and chosen_s.venv_python() == own / "bin" / "python"
            and any(title.startswith(f"Run the context tools with the venv {own}") for title in titles)
@@ -2096,9 +2135,30 @@ def self_test(work: Path) -> int:
            and "the tools run with" in saved and later.venv_python() == own / "bin" / "python"
            and not question.applies(later)
            and project_manifest(Session(lm, {**venv_answers, "project_folder": str(work / "tv" / "dev" / "P"),
-                                             "project_venv": "n", "project_venv_create": "n"}))["workspace"]
+                                             "project_venv": "n", "project_venv_create": "n"}, runner=tv))["workspace"]
            ["python_venv"] == {"path": str(own), "create": False},
            f"{asked}, {titles}, {default_titles}, {later.venv_python()}")
+
+    # A venv of Python older than 3.12 is refused as an answer and is never saved; a saved one that became older, or
+    # stopped running, is no longer used, so the question comes back.
+    old = fixture_venv("old-venv", "3 11")
+    try:
+        check_answer(Session(lm, runner=tv), question, str(old))
+        answer_refused = ""
+    except SetupStop as stop:
+        answer_refused = str(stop)
+    try:
+        save_tools_venv(Session(lm, {"tools_venv": str(old)}, runner=tv), old)
+        save_refused = ""
+    except StepFailed as failed:
+        save_refused = str(failed)
+    kept_choice = Session(lm, runner=tv).tools_dir().joinpath(*TOOLS_VENV_FILE).read_text(encoding="utf-8")
+    (own / "bin" / "python").write_text("fixture python 3 11\n", encoding="utf-8")
+    aged = Session(lm, runner=tv)
+    expect("tools_venv_needs_python_3_12",
+           "Python 3.11" in answer_refused and "Python 3.11" in save_refused and kept_choice.strip() == str(own)
+           and aged.tools_venv() != own and question.applies(aged),
+           f"{answer_refused!r}, {save_refused!r}, {kept_choice!r}, {aged.tools_venv()}")
 
     failed = [name for name, ok, _ in results if not ok]
     print(f"SUMMARY passed={len(results) - len(failed)} failed={len(failed)} skipped={len(skipped)} not-run=0")

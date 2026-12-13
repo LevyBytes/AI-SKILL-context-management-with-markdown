@@ -275,13 +275,22 @@ def publish(root: Path, texts: dict) -> None:
     staged.write_text(json.dumps({str(path): text for path, text in targets.items()}, ensure_ascii=False),
                       encoding="utf-8")
     os.replace(staged, journal)
-    finish(journal)
+    finish(journal, root)
 
 
-def finish(journal: Path) -> list:
-    """Replace every router PENDING names whose text differs, then remove PENDING; returns the routers replaced."""
+def finish(journal: Path, root: Path) -> list:
+    """Replace every router PENDING names whose text differs, then remove PENDING; returns the routers replaced. Every
+    path PENDING names must resolve to this project's CLAUDE.md or AGENTS.md as they resolve now, or nothing is
+    written: a journal from elsewhere, or one left before a router link was retargeted, never picks the file."""
+    entries = json.loads(journal.read_text(encoding="utf-8"))
+    allowed = {os.path.normcase(str((root / name).resolve())) for name in ROUTERS}
+    if not isinstance(entries, dict) or not all(isinstance(text, str) for text in entries.values()):
+        raise ValueError("it is not an object of router paths and texts")
+    for name in entries:
+        if os.path.normcase(str(Path(name).resolve())) not in allowed:
+            raise ValueError(f"it names {name}, which is not this project's {' or '.join(ROUTERS)}")
     replaced = []
-    for name, text in json.loads(journal.read_text(encoding="utf-8")).items():
+    for name, text in entries.items():
         path = Path(name)
         data = text.encode("utf-8")
         if path.is_file() and path.read_bytes() == data:
@@ -300,7 +309,7 @@ def recover(root: Path) -> list:
     if not journal.is_file():
         return []
     try:
-        return finish(journal)
+        return finish(journal, root)
     except (OSError, ValueError, AttributeError) as error:
         raise Refusal("pending_update", f"{PENDING} holds an unfinished router update that cannot be finished: {error}",
                       "compare CLAUDE.md and AGENTS.md with it, keep the right text in both, then remove it") from None
@@ -545,6 +554,17 @@ def self_test(work: Path) -> int:
     texts = [(pair / name).read_text(encoding="utf-8") for name in ROUTERS]
     expect("next_call_finishes_the_update", healed["ok"] and healed.get("recovered") and texts[0] == texts[1]
            and "alpha rules" in texts[0] and not (pair / PENDING).exists() and healed["routers_agree"], healed)
+    # A journal naming any file but this project's routers is refused whole, and nothing it names is written.
+    outside = work / "outside.txt"
+    outside.write_text("keep me", encoding="utf-8")
+    before = [(pair / name).read_bytes() for name in ROUTERS]
+    (pair / PENDING).write_text(json.dumps({str(outside): "replaced", str((pair / "CLAUDE.md").resolve()): "x"}),
+                                encoding="utf-8")
+    planted = answer(pair, {"action": "status"})
+    expect("journal_outside_routers_refused", planted.get("error") == "pending_update"
+           and "not this project's" in planted.get("message", "") and outside.read_text(encoding="utf-8") == "keep me"
+           and [(pair / name).read_bytes() for name in ROUTERS] == before, planted)
+    (pair / PENDING).unlink(missing_ok=True)
     # Routers whose route lines differ for one entry are refused, not overwritten with one router's line.
     other = (pair / "AGENTS.md").read_text(encoding="utf-8").replace("Open when alpha.", "Open before alpha work.")
     (pair / "AGENTS.md").write_text(other, encoding="utf-8", newline="\n")

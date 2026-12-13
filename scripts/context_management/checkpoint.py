@@ -19,6 +19,7 @@ its lock, starts no child process, uses no network and runs no Git.
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -148,11 +149,12 @@ class Checkpoint:
                 f"- <!-- {json.dumps({**meta, 'kind': kind, 'archived': task_list.now(), 'why': why}, ensure_ascii=False)}"
                 f" --> {text}\n" for kind, meta, text, why in moved))
 
-    def save(self, entries, moved):
-        """Fit the entries in the budget by archiving the oldest that only record what was seen, then write."""
+    def save(self, entries, moved, keep=None):
+        """Fit the entries in the budget by archiving the oldest that only record what was seen, then write. The entry
+        this call adds (keep) is never the one moved: when it fits only by leaving, the call is refused instead."""
         made_room = []
         while len(self.render(entries)) > BUDGET:
-            old = [e for e in entries if not KINDS[e[0]][2]]
+            old = [e for e in entries if not KINDS[e[0]][2] and e is not keep]
             if not old:
                 raise Refusal("full", f"{self.path.name} would pass {BUDGET} characters with only entries that steer "
                               "the work", "text", "supersede one with shorter text, or resolve one that no longer "
@@ -176,7 +178,7 @@ class Checkpoint:
         who = task_list.TaskList(self.root).by(call)
         for item in task_list.read_list(self.root / "context" / task_list.LIST_FILE):
             name = item.get("checkpoint")
-            if item.get("state") != "in progress" or not name or (self.root / name).resolve() != self.path:
+            if item.get("state") != "in progress" or not name or not task_list.same_file(self.root / name, self.path):
                 continue
             claim = item.get("claim") or {}
             if claim.get("harness") != who["harness"] or claim.get("session") != who["session"]:
@@ -248,7 +250,7 @@ class Checkpoint:
                 new = old
             else:
                 raise Refusal("unknown_action", f"unknown action {action!r}", "action", "run --schema for the calls")
-            archived = self.save(entries, moved)
+            archived = self.save(entries, moved, None if action == "resolve" else new)
             return {"id": new[1]["id"], "chars": len(self.render(entries)), "budget": BUDGET,
                     "archived_for_room": archived}
 
@@ -263,7 +265,12 @@ def answer(root: Path, call) -> dict:
         if extra or missing:
             raise Refusal("fields", f"unknown fields {sorted(extra)}, missing fields {sorted(missing)}", None,
                           "send exactly the fields --schema lists for this action")
-        return {"ok": True, "action": call["action"], **Checkpoint(root, call["file"]).run(call)}
+        try:
+            return {"ok": True, "action": call["action"], **Checkpoint(root, call["file"]).run(call)}
+        except OSError as error:
+            raise Refusal("write_failed", f"the checkpoint or its archive could not be written: {error}. The archive may "
+                          "already hold the entries this call moved out", None, "fix the cause, then send the same "
+                          "call again; the archive gets no second row for an entry it already holds") from None
     except Refusal as refusal:
         return {"ok": False, "action": call.get("action") if isinstance(call, dict) else None, "error": refusal.code,
                 "message": refusal.message, "field": refusal.field, "fix": refusal.fix}
@@ -341,6 +348,17 @@ def self_test(work: Path) -> int:
     expect("full_names_the_fix", refused.get("error") == "full" and "supersede" in (refused.get("fix") or ""), refused)
     expect("full_changes_nothing", "one more" not in (root / full).read_text(encoding="utf-8")
            and not (root / "work/task/full_archive.md").exists())
+    # An observation that fits only by leaving at once is refused, not added straight to the archive.
+    tight = "work/task/tight.md"
+    call(True, "create_tight", action="create", file=tight)
+    for n in range(12):
+        call(True, "fill_tight", action="add", file=tight, kind="constraint", text=("rule %d " % n).ljust(400, "x"))
+    room = BUDGET - len((root / tight).read_text(encoding="utf-8"))
+    seen_late = call(False, "observation_too_big", action="add", file=tight, kind="observation",
+                     text="late sight ".ljust(400, "y"))
+    expect("new_entry_never_archived_at_once", seen_late.get("error") == "full"
+           and not (root / "work/task/tight_archive.md").exists()
+           and "late sight" not in (root / tight).read_text(encoding="utf-8") and room < 400, [room, seen_late])
     # A checkpoint write that fails after its entries were archived is sent again: the archive gets no second row.
     retry = "work/retry/checkpoint.md"
     call(True, "create_retry", action="create", file=retry)
@@ -352,12 +370,12 @@ def self_test(work: Path) -> int:
         raise OSError("the disk is full")
     task_list.write_atomic = fail_once
     try:
-        answer(root, {"action": "resolve", "file": retry, "harness": "claude", "session": "A", "id": gone["id"],
-                      "reason": "done"})
-    except OSError:
-        pass
+        failed = answer(root, {"action": "resolve", "file": retry, "harness": "claude", "session": "A",
+                               "id": gone["id"], "reason": "done"})
     finally:
         task_list.write_atomic = real_write
+    expect("write_failure_is_a_refusal", failed.get("error") == "write_failed" and "send the same call again"
+           in (failed.get("fix") or ""), failed)
     call(True, "resolve_retried", action="resolve", file=retry, id=gone["id"], reason="done")
     rows = (root / "work/retry/checkpoint_archive.md").read_text(encoding="utf-8").count(gone["id"])
     expect("retry_archives_once", rows == 1, rows)
@@ -400,6 +418,11 @@ def self_test(work: Path) -> int:
     call(False, "other_session_cannot_resolve", action="resolve", file=held, session="B", id=mine["id"], reason="x")
     call(False, "other_session_cannot_supersede", action="supersede", file=held, session="B", id=mine["id"], text="x")
     call(True, "other_session_reads", action="show", file=held)
+    # A second name for the same file, made after the task started, is the same checkpoint.
+    alias = Path(held).with_name("alias_checkpoint.md").as_posix()
+    os.link(root / held, root / alias)
+    call(False, "hard_link_alias_refused", action="add", file=alias, session="B", kind="observation", text="via alias")
+    (root / alias).unlink()
     call(True, "create_free", action="create", file="work/free/checkpoint.md")
     call(True, "a_checkpoint_no_task_names_stays_open", action="add", file="work/free/checkpoint.md", session="B",
          kind="observation", text="B's own")
@@ -451,6 +474,19 @@ def self_test(work: Path) -> int:
                and unblocked == "checkpoint_taken"
                and next(i for i in task_list.read_list(tl.path) if i["id"] == task["id"])["state"] == "blocked",
                [took, unblocked])
+        # A second name for a checkpoint in progress, such as a hard link, is the same checkpoint.
+        taken_alias = Path(held).with_name("alias_of_taken.md").as_posix()
+        os.link(root / held, root / taken_alias)
+        third = tl.run({"action": "add", "text": "Third task", "target": "docs/c.md", "depends_on": [], "links": [],
+                        "check": None, "allowed": ["edit docs/c.md"], "excluded": ["Git"],
+                        "origin": {"log": str(log), "line": 1, "words": "do it"}})
+        try:
+            tl.run({"action": "start", "id": third["id"], "harness": "claude", "session": "E", "next": "n",
+                    "checkpoint": taken_alias, "switch": None})
+            aliased = "accepted"
+        except task_list.Refusal as refusal:
+            aliased = refusal.code
+        expect("start_refuses_a_second_name_for_a_taken_checkpoint", aliased == "checkpoint_taken", aliased)
     else:
         expect("unblock_refuses_a_taken_checkpoint", False, blocked)
     failed = [r for r in results if not r["passed"]]

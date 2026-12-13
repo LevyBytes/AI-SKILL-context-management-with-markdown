@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import hashlib
 import importlib.util
@@ -544,6 +545,12 @@ def plan_venv(plan: Plan, manifest: dict[str, Any]) -> None:
         plan.conflicts.append(f"{folder}: already holds a venv that setup did not make for this project; give a new "
                               "folder in workspace.python_venv.path, or set workspace.python_venv.create to false to "
                               "use this venv on purpose")
+    elif complete and os.name == "nt" and contract.get("terminal") is not None and not (
+            folder / "Scripts" / "Activate.ps1").is_file():
+        # The Windows terminal profile activates the venv with this script; without a profile the interpreter is enough.
+        plan.conflicts.append(f"{folder}: holds a venv without Scripts/Activate.ps1, which the workspace.terminal "
+                              "profile runs; give another venv's folder in workspace.python_venv.path, or remake this "
+                              "one with python -m venv")
     elif complete:
         plan.actions.append(("KEEP", f"{folder}: the project's venv exists"))
     elif (folder / "pyvenv.cfg").is_file():
@@ -574,17 +581,33 @@ def venv_owner(folder: Path) -> str | None:
 def create_venv(folder: Path, project: Path | None = None) -> None:
     """Make a venv with the Python that runs setup, hidden. A Python without ensurepip makes one without pip."""
     folder.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(FileExistsError):
+        folder.mkdir()
+    # The folder is taken by creating its owner marker, which only one run can create: a folder that gained files
+    # since the plan was made, or that another setup run has just taken, is not this run's to build in. The marker
+    # names the project, so the next run keeps the venv as this project's own.
+    marker = folder / VENV_OWNER
+    handle = None
+    if folder.is_dir() and not any(folder.iterdir()):
+        with contextlib.suppress(FileExistsError):
+            handle = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    if handle is None:
+        raise SetupError(f"{folder}: is no longer a new or empty folder, as it was when setup planned the venv, or "
+                         "another setup run has just taken it; nothing was written, so give another folder or empty "
+                         "this one and run setup again")
+    with os.fdopen(handle, "w", encoding="utf-8") as out:
+        out.write((V.canonical(project) if project is not None else "") + "\n")
     try:
         done = run_hidden([sys.executable, "-m", "venv", str(folder)], {})
         if done.returncode != 0 and "ensurepip" in (done.stdout or "") + (done.stderr or ""):
-            done = run_hidden([sys.executable, "-m", "venv", "--clear", "--without-pip", str(folder)], {})
+            # Made again over the first run's partial venv without --clear, which would also delete any file put in
+            # the folder meanwhile.
+            done = run_hidden([sys.executable, "-m", "venv", "--without-pip", str(folder)], {})
     except subprocess.TimeoutExpired:
         raise SetupError(f"python -m venv {folder} ran past two minutes and was stopped; the folder may hold an "
                          "unfinished venv, which the next setup run reports") from None
     if done.returncode != 0 or not (folder / "pyvenv.cfg").is_file():
         raise SetupError(f"python -m venv {folder} failed: {((done.stderr or done.stdout) or '').strip()[-400:]}")
-    if project is not None:   # the next run keeps it as this project's own
-        (folder / VENV_OWNER).write_text(V.canonical(project) + "\n", encoding="utf-8")
 
 
 def plan_claude(plan: Plan, manifest: dict[str, Any]) -> None:
@@ -1214,10 +1237,13 @@ def apply_plan(plan: Plan) -> None:
 
 
 def initialize(manifest_path: Path, root: Path, apply: bool, out: Callable[[str], None] = print,
-               name_prefix: str | None = None, venv: Any = NOT_ASKED) -> int:
+               name_prefix: str | None = None, venv: Any = NOT_ASKED,
+               confirm: Callable[[], bool] | None = None) -> int:
     """Return 0 when planned or done, 3 when done with only placeholders left to fill, 1 on other validation
-    failures and 2 on refusal."""
-    return execute(lambda where=root: build_plan(manifest_path, where, name_prefix, venv), manifest_path, apply, out)
+    failures or a plan not approved, and 2 on refusal. confirm, when given, is asked after the plan is shown and
+    before anything is written."""
+    return execute(lambda where=root: build_plan(manifest_path, where, name_prefix, venv), manifest_path, apply, out,
+                   confirm)
 
 
 def repeat_check(report: V.Report, builder: Callable[[Path], Plan], root: Path) -> None:
@@ -1236,7 +1262,8 @@ def repeat_check(report: V.Report, builder: Callable[[Path], Plan], root: Path) 
     report.add(result[0], "setup_idempotence", result[1])
 
 
-def execute(builder: Callable[..., Plan], manifest_path: Path, apply: bool, out: Callable[[str], None]) -> int:
+def execute(builder: Callable[..., Plan], manifest_path: Path, apply: bool, out: Callable[[str], None],
+            confirm: Callable[[], bool] | None = None) -> int:
     try:
         plan = builder()
     except VenvUndecided as exc:
@@ -1263,6 +1290,9 @@ def execute(builder: Callable[..., Plan], manifest_path: Path, apply: bool, out:
     if not apply:
         out("DRY-RUN  nothing was written; rerun with --apply to make these changes")
         return 0
+    if confirm is not None and not confirm():
+        out("STOPPED  the plan above was not approved; nothing was written")
+        return 1
     try:
         apply_plan(plan)
     except (OSError, SetupError) as exc:
@@ -1427,6 +1457,7 @@ def stand_in_venv(folder: Path) -> Path:
     interpreter = Path(V.venv_interpreter(str(folder)))
     interpreter.parent.mkdir(parents=True, exist_ok=True)
     interpreter.write_bytes(b"")
+    (interpreter.parent / "Activate.ps1").write_bytes(b"")
     (folder / "pyvenv.cfg").write_text("home = fixture\n", encoding="utf-8", newline="\n")
     return folder
 
@@ -1833,6 +1864,20 @@ def run_self_test(work: Path) -> int:
             and printed[-1].startswith("REFUSED") and "changes no PATH" in printed[-1],
             f"an undecided venv refuses before writing and prints the two questions for the owner ({printed})",
         )
+        # An answer given at the terminal in the --apply run itself: its plan is shown, and a no writes nothing.
+        before = manifest.read_bytes()
+        printed = []
+        asked_at = []
+        status = initialize(manifest, root, apply=True, out=printed.append,
+                            venv={"path": str(stand_in_venv(base / "answered-venv")), "create": False},
+                            confirm=lambda: asked_at.append(len(printed)) or False)
+        expect(
+            "init_venv_answer_applied_only_after_yes",
+            status == 1 and not root.exists() and manifest.read_bytes() == before and asked_at
+            and printed[asked_at[0] - 1].startswith("PLAN ") and printed[-1].startswith("STOPPED"),
+            f"the plan made with the terminal answer is shown before the yes is asked, and a no writes nothing "
+            f"({status}, {asked_at}, {printed[-3:]})",
+        )
         saved_devroot = os.environ.get("DEVROOT")
         os.environ["DEVROOT"] = str(temporary / "devroot")
         try:
@@ -1873,6 +1918,87 @@ def run_self_test(work: Path) -> int:
             f"the terminal answers give an existing venv, a new one under DEVROOT, the tools' venv shared, or none "
             f"when the tools run from no venv, and the plan saves the "
             f"answer and makes the venv only with --apply ({answers}, {default}, exit {status})",
+        )
+
+        # setup takes the venv's folder when it applies: a file put there after the plan stops it before writing, and
+        # the fallback for a Python without ensurepip makes the venv again without --clear, keeping what arrived.
+        late = temporary / "venv-late" / "venv"
+        late.mkdir(parents=True)
+        (late / "late.txt").write_text("keep\n", encoding="utf-8")
+        try:
+            create_venv(late)
+            late_refused = False
+        except SetupError:
+            late_refused = True
+        calls: list[list[str]] = []
+
+        def ensurepip_fails_once(command: list[str], extra: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            calls.append(command)
+            target = Path(command[-1])
+            if len(calls) == 1:
+                (target / "arrived.txt").write_text("keep\n", encoding="utf-8")
+                return subprocess.CompletedProcess(command, 1, "", "Error: ensurepip failed")
+            (target / "pyvenv.cfg").write_text("home = fixture\n", encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        real_run = globals()["run_hidden"]
+        globals()["run_hidden"] = ensurepip_fails_once
+        try:
+            create_venv(temporary / "venv-late" / "fallback")
+        finally:
+            globals()["run_hidden"] = real_run
+        expect(
+            "init_venv_folder_taken_at_apply",
+            late_refused and (late / "late.txt").is_file() and len(calls) == 2 and "--clear" not in calls[1]
+            and "--without-pip" in calls[1] and (temporary / "venv-late" / "fallback" / "arrived.txt").is_file(),
+            f"a folder that gained a file after the plan is refused and kept, and the fallback keeps what arrived "
+            f"({late_refused}, {calls})",
+        )
+
+        # Two setup runs planned the same new folder: the one that takes it first makes the venv; the other, starting
+        # while the first's python -m venv runs, is refused before it writes anything.
+        shared_folder = temporary / "venv-race" / "venv"
+        second: list[str] = []
+
+        def second_run_meanwhile(command: list[str], extra: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            try:
+                create_venv(shared_folder, temporary / "venv-race" / "Second")
+                second.append("made")
+            except SetupError as error:
+                second.append(str(error))
+            (shared_folder / "pyvenv.cfg").write_text("home = fixture\n", encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        globals()["run_hidden"] = second_run_meanwhile
+        try:
+            create_venv(shared_folder, temporary / "venv-race" / "First")
+        finally:
+            globals()["run_hidden"] = real_run
+        expect(
+            "init_venv_one_run_takes_the_folder",
+            len(second) == 1 and "another setup run has just taken it" in second[0]
+            and venv_owner(shared_folder) == V.canonical(temporary / "venv-race" / "First"),
+            f"the second run is refused and the venv names the first run's project ({second}, "
+            f"{venv_owner(shared_folder)})",
+        )
+        # Both runs saw the folder empty; the other took it between this run's look and its own claim.
+        raced = temporary / "venv-race" / "raced"
+        raced.mkdir(parents=True)
+        (raced / VENV_OWNER).write_text("the other run's project\n", encoding="utf-8")
+        real_iterdir = Path.iterdir
+        Path.iterdir = lambda self: iter(()) if self == raced else real_iterdir(self)
+        try:
+            create_venv(raced, temporary / "venv-race" / "Late")
+            raced_result = "made"
+        except SetupError as error:
+            raced_result = str(error)
+        finally:
+            Path.iterdir = real_iterdir
+        expect(
+            "init_venv_claim_is_exclusive",
+            "another setup run has just taken it" in raced_result
+            and (raced / VENV_OWNER).read_text(encoding="utf-8") == "the other run's project\n",
+            f"a run that saw the folder empty but finds it claimed is refused and leaves the claim ({raced_result})",
         )
 
         base = temporary / "venv-create"
@@ -1944,6 +2070,25 @@ def run_self_test(work: Path) -> int:
             and (made / VENV_OWNER).read_text(encoding="utf-8").strip() == V.canonical(root),
             f"create true refuses a venv made elsewhere, create false keeps it, and setup's own venv names its project "
             f"({adopting.conflicts}, {chosen.conflicts})",
+        )
+
+        # A venv the terminal profile cannot activate is refused only when the manifest has that profile.
+        bare = stand_in_venv(base / "bare-venv")
+        (Path(V.venv_interpreter(str(bare))).parent / "Activate.ps1").unlink()
+        data["workspace"]["python_venv"] = {"path": str(bare), "create": False}
+        manifest.write_bytes(json_bytes(data))
+        profiled = build_plan(manifest, root)
+        terminal = data["workspace"].pop("terminal")
+        manifest.write_bytes(json_bytes(data))
+        plain = build_plan(manifest, root)
+        data["workspace"]["terminal"] = terminal
+        manifest.write_bytes(json_bytes(data))
+        refused = any("without Scripts/Activate.ps1" in item for item in profiled.conflicts)
+        expect(
+            "init_venv_needs_activation_for_profile",
+            refused == (os.name == "nt") and not any("Activate.ps1" in item for item in plain.conflicts),
+            f"a Windows terminal profile needs the venv's Activate.ps1; without the profile the interpreter is enough "
+            f"({profiled.conflicts}, {plain.conflicts})",
         )
 
         outcomes = []
@@ -2316,7 +2461,25 @@ def setup_main(args: argparse.Namespace) -> int:
             except EOFError:
                 print("STOPPED  the input ended before the venv question was answered; nothing was changed")
                 return 1
-    return initialize(manifest_path, root, args.apply, name_prefix=args.name_prefix, venv=venv)
+    if venv is NOT_ASKED:
+        return initialize(manifest_path, root, args.apply, name_prefix=args.name_prefix)
+    if not args.apply:
+        status = initialize(manifest_path, root, False, name_prefix=args.name_prefix, venv=venv)
+        print("NOTE     the venv answer is not saved by a dry run; --apply asks again and shows its plan before "
+              "writing anything")
+        return status
+    # The answer was given in this run, so the plan it makes is shown and applied only after a yes.
+    return initialize(manifest_path, root, True, name_prefix=args.name_prefix, venv=venv, confirm=approve_plan)
+
+
+def approve_plan() -> bool:
+    """The owner's yes to the plan just printed; the end of input is a no."""
+    try:
+        while (reply := terminal_read("Apply the plan above? [y/N] ").strip().lower()) not in {"", "y", "yes", "n", "no"}:
+            pass
+    except EOFError:
+        return False
+    return reply in {"y", "yes"}
 
 
 if __name__ == "__main__":

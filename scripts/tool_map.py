@@ -177,6 +177,12 @@ def scalar(text: str) -> str:
     return text if PLAIN.match(text) else json.dumps(text, ensure_ascii=False)
 
 
+def shell_word(text: str) -> str:
+    """A path as one command-line word that bash, PowerShell and cmd read the same: as it is when plain, else in
+    double quotes."""
+    return text if PLAIN.match(text) else f'"{text}"'
+
+
 def build(items: list[tuple[Path, str]], in_skill: bool) -> tuple[str, list[str]]:
     """Build the map from (script to read, path shown in the map) pairs; return the YAML text and the problems."""
     problems: list[str] = []
@@ -315,7 +321,14 @@ def build_folders(root: Path, folders: list[Path], map_path: Path, in_skill: boo
             lines[2:2] = ["maps:", *(f"  - {scalar(child)}" for child in added)]
         maps[map_path] = "\n".join(lines)
     if others:   # regenerating needs every folder the map was built from, or the others' maps are reported as leftovers
-        more = "".join(f" --scripts {folder.relative_to(root).as_posix()}" for folder in others)
+        more = ""
+        for folder in others:
+            rel = folder.relative_to(root).as_posix()
+            if set(rel) & set('"$`%!'):
+                # Double quotes keep these from bash, PowerShell or cmd only in some of the three.
+                problems.append(f"{rel}: the tool folder's name holds one of \" $ ` % !, which no quoting passes the "
+                                "same way in bash, PowerShell and cmd; rename the folder")
+            more += f" --scripts {shell_word(rel)}"
         maps = {path: text.replace("--scripts <tool folder>", "--scripts <tool folder>" + more, 1)
                 for path, text in maps.items()}
     return maps, problems
@@ -533,6 +546,23 @@ def run_self_test(work: Path) -> int:
         and all("--scripts <tool folder> --scripts context/scripts --out" in text for text in maps.values()),
         f"a second tool folder gets a map of its own, listed in the main map; checking both folders is clean, and "
         f"checking the first alone reports the second's map ({problems}, {clean}, {one_folder})",
+    )
+    # A second tool folder whose name holds a space is one quoted word in the rerun command; a $ is reported.
+    spaced = two / "context" / "my scripts"
+    spaced.mkdir(parents=True)
+    (spaced / "spaced_tool.py").write_bytes(FIXTURE_TOOL.encode("utf-8"))
+    spaced_maps, spaced_problems = build_folders(two, [own, spaced], two_map, False)
+    dollar = two / "context" / "$scripts"
+    dollar.mkdir(parents=True)
+    (dollar / "dollar_tool.py").write_bytes(FIXTURE_TOOL.encode("utf-8"))
+    _, dollar_problems = build_folders(two, [own, dollar], two_map, False)
+    expect(
+        "map_folder_path_quoted",
+        not spaced_problems and all('--scripts <tool folder> --scripts "context/my scripts" --out' in text
+                                    for text in spaced_maps.values())
+        and any("$scripts: the tool folder's name holds" in item for item in dollar_problems),
+        f"a folder name with a space is quoted in the rerun command, one with $ is reported "
+        f"({spaced_problems}, {dollar_problems})",
     )
     for code, condition, detail in results:
         print(f"{'PASSED' if condition else 'FAILED':8} {code}: {detail}")

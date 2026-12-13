@@ -20,7 +20,7 @@ python context/scripts/features.py --project-root . --input call.json
 python context/scripts/features.py --schema
 ```
 
-The reply is one JSON object. `{"ok": true, ...}` names the document and line written. A refusal, `{"ok": false, "error": ..., "field": ..., "message": ..., "fix": ...}`, exits with status 1 and changes nothing beyond the hand edits recorded first; follow `fix` and send the call again. Either reply carries `hand_edits` when the call found any, as [By hand](features-hand-edits.md#by-hand) describes.
+The reply is one JSON object. `{"ok": true, ...}` names the document and line written. A refusal, `{"ok": false, "error": ..., "field": ..., "message": ..., "fix": ...}`, exits with status 1 and changes nothing beyond the hand edits recorded first; follow `fix` and send the call again. Either reply carries `hand_edits` when the call found any, as [By hand](features-hand-edits.md#by-hand) describes. A call that changes several documents, such as a move, replaces them all or none: before the first it copies each original aside and writes `.write-journal.json` in the documents' folder, and when a call stopped between two of them, the next call of any of these scripts finds that journal, puts every document it names back as it was, and says so in its reply under `recovered`.
 
 - `create` takes `path`: `.` for the home project's `FEATURES.md`, which must exist before any other project's document. A path below a repository's root is refused, with the root to send instead. When the folder's name gives no noun, or gives nouns another project already uses, the reply asks for `nouns`, one to three words that name the project.
 - `add` records one entry, with the fields below.

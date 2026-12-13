@@ -288,12 +288,12 @@ function Find-Python([string]$Tools) {
 }
 
 function Get-ToolsVenv([string]$Tools) {
-    # The tools' venv: the existing one the owner chose, saved in DEVTOOLS\cm-setup\tools-venv.txt, while it still
-    # has its python.exe; else DEVTOOLS\Python\venvs\cm. setup.py reads the same file.
+    # The tools' venv: the existing one the owner chose, saved in DEVTOOLS\cm-setup\tools-venv.txt, while its
+    # python.exe still runs Python 3.12 or newer; else DEVTOOLS\Python\venvs\cm. setup.py reads the same file.
     $saved = Join-Path $Tools 'cm-setup\tools-venv.txt'
     if (Test-Path -LiteralPath $saved -PathType Leaf) {
         $folder = ([string](Get-Content -LiteralPath $saved -Raw -Encoding UTF8)).Trim()
-        if ($folder -and [IO.Path]::IsPathRooted($folder) -and (Test-Path -LiteralPath (Join-Path $folder 'Scripts\python.exe') -PathType Leaf)) { return $folder }
+        if ($folder -and [IO.Path]::IsPathRooted($folder) -and (Test-PythonExe (Join-Path $folder 'Scripts\python.exe'))) { return $folder }
     }
     return (Join-Path $Tools 'Python\venvs\cm')
 }

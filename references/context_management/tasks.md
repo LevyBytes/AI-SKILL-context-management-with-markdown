@@ -63,7 +63,7 @@ A task's record stays small enough to read whole and to send in the hooks' block
 | `history` | The newest 40 changes | Older changes |
 | `pending` | The first 12 items | The items after them |
 | `questions` | The first 8 | The questions after them |
-| `files` | The first 30 | The files after them |
+| `files` | Every file | Nothing: the warning before another session's edit checks each one, and the hooks' blocks name the first 30 and count the rest |
 
 What leaves goes, word for word, to `context/TASKS_overflow/<task id>.jsonl`, one JSON object a line with its field and the time it moved. That file only grows, and an entry of a list is written to it once however often the list is sent again. The task's `archived` counts what the file holds of each field, a `step` reply repeats those counts with the file's path, and the hooks' blocks name the count beside each list, so nothing leaves unseen.
 

@@ -63,8 +63,13 @@ LIST_FILE = "TASKS.json"
 ARCHIVE_FILE = "TASKS_archive.json"
 OVERFLOW_DIR = "TASKS_overflow"   # one <task id>.jsonl per task: what its record no longer holds, word for word
 # How many entries of each growing field a task's record keeps. The rest are in the task's overflow file.
-KEPT = {"progress": 20, "history": 40, "pending": 12, "questions": 8, "files": 30}
+KEPT = {"progress": 20, "history": 40, "pending": 12, "questions": 8}
+# A task keeps every file it lists, since the edit guard warns other sessions about each one; the hooks' blocks name
+# this many and count the rest.
+FILES_SHOWN = 30
 LOG_FIELDS = ("progress", "history")
+# A debrief entry's metadata keys in their order, as debrief.py writes and reads them.
+DEBRIEF_KEYS = ("id", "path", "kind", "status", "date", "source", "task", "topic", "subtopic", "codebase", "hashes")
 
 SCHEMA = {
     "add": {"action": "add", "text": "the work in a few words, one line", "origin": [
@@ -133,6 +138,17 @@ def safe(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", str(name))[:100]
 
 
+def same_file(first: Path, second: Path) -> bool:
+    """Whether two paths name one file: the same path once links are resolved, or one file under two names, such as
+    a hard link. Checked whenever a checkpoint is claimed, written or sent, since links can change between those."""
+    if first.resolve() == second.resolve():
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except OSError:   # one of them does not exist: two names for nothing are not one file
+        return False
+
+
 def state_file(root: Path, harness: str, session: str) -> Path:
     return root / "work" / "hooks" / "state" / f"{harness}_{safe(session)}.json"
 
@@ -157,26 +173,79 @@ def session_status(root: Path, harness: str, session: str, fallback=None) -> str
     return "unknown"
 
 
+def process_alive(pid: int) -> bool:
+    """Whether a process with this id runs now; a lock whose holder runs is never taken as abandoned."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5   # access denied: it runs under another account
+        code = ctypes.c_ulong()
+        known = kernel.GetExitCodeProcess(handle, ctypes.byref(code))
+        kernel.CloseHandle(handle)
+        return not known or code.value == 259   # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def take_stale(lock: Path, stale: float) -> bool:
+    """Remove a lock left by a call that stopped: older than `stale` seconds, and the process id it starts with no
+    longer runs. The lock is first renamed to a name of this call's own, so of two callers only one takes it; a lock
+    that changed in the meantime is put back. True when this call removed it."""
+    try:   # the age first: reading opens the file, and on Windows an open file cannot be removed by its holder
+        if time.time() - lock.stat().st_mtime <= stale:
+            return False
+        seen = lock.read_bytes()
+    except OSError:
+        return False
+    try:
+        holder = int(seen.split()[0])
+    except (ValueError, IndexError):
+        holder = 0
+    if process_alive(holder):
+        return False
+    private = lock.with_name(f"{lock.name}.{os.getpid()}.{time.time_ns()}.stale")
+    try:
+        os.replace(lock, private)
+    except OSError:
+        return False
+    try:
+        if private.read_bytes() != seen:   # another call took the lock meanwhile: it is that call's, put it back
+            with contextlib.suppress(OSError):
+                os.link(private, lock)
+            return False
+        return True
+    finally:
+        with contextlib.suppress(OSError):
+            private.unlink()
+
+
 @contextlib.contextmanager
 def locked(path: Path, wait=10.0, stale=30.0):
-    """Hold <path> as a lock file, created exclusively; a lock older than `stale` seconds is taken as abandoned."""
+    """Hold <path> as a lock file, created exclusively; a lock older than `stale` seconds whose holder no longer runs
+    is taken as abandoned."""
     path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + wait
     while True:
         try:
             handle = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(handle, f"{os.getpid()} {now()}".encode())
+            mark = f"{os.getpid()} {now()} {time.time_ns()}".encode()   # this call's own
+            os.write(handle, mark)
             os.close(handle)
             break
         except (FileExistsError, PermissionError):
             # On Windows, creating the lock while another process is deleting it fails with PermissionError
             # (delete pending), not FileExistsError; both mean another process holds or is releasing it.
-            try:
-                if time.time() - path.stat().st_mtime > stale:
-                    path.unlink()
-                    continue
-            except OSError:
-                pass
+            if take_stale(path, stale):
+                continue
             if time.monotonic() > deadline:
                 raise Refusal("busy", f"{path.name} is held by another update", None, "send the call again")
             time.sleep(0.02)
@@ -184,7 +253,8 @@ def locked(path: Path, wait=10.0, stale=30.0):
         yield
     finally:
         with contextlib.suppress(OSError):
-            path.unlink()
+            if path.read_bytes() == mark:   # never another call's lock, taken over after this one stopped
+                path.unlink()
 
 
 def write_atomic(path: Path, text: str) -> None:
@@ -422,8 +492,11 @@ class TaskList:
         stamp = now()
         with path.open("a", encoding="utf-8", newline="\n") as handle:
             for field, value in moved:
-                if field in LOG_FIELDS or (field, json.dumps(value, sort_keys=True)) not in have:
+                key = (field, json.dumps(value, sort_keys=True))
+                if field in LOG_FIELDS or key not in have:
                     handle.write(json.dumps({"field": field, "moved": stamp, "value": value}, ensure_ascii=False) + "\n")
+                    if field not in LOG_FIELDS:
+                        have.add(key)   # a list may hold the same item twice; its overflow holds it once
 
     def claim_status(self, item):
         claim = item.get("claim") or {}
@@ -592,7 +665,7 @@ class TaskList:
     def checkpoint_free(self, items, item, chosen, leaving=()):
         """Refuse a checkpoint another task in progress names, other than the tasks this call pauses."""
         sharing = [i for i in items if i is not item and i not in leaving and i.get("state") == "in progress"
-                   and i.get("checkpoint") and (self.root / i["checkpoint"]).resolve() == (self.root / chosen).resolve()]
+                   and i.get("checkpoint") and same_file(self.root / i["checkpoint"], self.root / chosen)]
         if sharing:
             raise Refusal("checkpoint_taken", f"{chosen} is the checkpoint of task {sharing[0]['id']}, which is in "
                           "progress", "checkpoint", "give this task a checkpoint of its own")
@@ -636,18 +709,34 @@ class TaskList:
         return {"id": item["id"], "state": "verified", "evidence": item["evidence"]}
 
     def debrief_ids(self):
-        """{id: task} for every entry in the context folder's debrief documents, read from each entry line's metadata."""
+        """{id: task} for every entry in the context folder's debrief documents, read as debrief.py reads them: the
+        entry lines under ## Entries whose metadata holds its keys in order, after the hash that may open it."""
         found = {}
         for path in sorted((self.root / "context").glob("*.md")):
-            text = path.read_text(encoding="utf-8", errors="replace")
+            if not path.is_file():
+                continue   # a folder named like a document is not one
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError as error:
+                raise Refusal("debrief", f"context/{path.name} cannot be read: {error.strerror or error}", "debrief",
+                              f"make context/{path.name} readable, or move it out of the context folder") from error
             if not re.search(r'^Document Type: "debrief"$', text.split("\n---", 1)[0], re.M):
                 continue
-            for line in text.split("\n"):
+            lines = text.split("\n")
+            start = next((i for i, line in enumerate(lines) if line == "## Entries"), None)
+            if start is None:
+                continue
+            for line in lines[start + 1:]:
+                if line.startswith("## "):
+                    break
+                hashed = re.match(r'- <!-- \{"hash": "[0-9a-f]{8}", ', line)
+                if hashed:
+                    line = "- <!-- {" + line[hashed.end():]
                 if line.startswith("- <!-- ") and " --> " in line:
                     with contextlib.suppress(ValueError):
                         meta = json.loads(line[len("- <!-- "):line.index(" --> ")])
-                        if isinstance(meta, dict) and isinstance(meta.get("id"), str):
-                            found[meta["id"]] = meta.get("task")
+                        if isinstance(meta, dict) and tuple(meta) == DEBRIEF_KEYS and isinstance(meta["id"], str):
+                            found[meta["id"]] = meta["task"]
         return found
 
     def debrief_of(self, value, task=None):
@@ -683,9 +772,11 @@ class TaskList:
             out_dir.mkdir(parents=True, exist_ok=True)
             out = out_dir / (stamp.replace(":", "").replace("+", "_") + ".txt")
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            # GIT_OPTIONAL_LOCKS=0 stops git status, here or in a script the check runs, from refreshing the index.
+            environment = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
             try:
                 done = subprocess.run(item["check"], cwd=self.root, capture_output=True, timeout=CHECK_TIMEOUT,
-                                      creationflags=flags)
+                                      creationflags=flags, env=environment)
                 code, output = done.returncode, done.stdout + b"\n--- stderr ---\n" + done.stderr
             except (OSError, subprocess.TimeoutExpired) as error:
                 code, output = None, str(error).encode()
@@ -911,7 +1002,8 @@ def self_test(work: Path) -> int:
             reply, passed = {"error": refusal.code, "message": refusal.message}, not ok
         results.append({"case": case, "passed": passed, "reply": reply})
     expect("add_duplicate", {"action": "add", "text": "Rename the list", "origin": origin, **base}, False, "duplicate")
-    check_ok = [sys.executable, "-c", "print('fine')"]
+    # The check passes only when it runs with Git's optional index writes turned off.
+    check_ok = [sys.executable, "-c", "import os; raise SystemExit(os.environ.get('GIT_OPTIONAL_LOCKS') != '0')"]
     second = expect("add_with_check", {"action": "add", "text": "Second", "origin": {"parent": first},
                                        **{**base, "check": check_ok}})["id"]
     expect("add_git_check", {"action": "add", "text": "Third", "origin": {"parent": first},
@@ -972,6 +1064,16 @@ def self_test(work: Path) -> int:
                     and side.run({"action": "show", "id": trimmed})["task"]["pending"] == ["one"], "reply": reply})
     results.append({"case": "trimmed_list_still_valid", "passed": not side.run({"action": "check"})["problems"],
                     "reply": side.run({"action": "check"})})
+    side.run({"action": "step", "id": trimmed, **t, "text": "twice", "next": "n", "files": None,
+              "pending": many[:12] + ["twice", "twice"], "questions": None})
+    rows = side.overflow_file(trimmed).read_text(encoding="utf-8").splitlines()
+    results.append({"case": "overflow_holds_a_repeated_item_once", "passed":
+                    sum(json.loads(line)["value"] == "twice" for line in rows) == 1, "reply": len(rows)})
+    wide = [f"docs/file_{k}.md" for k in range(FILES_SHOWN + 5)]
+    reply = side.run({"action": "step", "id": trimmed, **t, "text": "many files", "next": "n", "files": wide,
+                      "pending": None, "questions": None})
+    results.append({"case": "every_listed_file_kept", "passed": side.run({"action": "show", "id": trimmed})["task"]
+                    ["files"] == wide and "files" not in reply.get("archived", {}), "reply": reply})
     # Before the hooks run there is no hook block, so a call may leave session out and name the harness only.
     saved = {name: os.environ.pop(name, None) for name in SESSION_VARIABLES.values()}
     try:
@@ -997,9 +1099,18 @@ def self_test(work: Path) -> int:
     expect("verify_with_old_file", {"action": "verify", "id": first, **a, "evidence": "docs/feature.md",
                                     "debrief": "nothing beyond the code"}, False, "evidence")
     (root / "context" / "DEBRIEF.md").write_text(
-        '---\nDocument Type: "debrief"\n---\n\n# Debrief\n\n## Entries\n\n'
-        '- <!-- {"hash": "00000000", "id": "abcdefabcdef", "path": "."} --> The store needs its lock.\n',
+        '---\nDocument Type: "debrief"\n---\n\n# Debrief\n\n## Notes\n\n'
+        '- <!-- {"id": "badbadbadbad", "path": ".", "kind": "x", "status": "x", "date": "x", "source": "x", '
+        '"task": null, "topic": null, "subtopic": null, "codebase": null, "hashes": {}} --> Shaped like an entry.\n\n'
+        '## Entries\n\n'
+        '- <!-- {"hash": "00000000", "id": "abcdefabcdef", "path": ".", "kind": "x", "status": "x", "date": "x", '
+        '"source": "x", "task": null, "topic": null, "subtopic": null, "codebase": null, "hashes": {}} --> '
+        'The store needs its lock.\n'
+        '- <!-- {"id": "cafecafecafe", "task": null} --> Not every key, so not an entry.\n\n## Later\n\n'
+        '- <!-- {"id": "badbadbadbad", "path": ".", "kind": "x", "status": "x", "date": "x", "source": "x", '
+        '"task": null, "topic": null, "subtopic": null, "codebase": null, "hashes": {}} --> Past the entries.\n',
         encoding="utf-8")
+    (root / "context" / "notes.md").mkdir()   # a folder named like a document does not stop the scan
     (root / "context" / "OTHER.md").write_text(
         '---\nDocument Type: "gotcha"\n---\n\n- <!-- {"id": "fedcbafedcba"} --> Not a debrief.\n', encoding="utf-8")
     (root / "docs" / "result.txt").write_text("passed\n", encoding="utf-8")
@@ -1009,6 +1120,10 @@ def self_test(work: Path) -> int:
     os.utime(root / "docs" / "result.txt", (later, later))
     expect("verify_debrief_other_type", {"action": "verify", "id": first, **a, "evidence": "docs/result.txt",
                                          "debrief": ["fedcbafedcba"]}, False, "debrief")
+    expect("verify_debrief_outside_entries", {"action": "verify", "id": first, **a, "evidence": "docs/result.txt",
+                                              "debrief": ["badbadbadbad"]}, False, "debrief")
+    expect("verify_debrief_without_its_keys", {"action": "verify", "id": first, **a, "evidence": "docs/result.txt",
+                                               "debrief": ["cafecafecafe"]}, False, "debrief")
     expect("verify_with_new_file", {"action": "verify", "id": first, **a, "evidence": "docs/result.txt",
                                     "debrief": ["abcdefabcdef"]})
     recorded = [i for i in read_list(root / "context" / LIST_FILE) if i["id"] == first][0]
@@ -1078,6 +1193,28 @@ def self_test(work: Path) -> int:
                     texts == sorted(["Parent"] + [f"Parallel {n}" for n in range(24)]),
                     "reply": {"codes": codes, "tasks": len(kept)}})
     results.append({"case": "no_lock_left", "passed": not tasks.lock.exists(), "reply": {}})
+    # A lock past its age is taken over only when its holder no longer runs, by one caller, and a call removes only
+    # its own lock.
+    probe = root / "context" / ".probe.lock"
+    probe.write_text(f"{os.getpid()} held", encoding="utf-8")
+    os.utime(probe, (time.time() - 120,) * 2)
+    try:
+        with locked(probe, wait=0.2, stale=30.0):
+            live_taken = True
+    except Refusal:
+        live_taken = False
+    ended = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    probe.write_text(f"{ended.stdout.strip()} held", encoding="utf-8")
+    os.utime(probe, (time.time() - 120,) * 2)
+    first, second = take_stale(probe, 30.0), take_stale(probe, 30.0)
+    with locked(probe, wait=0.2):
+        probe.write_text("another call's lock", encoding="utf-8")   # taken over while this call held it
+    kept = probe.is_file() and probe.read_text(encoding="utf-8") == "another call's lock"
+    probe.unlink(missing_ok=True)
+    results.append({"case": "lock_taken_only_from_a_stopped_holder",
+                    "passed": not live_taken and first and not second and kept,
+                    "reply": {"live_taken": live_taken, "first": first, "second": second, "kept": kept}})
     (root / "context" / "READY.json").write_text(json.dumps([{"id": "3a5598bd0505", "action": "Old item",
         "state": "verified", "links": ["docs/feature.md"], "depends_on": [], "checkpoint": "docs/feature.md"}]),
         encoding="utf-8")
