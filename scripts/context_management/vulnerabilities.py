@@ -480,6 +480,24 @@ def parse_entry(line: str, where: str) -> tuple[dict[str, Any], str]:
     return meta, text
 
 
+def entry_ids(doc: Doc) -> set[str]:
+    """The ids of a document's entries; a line that does not parse has none."""
+    ids = set()
+    for index in section_items(doc, "## Entries"):
+        if is_entry(doc.lines[index]):
+            with contextlib.suppress(Refusal):
+                ids.add(parse_entry(doc.lines[index], doc.name)[0]["id"])
+    return ids
+
+
+def swap_tier(before: set[str], after: set[str]) -> int:
+    """Where a document's swap goes in a write: 0 when it only gains entries, 1 when it both gains and loses or
+    neither, 2 when it only loses. A move's destination goes before its source, also when the destination passes
+    entries on to another document in the same call."""
+    gains, losses = bool(after - before), bool(before - after)
+    return 0 if gains and not losses else 2 if losses and not gains else 1
+
+
 def entries(doc: Doc) -> Iterator[tuple[int, dict[str, Any], str]]:
     """Every entry, leaving a line added by hand for an adopt call."""
     for index in section_items(doc, "## Entries"):
@@ -638,10 +656,10 @@ class Workspace:
                     raise Refusal("document_text", f"{doc.name} would hold a carriage return or an em dash",
                                   fix="repair the document by hand; see the manual")
                 original = doc.path.read_bytes() if doc.path.exists() else None
-                before = entry_count(Doc(doc.path, original.decode("utf-8").splitlines())) if original else 0
+                before = entry_ids(Doc(doc.path, original.decode("utf-8").splitlines())) if original else set()
                 # A short name of its own, so a long document name never makes the temporary name too long.
                 handle, name = tempfile.mkstemp(prefix=".w", suffix=".tmp", dir=doc.path.parent)
-                staged.append((Path(name), doc.path, original, entry_count(doc) - before))
+                staged.append((Path(name), doc.path, original, swap_tier(before, entry_ids(doc))))
                 with os.fdopen(handle, "wb") as out:
                     out.write(text.encode("utf-8"))
                     out.flush()
@@ -653,9 +671,9 @@ class Workspace:
                 with contextlib.suppress(OSError):
                     temporary.unlink()
             raise
-        # The documents that gain entries go first: a process stopped during a move leaves the entry in both
-        # documents, which the lint reports as duplicate_id, never in neither.
-        staged.sort(key=lambda item: -item[3])
+        # The documents that gain entries go first, those that only lose them last (swap_tier): a process stopped
+        # during a move leaves the entry in both documents, which the lint reports as duplicate_id, never in neither.
+        staged.sort(key=lambda item: item[3])
         swapped = []
         try:
             for temporary, target, original, _ in staged:
@@ -975,7 +993,11 @@ def log_path(value: str, expand: bool = True) -> Path:
     path = expand_text(value, "source.log") if expand else Path(value)
     if not path.is_absolute() or path.suffix.lower() != ".jsonl":
         raise Refusal("invalid_value", "source.log must be an absolute path to a .jsonl session log", "source.log")
-    if not path.is_file():
+    try:
+        present = path.is_file()
+    except OSError:   # a folder that cannot be searched hides the log as surely as its removal: its copies are tried
+        present = False
+    if not present:
         raise Refusal("source_missing", f"{value} does not exist", "source.log", "cite a session log on disk")
     real = Path(os.path.realpath(path))
     if real.suffix.lower() != ".jsonl":   # the path saved is the real one, which the lint checks again on reading
@@ -1899,6 +1921,11 @@ def self_test(work: Path) -> int:
             finally:
                 os.replace = real_replace
             checks.assertEqual(order, [gaining.name])
+            # A destination that passes more entries on than it gained, as a move followed by a breakout does, still
+            # goes before the source: tiers order by the entries moved, not by net counts.
+            chain = [("source", {"a"}, set()), ("middle", {"b", "c"}, {"a"}), ("end", set(), {"b", "c"})]
+            checks.assertEqual([name for name, *_ in sorted(chain, key=lambda item: swap_tier(item[1], item[2]))],
+                               ["end", "middle", "source"])
             checks.assertEqual(sorted(path.name for path in docs.glob(".w*.tmp")), [])
             results.append("a move swaps in the document that gains the entry first")
             # The temporary name is short whatever the document's, and a new document honors the caller's umask.
@@ -2229,6 +2256,21 @@ def self_test(work: Path) -> int:
                 checks.assertEqual(caught.exception.error, "source_unreadable")
             finally:
                 globals()["check_record"] = real_check
+            # A live log whose folder cannot be searched counts as not on disk: its copy is still tried.
+            real_is_file = Path.is_file
+
+            def unsearchable(self: Path, *args: Any, **kwargs: Any) -> bool:
+                if os.path.realpath(self) == os.path.realpath(moved):
+                    raise PermissionError(13, "Permission denied")
+                return real_is_file(self, *args, **kwargs)
+            Path.is_file = unsearchable
+            try:
+                checks.assertEqual(check_source(cited, day, by_hand=True, copies=copies)["line"], 2)
+                with checks.assertRaises(Refusal) as caught:
+                    check_source(cited, day, by_hand=True)
+                checks.assertEqual(caught.exception.error, "source_missing")
+            finally:
+                Path.is_file = real_is_file
             (copies / "claude" / moved.name).write_bytes(moved.read_bytes())
             with checks.assertRaises(Refusal) as caught:
                 check_source(cited, day, by_hand=True, copies=copies)

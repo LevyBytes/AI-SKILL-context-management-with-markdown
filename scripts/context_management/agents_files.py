@@ -255,6 +255,10 @@ def block(name, stored, source, route, today):
 
 
 def routers(root: Path):
+    for name in ROUTERS:
+        if (root / name).is_symlink() and not (root / name).is_file():
+            raise Refusal("router_link", f"{name} is a link whose target is missing, so the routers cannot be kept "
+                          "the same", "point it at the other router or replace it with a file, then send the call again")
     found = [Router(root / name) for name in ROUTERS if (root / name).is_file()]
     if not found:
         raise Refusal("no_router", f"no {' or '.join(ROUTERS)} at {root}", "run it from the project root")
@@ -658,6 +662,27 @@ def self_test(work: Path) -> int:
         escaped = refusal.error
     expect("non_router_target_refused", escaped == "router_link" and outside_file.read_text(encoding="utf-8") == "keep me"
            and (pair / "CLAUDE.md").read_bytes() == before_pair, escaped)
+    # A router that is a link to a file that is missing is refused, never left out: the other router is not written.
+    dangling = work / "dangling"
+    dangling.mkdir()
+    (dangling / "AGENTS.md").write_text(router, encoding="utf-8", newline="\n")
+    real_is_symlink = Path.is_symlink
+    Path.is_symlink = lambda self: self.name == "CLAUDE.md" or real_is_symlink(self)   # a stand-in link to nothing
+    try:
+        broken = answer(dangling, {"action": "add", "name": "alpha", "source": str(repo / "AGENTS.md"),
+                                   "trigger": "Open when alpha."})
+    finally:
+        Path.is_symlink = real_is_symlink
+    expect("dangling_router_link_refused", broken.get("error") == "router_link"
+           and (dangling / "AGENTS.md").read_text(encoding="utf-8") == router, broken)
+    if can_link:
+        os.symlink(dangling / "missing.md", dangling / "CLAUDE.md")
+        broken = answer(dangling, {"action": "add", "name": "alpha", "source": str(repo / "AGENTS.md"),
+                                   "trigger": "Open when alpha."})
+        expect("real_dangling_router_link_refused", broken.get("error") == "router_link"
+               and (dangling / "AGENTS.md").read_text(encoding="utf-8") == router, broken)
+    else:
+        skipped.append({"case": "real_dangling_router_link_refused", "why": "no symbolic links here"})
     if can_link:
         # A router that links outside the project is refused, and the file it links to keeps its text.
         escaping = work / "escaping"

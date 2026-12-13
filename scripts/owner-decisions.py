@@ -762,7 +762,11 @@ def check_against_logs(sources: list[Source], tz: tzinfo | None, cache: dict[str
         kind = "origin" if item.path is not None else "source"
         gone_form = f"write log: {NOT_ON_DISK} and leave out the line" if kind == "origin" else "write 'session log no longer on disk' in place of the link"
         log, others = item.log, []
-        if not log.is_file():
+        try:
+            present = log.is_file()
+        except OSError:   # a folder that cannot be searched hides the log as surely as its removal: its copies are tried
+            present = False
+        if not present:
             others = copies_of(log, copies)
             if not others:
                 problems.append(Problem(f"{kind}_log_missing", where, f"{log} is not on disk; {gone_form}"))
@@ -1447,6 +1451,19 @@ def run_self_test(work: Path) -> int:
             assert earlier == {"origin_words_mismatch"}, f"observed {sorted(earlier)}"
             observed = problem_codes(record, copies=both)
             assert observed == set(), f"observed {sorted(observed)}"
+            # A live log whose folder cannot be searched counts as not on disk: its copy is still read.
+            real_is_file = Path.is_file
+
+            def unsearchable(self: Path, *args: Any, **kwargs: Any) -> bool:
+                if os.path.realpath(self) == os.path.realpath(gone):
+                    raise PermissionError(13, "Permission denied")
+                return real_is_file(self, *args, **kwargs)
+            Path.is_file = unsearchable
+            try:
+                hidden, hidden_alone = problem_codes(record, copies=both), problem_codes(record)
+            finally:
+                Path.is_file = real_is_file
+            assert hidden == set() and hidden_alone == {"origin_log_missing"}, (hidden, hidden_alone)
             unsaid = record_text(logs, tail=f"- Keep the changelog current.\n{meta(gone, 4, 'Keep the release notes', 'a1a1a1a1a1a1')}")
             observed = problem_codes(unsaid, copies=both)
             assert observed == {"origin_words_mismatch"}, f"observed {sorted(observed)}"

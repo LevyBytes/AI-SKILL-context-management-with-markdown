@@ -274,6 +274,13 @@ def compare(report: Report, code: str, actual: Any, expected: Any, detail: str) 
         report.fail(code, f"{detail}; expected={expected!r}, actual={actual!r}")
 
 
+def interpreter_path(path: str | Path) -> str:
+    """An interpreter's path with its folders resolved but the file itself not followed: a venv's python can be a
+    symbolic link to the base Python, and each one selects its own environment."""
+    folder, name = os.path.split(os.path.abspath(os.fspath(path)))
+    return os.path.normcase(os.path.normpath(os.path.join(os.path.realpath(folder), name)))
+
+
 def canonical_list(values: Iterable[Any]) -> list[str]:
     return [canonical(str(value)) for value in values]
 
@@ -1177,7 +1184,14 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
                     report.fail("python_venv", str(exc))
                 else:
                     python_expected = venv_interpreter(str(venv_folder))   # expanded, as the workspace value is
-                    if (venv_folder / "pyvenv.cfg").is_file():
+                    if ((venv_folder / "pyvenv.cfg").is_file() and os.name == "nt"
+                            and workspace_contract.get("terminal") is not None
+                            and not (venv_folder / "Scripts" / "Activate.ps1").is_file()):
+                        # The Windows terminal profile activates the venv with this script, as setup requires.
+                        report.fail("python_venv", f"the project's venv has no Scripts/Activate.ps1, which the "
+                                    f"workspace.terminal profile runs: {venv_folder}; remake it with python -m venv "
+                                    "or give another venv's folder")
+                    elif (venv_folder / "pyvenv.cfg").is_file():
                         report.pass_("python_venv", f"the project's venv exists: {venv_folder}")
                     else:
                         report.fail("python_venv", f"the project's venv is missing: {venv_folder} holds no pyvenv.cfg"
@@ -1192,8 +1206,8 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
                     compare(
                         report,
                         "python_path_resolved",
-                        canonical(python_resolved),
-                        canonical(python_expected),
+                        interpreter_path(python_resolved),
+                        interpreter_path(python_expected),
                         "the workspace's Python path resolves to the manifest's interpreter",
                     )
                     if Path(python_resolved).is_file():
@@ -1933,6 +1947,8 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
     if mutation != "venv-missing":
         fixture_python.parent.mkdir(parents=True, exist_ok=True)
         fixture_python.write_bytes(b"")
+        if mutation != "terminal-profile-no-activate":
+            (fixture_python.parent / "Activate.ps1").write_bytes(b"")
         (fixture_venv / "pyvenv.cfg").write_text("home = fixture\n", encoding="utf-8", newline="\n")
 
     folder_entries = [{"name": "Fixture", "path": ".."}]
@@ -1997,7 +2013,7 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
             }
         }
     fixture_terminal = None
-    if mutation in {"terminal-profile", "terminal-profile-drift"}:
+    if mutation in {"terminal-profile", "terminal-profile-drift", "terminal-profile-no-activate"}:
         fixture_terminal = {
             "profile_name": "Fixture Developer PowerShell",
             "developer_shell": True,
@@ -2448,6 +2464,23 @@ def run_self_test(work: Path) -> int:
         "skill_source_root",
         f"a skill source root written as $NAME/<rest> expands, and an unset variable and a relative folder are refused (refused {refused})",
     )
+    # A venv's interpreter that is a symbolic link to the base Python is not the base Python: the comparison follows
+    # the folders' links, never the interpreter file's own.
+    venv_python, base_python = temporary / "venv" / "bin" / "python", temporary / "base" / "python3"
+    real_realpath = os.path.realpath
+    os.path.realpath = lambda value, *args, **kwargs: (os.fspath(base_python) if os.path.abspath(os.fspath(value))
+                                                       == os.fspath(venv_python) else real_realpath(value, *args, **kwargs))
+    try:
+        followed = canonical(venv_python) == canonical(base_python)
+        kept = interpreter_path(venv_python) != interpreter_path(base_python)
+        same = interpreter_path(venv_python) == interpreter_path(str(temporary / "venv" / "." / "bin" / "python"))
+    finally:
+        os.path.realpath = real_realpath
+    (summary.pass_ if followed and kept and same else summary.fail)(
+        "interpreter_symlink_kept",
+        f"a venv python linking to the base Python is compared as itself (canonical follows: {followed}, kept apart: "
+        f"{kept}, same path written two ways: {same})",
+    )
     # An expanded repository copy's links are not router links, in a CRLF router too; a marker inside a fenced
     # example is not a marker, so the router links after it are still checked.
     router_file = temporary / "router" / "CLAUDE.md"
@@ -2599,6 +2632,7 @@ def run_self_test(work: Path) -> int:
         ("skill-source-unknown-include", "skill-source-unknown-include", "skill_links"),
         ("valid-terminal-profile", "terminal-profile", None),
         ("terminal-profile-drift", "terminal-profile-drift", "workspace_terminal"),
+        ("terminal-profile-no-activate", "terminal-profile-no-activate", "python_venv" if os.name == "nt" else None),
         ("venv-missing", "venv-missing", "python_venv"),
         ("venv-interpreter-mismatch", "venv-interpreter-mismatch", "python_path_resolved"),
         ("venv-undecided", "venv-undecided", "python_venv"),

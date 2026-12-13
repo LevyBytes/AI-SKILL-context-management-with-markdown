@@ -1026,7 +1026,7 @@ class Hooks:
         answer = self.guards()
         if answer and (answer.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny":
             return answer
-        parts = [answer["hookSpecificOutput"]["additionalContext"]] if answer else []
+        parts = [self.fit_warnings(answer["hookSpecificOutput"]["additionalContext"])] if answer else []
         for name, step, most in (("delivery", self.delivery, DELIVER_BUDGET), ("reminder", self.reminder, REMIND_BUDGET)):
             # all parts share what one call can carry: one block in Claude Code, Codex's smaller PreToolUse limit
             room = min(most, self.call_limit() - sum(self.call_size(part) + 1 for part in parts))
@@ -1044,6 +1044,21 @@ class Hooks:
         if not parts:
             return None
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": "\n".join(parts)}}
+
+    def fit_warnings(self, text):
+        """The guards' warnings that fit one call, whole lines first to last, and a line counting the ones left out."""
+        if self.call_size(text) <= self.call_limit():
+            return text
+        lines, kept = text.split("\n"), []
+
+        def closing(left):
+            return (f"{MARKER} {left} more warning{'s' if left != 1 else ''} left out to fit this call; read each "
+                    "file's current content before editing it.")
+        for line in lines:
+            if self.call_size("\n".join(kept + [line, closing(len(lines) - len(kept) - 1)])) > self.call_limit():
+                break
+            kept.append(line)
+        return "\n".join(kept + [closing(len(lines) - len(kept))])
 
     def guards(self):
         if self.data.get("tool_name") in SHELL_TOOLS[self.harness]:
@@ -1970,6 +1985,17 @@ def self_test(work: Path) -> int:
            and "entry 2 " in second and "entry 3 " not in first + second
            and all(f"entry {n} " in claude_once for n in (1, 2, 3)),
            [len(first.encode("utf-8")), len(second.encode("utf-8")), first[-200:], second[-200:]])
+    # The guards' warnings fit the call too: those that do not are counted in a closing line.
+    crowded = Hooks(root, "codex", {"session_id": "FW", "hook_event_name": "PreToolUse", "tool_name": "apply_patch",
+                                    "tool_input": {"command": "*** Begin Patch\n*** Update File: docs/none.md\n*** End Patch\n"}})
+    crowded.gate = lambda: None
+    crowded.guards = lambda: {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": "\n".join(
+        f"{MARKER} docs/f{k}.md: codex session other changed it at 10:00. That session is active; read the file's "
+        "current content before editing it." for k in range(25))}}
+    fitted = ctx(crowded.pre_tool() or {})
+    expect("guard_warnings_fit_the_call", len(fitted.encode("utf-8")) <= CODEX_CALL_LIMIT and "docs/f0.md" in fitted
+           and "more warnings left out to fit this call" in fitted and "docs/f24.md" not in fitted,
+           [len(fitted.encode("utf-8")), fitted[-200:]])
     # A folder named like a document never keeps the other documents' entries back.
     (root / "context" / "notes.md").mkdir()
     out, code = hook("claude", "PreToolUse", "DIR", tool_name="Read", tool_input={"file_path": str(store)})
