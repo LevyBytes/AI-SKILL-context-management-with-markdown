@@ -99,6 +99,8 @@ def demote(lines):
             continue
         out.append(line)
         index += 1
+    if fence:   # the source leaves a code block open: close it so the router after the copy is not code
+        out.append(fence)
     return out
 
 
@@ -233,6 +235,9 @@ def find(routers_found, name, kinds):
     if len({item["kind"] for item in hits}) != 1:
         raise Refusal("routers_differ", f"{name} is collapsed in one router and expanded in the other",
                       "restore the routers so both hold the same entry")
+    if len({item["path"] for item in hits}) != 1:
+        raise Refusal("routers_differ", f"{name} names a different source in each router",
+                      "restore the routers so both hold the same entry")
     if hits[0]["kind"] not in kinds:
         state = "expanded" if hits[0]["kind"] == "block" else "collapsed"
         raise Refusal("wrong_state", f"{name} is {state}", f"this call works on {' or '.join(kinds)} entries")
@@ -298,7 +303,13 @@ def run_call(root: Path, call) -> dict:
         source = (source if source.is_absolute() else root / source).resolve()
         if not source.is_file():
             raise Refusal("missing_source", f"{source} is not a file")
-        stored = Path(os.path.relpath(source, root.resolve())).as_posix()
+        try:
+            stored = Path(os.path.relpath(source, root.resolve())).as_posix()
+        except ValueError:   # on another drive: no relative path reaches it
+            stored = source.as_posix()
+        if "`" in stored:
+            raise Refusal("bad_source", f"{stored} holds a backtick, which a route line cannot hold",
+                          "rename the file or route a copy of it")
         for router in found:
             if any(item["name"] == name for item in router.entries):
                 raise Refusal("name_taken", f"{router.path.name} already has a {name} entry", "pick another name")
@@ -340,8 +351,10 @@ def run_call(root: Path, call) -> dict:
             new = {"kind": "block", "name": name, "path": meta["source"],
                    "lines": block(name, meta["source"], source, meta["route"], today)}
         texts = {r.path: r.render(replace(r, name, new)) for r in found}
-    for path, text in texts.items():
-        path.write_bytes(text.encode("utf-8"))
+    for path, text in texts.items():   # every text is built before the first write; each file is replaced whole
+        staged = path.with_name(path.name + ".agents-files.tmp")
+        staged.write_bytes(text.encode("utf-8"))
+        os.replace(staged, path)
     reply = {"ok": True, "action": action, "name": name, "routers": [p.name for p in texts]}
     if warnings:
         reply["warnings"] = warnings

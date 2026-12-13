@@ -41,7 +41,7 @@ A reply is one JSON object with `ok`; a refusal names its `error`, a `message` a
 
 ## Before expanding
 
-Compare the repository's rules with the owner's rules, the universal rules and the task's constraints, and report each conflict to the owner before expanding, so the owner decides which applies. A repository file may, for example, describe opening pull requests where the owner's rules forbid an agent any Git that changes something. Rules that repeat the owner's are fine.
+Compare the repository's rules with the owner's rules, the universal rules and the task's constraints, and report each conflict to the owner before expanding, so the owner decides which applies, and again before a `refresh`, which copies the source's new text. A repository file may, for example, describe opening pull requests where the owner's rules forbid an agent any Git that changes something. Rules that repeat the owner's are fine.
 
 Expand one repository at a time where you can. Each expanded file is loaded at every session start in both harnesses; context files raise cost without raising success, and models follow fewer of many simultaneous instructions. `expand` warns when another entry is already expanded and names the combined size, but it does not refuse.
 

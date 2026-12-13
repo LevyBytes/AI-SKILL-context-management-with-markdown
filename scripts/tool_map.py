@@ -227,6 +227,11 @@ def folder_items(root: Path, scripts: Path) -> list[tuple[Path, str]]:
     return [(path, path.relative_to(root).as_posix()) for path in tool_files(scripts)]
 
 
+def child_header(text: str) -> str:
+    """A child map's text: rerunning tool_map.py writes the main map, which writes this file too."""
+    return text.replace("--out <this file>", "--out <the main map, which lists this file under maps:>", 1)
+
+
 def build_maps(root: Path, items: list[tuple[Path, str]], scripts_rel: str, map_path: Path, in_skill: bool) -> tuple[dict[Path, str], list[str]]:
     """Split the map by context: the tools directly in the tool folder go in the map itself, and each subfolder's tools in
     <map folder>/<map stem>/<subfolder>.yaml, which the map lists under maps:, so no file grows past a reference's line limit.
@@ -258,7 +263,10 @@ def build_maps(root: Path, items: list[tuple[Path, str]], scripts_rel: str, map_
                              f"{name}_lints": lints}
         for part, members in parts.items():
             child = map_path.parent / map_path.stem / f"{part}.yaml"
-            maps[child] = text if len(parts) == 1 else build(members, in_skill)[0]
+            if child in maps:
+                problems.append(f"{child.relative_to(root).as_posix()}: two tool folders map to the same file; rename one")
+                continue
+            maps[child] = child_header(text if len(parts) == 1 else build(members, in_skill)[0])
             if maps[child].count("\n") > LINE_LIMIT:
                 problems.append(f"{child.relative_to(root).as_posix()}: passes {LINE_LIMIT} lines; split its tool folder")
             children.append(child.relative_to(root).as_posix())
@@ -292,7 +300,8 @@ def build_folders(root: Path, folders: list[Path], map_path: Path, in_skill: boo
         if child in maps:
             problems.append(f"{child.relative_to(root).as_posix()}: two tool folders map to the same file; rename one")
             continue
-        maps[child], found = build(listed(folder), in_skill)
+        text, found = build(listed(folder), in_skill)
+        maps[child] = child_header(text)
         problems += found
         added.append(child.relative_to(root).as_posix())
     if added:

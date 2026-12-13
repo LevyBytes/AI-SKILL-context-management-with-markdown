@@ -84,6 +84,7 @@ SHELL_TOOLS = {"claude": {"Bash", "PowerShell"}, "codex": {"Bash"}}   # Codex na
 # the hook can rely on, so in Codex entries arrive with apply_patch only.
 DELIVER_TOOLS = {"claude": {"Read", "NotebookRead"} | EDIT_TOOLS["claude"], "codex": EDIT_TOOLS["codex"]}
 DELIVER_BUDGET = 3000    # characters sent with one call; entries left out are sent at the file's next read or edit
+MIN_ROOM = 400          # characters a delivery or reminder needs left in the call's block to be sent with it
 DELIVERED_KEPT = 500     # entry ids a session's state keeps as sent
 # The records sent with a file: Document Type, the label each line starts with, and the statuses that are sent.
 DELIVERED_RECORDS = {"debrief": ("debrief", {"current"}), "gotcha": ("gotcha", {"open", "solved", "deferred"}),
@@ -720,7 +721,7 @@ class Hooks:
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                        "permissionDecisionReason": box["reason"]}}
 
-    def reminder(self):
+    def reminder(self, room=REMIND_BUDGET):
         """Once REMIND_CALLS tool calls have passed since the last delivery of any kind (a session-start block, a
         prompt line, a held call or a reminder), send the task's constraints again with the call about to run."""
         count = self.read_state().get("calls", 0)
@@ -731,7 +732,7 @@ class Hooks:
                  "its constraints. No model wrote this text."]
         for item in mine:
             lines += self.constraint_lines(item)
-        text = self.filled(lines, REMIND_BUDGET, f"{MARKER} Cut here; context/scripts/tasks.py show gives the rest.")
+        text = self.filled(lines, room, f"{MARKER} Cut here; context/scripts/tasks.py show gives the rest.")
 
         def change(state):
             state["calls"] = 0
@@ -763,47 +764,57 @@ class Hooks:
                     meta = json.loads(line[len("- <!-- "):line.index(" --> ")])
                 except ValueError:
                     continue
-                if isinstance(meta, dict) and meta.get("status") in statuses and isinstance(meta.get("id"), str) \
+                if isinstance(meta, dict) and isinstance(meta.get("status"), str) and meta["status"] in statuses and isinstance(meta.get("id"), str) \
                         and isinstance(meta.get("codebase"), list):
                     found.append((label, meta, line[line.index(" --> ") + 5:]))
         return found
 
-    def delivery(self):
+    def delivery(self, budget=DELIVER_BUDGET):
         """The debrief, gotcha and blocker entries that name the file this call reads or edits, each sent once per
-        session and again after a compaction, within DELIVER_BUDGET. A debrief entry whose file has changed since its
-        hash was stamped says so. The hook only reads the records."""
+        session and again after a compaction, within the budget. A debrief entry whose files have changed since their
+        hashes were stamped says so, and is sent again when a file changes after it was sent. An entry left out waits
+        for the file's next read or edit; one too long for any block is named in a closing line instead. The hook only
+        reads the records."""
         if self.data.get("tool_name") not in DELIVER_TOOLS[self.harness]:
             return None
         targets = {os.path.normcase(str(path)): path for path in self.edited_paths()}
         if not targets:
             return None
         sent = set(self.read_state().get("delivered") or [])
-        lines, ids, size = [], [], 0
+        lines, ids, size, too_long = [], [], 0, []
         for label, meta, text in self.coded_entries():
-            if meta["id"] in sent or meta["id"] in ids:
-                continue
             base = self.root / str(meta.get("path") or ".")
-            hit = None
-            for index, item in enumerate(meta["codebase"]):
-                if isinstance(item, str) and os.path.normcase(os.path.normpath(base / item)) in targets:
-                    hit = (index, item)
-                    break
-            if hit is None:
+            hits = [(index, item) for index, item in enumerate(meta["codebase"])
+                    if isinstance(item, str) and os.path.normcase(os.path.normpath(base / item)) in targets]
+            if not hits:
+                continue
+            changed = []
+            hashes = meta.get("hashes")
+            if label == "debrief" and isinstance(hashes, list):
+                for index, item in hits:
+                    real = base / item
+                    with contextlib.suppress(OSError):
+                        now = hashlib.sha256(real.read_bytes()).hexdigest()[:16] if real.is_file() else None
+                        if now and index < len(hashes) and now != hashes[index]:
+                            changed.append((item, now))
+            key = meta["id"] + "".join(f"!{digest}" for _, digest in changed)
+            if key in sent or key in ids:
                 continue
             detail = meta.get("kind") if label == "debrief" else meta.get("status")
-            note = ""
-            hashes = meta.get("hashes")
-            if label == "debrief" and isinstance(hashes, list) and hit[0] < len(hashes):
-                real = base / hit[1]
-                with contextlib.suppress(OSError):
-                    if real.is_file() and hashlib.sha256(real.read_bytes()).hexdigest()[:16] != hashes[hit[0]]:
-                        note = f" {hit[1]} has changed since this was recorded; check it against the code."
+            note = "".join(f" {item} has changed since this was recorded; check it against the code."
+                           for item, _ in changed)
             line = f"- {label} {meta['id']} ({detail}, {meta.get('date')}): {text}{note}"
-            if size + len(line) + 1 > DELIVER_BUDGET:
+            if len(line) + 1 > DELIVER_BUDGET:
+                too_long.append(meta["id"])
+                ids.append(key)
+                continue
+            if size + len(line) + 1 > budget:
                 break
             lines.append(line)
-            ids.append(meta["id"])
+            ids.append(key)
             size += len(line) + 1
+        if too_long:
+            lines.append(f"- {', '.join(too_long)}: too long to send here; read them in the context documents.")
         if not lines:
             return None
         names = ", ".join(self.label(path) for path in targets.values())
@@ -832,9 +843,12 @@ class Hooks:
         if answer and (answer.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny":
             return answer
         parts = [answer["hookSpecificOutput"]["additionalContext"]] if answer else []
-        for name, step in (("delivery", self.delivery), ("reminder", self.reminder)):
+        for name, step, most in (("delivery", self.delivery, DELIVER_BUDGET), ("reminder", self.reminder, REMIND_BUDGET)):
+            room = min(most, BUDGET - sum(len(part) + 1 for part in parts))   # all parts share one block's budget
+            if room < MIN_ROOM:
+                continue   # nothing is marked sent or reset: it goes with a later call
             try:
-                result = step()
+                result = step(room)
             except Exception as error:
                 self.failed = f"{name}: {type(error).__name__}: {error}"
                 continue
@@ -985,7 +999,7 @@ def run_hook(root: Path, harness: str, part, raw: str):
         if output:
             result = "block" if output.get("decision") == "block" else (
                 "deny" if (output.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny" else "sent")
-        if failed:   # the gate or the reminder failed and the call was let through
+        if failed:   # the gate, the delivery or the reminder failed and the call was let through
             result += ", let through after " + failed
     except Exception as error:  # a hook never takes the session down; the failure is logged and, where useful, said
         result = f"error: {type(error).__name__}: {error}"

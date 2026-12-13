@@ -151,7 +151,7 @@ def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[st
             topics = [meta["topic"], *meta["subtopic"]] if isinstance(meta["subtopic"], list) else [meta["topic"]]
             if topics[:len(chain)] != chain or len(topics) < len(chain):
                 fail("placement", path, index + 1, f"topics {' '.join(map(str, topics))} do not belong in this document")
-            elif len(topics) > len(chain) and tool.doc_name(prefix, topics[:len(chain) + 1]) in loaded:
+            elif len(topics) > len(chain) and all(isinstance(t, str) for t in topics) and tool.doc_name(prefix, topics[:len(chain) + 1]) in loaded:
                 fail("placement", path, index + 1, f"belongs in {tool.doc_name(prefix, topics[:len(chain) + 1])}")
             if isinstance(meta["id"], str):
                 earlier = ids.get((prefix, meta["id"]))

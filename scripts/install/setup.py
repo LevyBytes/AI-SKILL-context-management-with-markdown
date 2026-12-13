@@ -1371,7 +1371,11 @@ def initialize_command(s: Session, manifest: Path, apply: bool, report: Path | N
         args.append("--apply")
     if report:
         args += ["--report", str(report)]
-    return python_command(s, skill_script(s, "scripts/initialize-project.py"), *args)
+    script = skill_script(s, "scripts/initialize-project.py")
+    if "python_venv" not in script.read_text(encoding="utf-8"):   # a kept DEVSKILLS copy older than the venv question
+        raise StepFailed(f"{script} predates workspace.python_venv, which this manifest sets; update the skill's "
+                         "DEVSKILLS copy instead of keeping it, then run setup again")
+    return python_command(s, script, *args)
 
 
 def setup_project(s: Session) -> str:

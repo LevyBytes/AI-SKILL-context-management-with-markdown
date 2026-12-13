@@ -125,7 +125,7 @@ def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[st
             topics = [meta["topic"], *meta["subtopic"]] if isinstance(meta["subtopic"], list) else [meta["topic"]]
             if topics[:len(chain)] != chain or len(topics) < len(chain):
                 fail("placement", path, index + 1, f"topics {' '.join(map(str, topics))} do not belong in this document")
-            elif len(topics) > len(chain) and tool.doc_name(topics[:len(chain) + 1]) in loaded:
+            elif len(topics) > len(chain) and all(isinstance(t, str) for t in topics) and tool.doc_name(topics[:len(chain) + 1]) in loaded:
                 fail("placement", path, index + 1, f"belongs in {tool.doc_name(topics[:len(chain) + 1])}")
             if isinstance(meta["id"], str):
                 earlier = ids.get(meta["id"])
@@ -142,7 +142,7 @@ def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[st
                 terms.setdefault(term.casefold(), (path, index + 1))
             if verify_sources:
                 try:
-                    tool.check_source(meta["source"], meta["date"], by_hand=True)
+                    tool.check_source(meta["source"], meta["date"], by_hand=True, copies=home / tool.LOG_COPIES)
                 except tool.Refusal as refusal:
                     fail("source", path, index + 1, refusal.message + (f"; {refusal.fix}" if refusal.fix else ""))
     for topic_key, held in by_topic.items():

@@ -1234,6 +1234,17 @@ def unrequested(url: str) -> str:
     return ""
 
 
+class UnrequestedRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to an address the script requests: one to ScienceDirect or ResearchGate is not
+    followed, and the request ends with why, as a candidate listed there would."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        why = unrequested(newurl)
+        if why:
+            raise StudyError("{0} redirects to {1}, which is not requested: {2}".format(req.full_url, newurl, why))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def document_sources(ids: dict, arxiv_meta: dict, openalex: dict) -> tuple:
     """Return (HTML candidates, PDF candidates) from arXiv and OpenAlex's locations, as (label, URL) pairs. A location
     OpenAlex marks closed (is_oa false) is a publisher's paywalled page, often a doi.org redirect, and is left out."""
@@ -2302,6 +2313,12 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
             files[new] = dict(files.pop(old), name=new)
     for name, data, source in writes + copies:
         files[name] = {"name": name, "sha256": sha256_bytes(data), "source": source, "saved": today}
+    for name in skipped if downloaded_from else []:   # the same bytes, not copied again: the address is still recorded
+        held = files.get(name) or {"name": name, "sha256": sha256_bytes((current_dir / name).read_bytes()),
+                                   "source": "", "saved": today}
+        if not held["source"].startswith("downloaded from "):
+            files[name] = dict(held, source="downloaded from {0}".format(downloaded_from)
+                               + (", " + held["source"] if held["source"] else ""))
     kept = {n for n, _, _ in writes + copies} | {new for _, new in renames}
     record["files"] = sorted((f for n, f in files.items() if n in kept or (current_dir / n).is_file()),
                              key=lambda f: f["name"])
@@ -2410,6 +2427,7 @@ def save_linked(path: Path, out_dir: Path, plan: bool = False) -> list:
 
 
 def main(argv=None) -> int:
+    urllib.request.install_opener(urllib.request.build_opener(UnrequestedRedirects))
     parser = argparse.ArgumentParser(description="Save one study, opinion or documentation page into the research store.")
     parser.add_argument("study", nargs="?",
                         help="arXiv ID, DOI, OpenAlex, PMC or PubMed ID, bare or as a URL, or a web article's address")

@@ -268,7 +268,7 @@ def read_command_line(argv: list) -> SimpleNamespace:
     region_resolution = None
     if v.region_resolution is not None:
         m = re.match(r"^(\d+)[xX](\d+)$", v.region_resolution)
-        if not m:
+        if not m or not int(m.group(1)) or not int(m.group(2)):
             raise UsageError('--region-resolution takes a picture size such as 3840x2160; got "%s".' % v.region_resolution)
         region_resolution = {"w": int(m.group(1)), "h": int(m.group(2))}
     starts = [parse_start(text) for text in v.start or []]
@@ -355,7 +355,8 @@ def first_line(file: str, args: list) -> dict:
 
 def probe_video(ffprobe: str, file: str) -> dict:
     run = run_hidden([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
-                      "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,duration:format=duration",
+                      "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,duration:stream_side_data=rotation:"
+                      "stream_tags=rotate:format=duration",
                       "-of", "json", file], timeout=60)
     if run.returncode != 0:
         return {"error": ((run.stderr or "ffprobe could not read it").strip().splitlines() or ["ffprobe could not read it"])[0]}
@@ -387,7 +388,12 @@ def probe_video(ffprobe: str, file: str) -> dict:
     duration = num(stream.get("duration")) or num((data.get("format") or {}).get("duration")) or 0.0
     frames = int(num(stream.get("nb_frames"))) or jsround(duration * fps)
     nominal = rate(stream.get("r_frame_rate"))
-    return {"width": int(stream["width"]), "height": int(stream["height"]), "fps": fps, "frames": frames,
+    # ffmpeg turns a video whose display matrix or rotate tag says so, so the frames it gives are that size.
+    turns = [item.get("rotation") for item in stream.get("side_data_list") or [] if isinstance(item, dict)]
+    turns.append((stream.get("tags") or {}).get("rotate"))
+    turned = any(abs(int(num(turn))) % 180 == 90 for turn in turns)
+    width, height = (int(stream["height"]), int(stream["width"])) if turned else (int(stream["width"]), int(stream["height"]))
+    return {"width": width, "height": height, "fps": fps, "frames": frames,
             "duration": duration, "uneven_rate": nominal > 0 and abs(nominal - fps) / fps > 0.01}
 
 
@@ -569,7 +575,7 @@ def read_frames(env, job):
         args += ["-ss", js_str(job["from_"])]
     if job["to"] is not None:
         args += ["-to", js_str(job["to"])]
-    args += ["-i", video.file, "-vf", ",".join(filters)]
+    args += ["-i", video.file, "-map", "0:v:0", "-vf", ",".join(filters)]   # the stream ffprobe measured
     args += ["-vsync", "passthrough"] if env.old_ffmpeg else ["-fps_mode", "passthrough"]
     args += ["-f", "rawvideo", "-"]
     try:
@@ -655,14 +661,18 @@ def measure_polarity(frames) -> str:
 
 # ---- reading: Tesseract on every changed frame ---------------------------------------------------------------------
 def run_tesseract(env, s, args: list):
-    """Tesseract's standard output, or "" when it cannot be started; one thread each, as many run side by side."""
+    """Tesseract's standard output; one thread each, as many run side by side. A Tesseract that cannot be started or
+    that fails stops the run with a ToolError, so a failure never reads as a frame without text."""
     command = [env.programs["tesseract"]] + args + (["--tessdata-dir", s.tessdata] if s.tessdata else []) + ["-l", s.language]
     environment = dict(os.environ, OMP_THREAD_LIMIT="1")
     try:
-        run = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        run = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              creationflags=HIDDEN, env=environment)
-    except OSError:
-        return ""
+    except OSError as exc:
+        raise ToolError("Tesseract could not be started: %s" % exc) from None
+    if run.returncode != 0:
+        complaint = run.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise ToolError("Tesseract failed (exit %d): %s" % (run.returncode, complaint[-1] if complaint else "no message"))
     return run.stdout.decode("utf-8", "replace")
 
 

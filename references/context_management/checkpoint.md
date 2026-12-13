@@ -2,7 +2,9 @@
 
 ## What the script keeps
 
-[`checkpoint.py`](../../scripts/context_management/checkpoint.py) keeps a harness's checkpoint as single dated entries, one JSON call at a time. The file is never rewritten as prose, and nothing is appended to it by hand. It stays within 6,000 characters, so [the hooks](hooks.md) can send all of it in one block after a compaction, and recovery does not wait for the agent to open a file.
+[`checkpoint.py`](../../scripts/context_management/checkpoint.py) keeps a task's checkpoint, a file its `create` call makes, as single dated entries, one JSON call at a time. The file is never rewritten as prose, and nothing is appended to it by hand. It stays within 6,000 characters, so [the hooks](hooks.md) can send all of it in one block after a compaction, and recovery does not wait for the agent to open a file.
+
+The checkpoint setup writes for each router, which the router's Resume State links, is hand-written: edit it by hand. checkpoint.py does not keep it, and refuses a call on it, or on any checkpoint its `create` did not make, with `hand_written` and the file left as it is.
 
 The task's own record already holds its approval, its next action, its pending items, its open questions and its files ([tasks](tasks.md)). The checkpoint holds what the task record lacks:
 
@@ -33,7 +35,7 @@ python context/scripts/checkpoint.py --schema
 
 | Call | Changes | Refused when |
 | --- | --- | --- |
-| `create` | A new, empty checkpoint at `file` | The file exists, or the path is outside the project or does not end `.md` |
+| `create` | A new, empty checkpoint at `file` | The file exists, or the path is outside the project, does not end `.md` or ends `_archive.md`, the name of a checkpoint's archive |
 | `add` | One entry of `kind`. For `objective` and `command` it takes the place of the entry there. | The file would pass its budget with only steering entries in it |
 | `supersede` | The entry `id` gets new text, a new id and a new time | No entry has that id |
 | `resolve` | The entry `id` leaves the checkpoint, with a `reason` | No entry has that id |
@@ -55,7 +57,7 @@ Nothing is deleted. An entry that leaves the checkpoint goes, word for word, to 
 
 When an add would take the file past its budget, the oldest entries that record what was seen move to the archive until it fits, and the reply lists their ids in `archived_for_room`. Steering entries are never moved to make room. When they alone fill the file the add is refused: supersede one with shorter text, or resolve one that no longer applies.
 
-A file that holds a line the script did not write, such as a dated section added by hand, fails `check`, and every write is refused until the line is removed. This is what keeps a checkpoint from growing by appended sections.
+A file that holds a line the script did not write, such as a dated section added by hand, fails `check`, and every write is refused until the line is removed. Keep the line's text, delete the line, then send the text with `add` as an entry, so nothing written by hand is lost. This is what keeps a checkpoint from growing by appended sections.
 
 ## When to call
 

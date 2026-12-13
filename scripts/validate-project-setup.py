@@ -865,8 +865,13 @@ def create_directory_link(link: Path, target: Path) -> None:
         os.symlink(target, link, target_is_directory=True)
 
 
+EXPANDED_COPY = re.compile(r"^<!-- agents-file begin .*?^<!-- agents-file end [^\n]*-->$", re.MULTILINE | re.DOTALL)
+
+
 def markdown_link_targets(text: str, router: Path, root: Path) -> set[str]:
-    visible_lines = visible_markdown_lines(text)
+    """The router's local link targets, leaving out the copies agents_files.py expanded from other repositories,
+    whose links belong to their own repository."""
+    visible_lines = visible_markdown_lines(EXPANDED_COPY.sub("", text))
     targets: set[str] = set()
     for match in INLINE_MARKDOWN_LINK.finditer("\n".join(visible_lines)):
         destination = (match.group(1) or match.group(2)).split("#", 1)[0]

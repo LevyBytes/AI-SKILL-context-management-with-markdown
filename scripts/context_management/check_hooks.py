@@ -366,6 +366,11 @@ def check(root: Path):
         if errors:
             row("FAIL", f"{harness} hook errors", f"{len(errors)} since install; last: {errors[-1]['result'][:120]}",
                 "read work/hooks/runs.log and fix the script")
+        let_through = [r for r in mine if ", let through after " in str(r.get("result", ""))]
+        if let_through:   # a gate, delivery or reminder failure: the call ran, but that step did not
+            row("WARN", f"{harness} hook steps failed", f"{len(let_through)} since install; last: "
+                f"{let_through[-1]['result'].split(', let through after ', 1)[1][:120]}",
+                "read work/hooks/runs.log and fix the script")
         missing_turn = [e for e in EVERY_TURN if e not in fired]
         if not fired:
             hint = ("accept the folder's workspace trust and start a new session" if harness == "claude"

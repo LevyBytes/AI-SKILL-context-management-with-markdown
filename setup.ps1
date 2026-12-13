@@ -538,6 +538,7 @@ function Invoke-Setup {
     # Checks before anything is written: room on each drive written to, nuget.org, and the venv folder.
     $problems = New-Object System.Collections.Generic.List[string]
     $installing = $pythonChoice -and $pythonChoice.Action -eq 'install'
+    $madeVenv = $false
     if (-not (Test-PythonExe $venvPython)) {
         $problem = Get-TargetProblem $venv 'The venv folder' 'pyvenv.cfg'
         if ($problem) { $problems.Add($problem) }
@@ -599,11 +600,20 @@ function Invoke-Setup {
         }
         Write-Line "`nMaking the venv $venv"
         $venvPython = New-Venv $base $venv
+        $madeVenv = $true
     }
     Write-Line "`nHanding over to setup.py"
     $arguments = @('-X', 'utf8', '-I', '-B', $SetupPy)
-    if ($Answers) { $arguments += @('--answers', $Answers, '--apply') }
-    return (Invoke-Native $venvPython $arguments)
+    if ($Answers) {
+        $arguments += @('--answers', $Answers)
+        # The owner's yes covered this script's plan only: setup.py's plan, which needs the venv just made, is shown first.
+        if (-not $madeVenv) { $arguments += '--apply' }
+    }
+    $code = Invoke-Native $venvPython $arguments
+    if ($Answers -and $madeVenv) {
+        Write-Line 'setup.py changed nothing yet. Show the owner its plan above, and run again with -Apply only after the owner''s yes.'
+    }
+    return $code
 }
 
 # ------------------------------------------------------------------ self-test

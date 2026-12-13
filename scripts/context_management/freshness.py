@@ -28,7 +28,10 @@ import hashlib
 import json
 import os
 import re
+import shlex
+import stat
 import sys
+from urllib.parse import unquote
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -53,7 +56,7 @@ LARGEST_SOURCE = 2_000_000   # bytes; a larger file is not searched for function
 LISTED_BUDGET = 100_000      # files listed before the function search gives up; names left are counted not checked
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})\s*([\w+-]*)")
 INLINE = re.compile(r"(`+)(.+?)\1")
-LINK = re.compile(r"\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)")
+LINK = re.compile(r"\[[^\]]*\]\(\s*(?:<([^<>\n]+)>|([^)\s<>]+))(?:\s+\"[^\"]*\")?\s*\)")
 FUNCTION = re.compile(r"^([A-Za-z_][\w]*(?:(?:\.|::)[A-Za-z_]\w*)*)\([^()]*\)$")
 VARIABLE = re.compile(r"\$env:(\w+)|\$\{(\w+)\}|\$(\w+)|%(\w+)%")
 PLACEHOLDER = set("<>*?{}[]|")
@@ -188,7 +191,18 @@ def names_in(text: str):
             else:
                 yield number, "path", text
         for match in LINK.finditer(INLINE.sub("", line)):
-            yield number, "link", match.group(1)
+            yield number, "link", unquote(match.group(1) or match.group(2))
+
+
+def command_tokens(text: str) -> list:
+    """The command's words, a quoted path such as "src/my tool.py" kept as one word with its quotes, which
+    path_target strips; text with an unclosed quote splits at whitespace."""
+    lexer = shlex.shlex(text, posix=False)
+    lexer.whitespace_split = True
+    try:
+        return list(lexer)
+    except ValueError:
+        return text.split()
 
 
 def ignored_folders(root: Path) -> set:
@@ -224,7 +238,8 @@ def found_functions(roots: list, wanted: set):
                 if path.suffix.lower() not in SOURCE_SUFFIXES:
                     continue
                 try:
-                    if path.stat().st_size > LARGEST_SOURCE:
+                    info = path.stat()
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > LARGEST_SOURCE:
                         continue
                     text = path.read_text(encoding="utf-8", errors="replace")
                 except OSError:
@@ -256,7 +271,7 @@ def check(root: Path) -> dict:
             if kind == "function":
                 functions.append((relative, number, text))
                 continue
-            tokens = text.split() if kind == "command" else [text]
+            tokens = command_tokens(text) if kind == "command" else [text]
             for token in tokens:
                 state, exists = path_target(token, own, bases)
                 if state == "unchecked":

@@ -56,6 +56,8 @@ READ_ONLY_GIT = frozenset({
 GIT_GLOBAL_FLAGS = frozenset({"--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--glob-pathspecs",
                               "--noglob-pathspecs", "--icase-pathspecs", "--no-replace-objects", "--bare"})
 GIT_GLOBAL_VALUES = ("--git-dir=", "--work-tree=", "--namespace=")
+# Subcommand options that name a program for Git to run: grep's pager and ls-remote's upload-pack.
+GIT_RUNS_PROGRAM = ("-O", "--open-files-in-pager", "--upload-pack")
 MARKER = "[context hooks]"
 LIST_FILE = "TASKS.json"
 ARCHIVE_FILE = "TASKS_archive.json"
@@ -222,7 +224,7 @@ def dump(items) -> str:
 def one_line(value, field, limit=400):
     if not isinstance(value, str) or not value.strip():
         raise Refusal("missing", f"{field} must be text, not empty", field, f"give {field} as one line")
-    if "\n" in value or "\r" in value:
+    if len(f"x{value}x".splitlines()) > 1:   # every separator a reader splitting lines would split at
         raise Refusal("lines", f"{field} must be one line", field, "join it into one line")
     if chr(0x2014) in value:
         raise Refusal("em_dash", f"{field} holds an em dash", field, "use a comma or a new sentence")
@@ -339,6 +341,8 @@ def git_change_reason(argv):
             break
         if arg == "--output" or arg.startswith("--output="):
             return f"{arg} writes a file"
+        if arg.startswith(GIT_RUNS_PROGRAM) or (rest[0] == "ls-remote" and arg.startswith("-u")):
+            return f"{arg} makes Git run another program"
     return None
 
 
@@ -449,7 +453,7 @@ class TaskList:
         if name == "verify":
             # The check can run for minutes, so it runs before the lock is taken; the claim is checked again under it.
             # The debrief is checked first, so a missing one is refused before a long check runs.
-            call = {**call, "_debrief": self.debrief_of(call["debrief"])}
+            call = {**call, "_debrief": self.debrief_of(call["debrief"], call.get("id"))}
             call["_evidence"] = self.gather_evidence(read_list(self.path), call)
         with locked(self.lock):
             items = read_list(self.path)
@@ -528,6 +532,15 @@ class TaskList:
             if handover is not None:
                 takeover += (f", handed over by the owner's message \"{handover['words']}\" (line {handover['line']} "
                              f"of {Path(handover['log']).name})")
+        chosen = call["checkpoint"] if call["checkpoint"] is not None else item.get("checkpoint")
+        if chosen is not None:
+            chosen = one_line(chosen, "checkpoint")
+            sharing = [i for i in items if i is not item and i not in mine and i.get("state") == "in progress"
+                       and i.get("checkpoint")
+                       and (self.root / i["checkpoint"]).resolve() == (self.root / chosen).resolve()]
+            if sharing:
+                raise Refusal("checkpoint_taken", f"{chosen} is the checkpoint of task {sharing[0]['id']}, which is in "
+                              "progress", "checkpoint", "give this task a checkpoint of its own")
         if mine:
             if call["switch"] is None:
                 raise Refusal("one_in_progress", f"this session already holds task {mine[0]['id']}", "switch",
@@ -619,8 +632,8 @@ class TaskList:
         return {"id": item["id"], "state": "verified", "evidence": item["evidence"]}
 
     def debrief_ids(self):
-        """Every entry id in the context folder's debrief documents, read from each entry line's metadata."""
-        found = set()
+        """{id: task} for every entry in the context folder's debrief documents, read from each entry line's metadata."""
+        found = {}
         for path in sorted((self.root / "context").glob("*.md")):
             text = path.read_text(encoding="utf-8", errors="replace")
             if not re.search(r'^Document Type: "debrief"$', text.split("\n---", 1)[0], re.M):
@@ -630,10 +643,10 @@ class TaskList:
                     with contextlib.suppress(ValueError):
                         meta = json.loads(line[len("- <!-- "):line.index(" --> ")])
                         if isinstance(meta, dict) and isinstance(meta.get("id"), str):
-                            found.add(meta["id"])
+                            found[meta["id"]] = meta.get("task")
         return found
 
-    def debrief_of(self, value):
+    def debrief_of(self, value, task=None):
         """What the task learned: the DEBRIEF.md ids it recorded, each one that exists, or one line saying why none."""
         if isinstance(value, str):
             return {"none": one_line(value, "debrief")}
@@ -647,6 +660,10 @@ class TaskList:
         if missing:
             raise Refusal("debrief", f"no DEBRIEF.md entry {missing[0]}", "debrief",
                           "give ids that debrief.py returned for this project")
+        other = [i for i in value if known[i] not in (None, task)]
+        if other:
+            raise Refusal("debrief", f"DEBRIEF.md entry {other[0]} was recorded for task {known[other[0]]}", "debrief",
+                          "give the ids recorded for this task, or ones recorded with no task")
         return {"ids": list(dict.fromkeys(value))}
 
     def gather_evidence(self, items, call):
@@ -707,6 +724,7 @@ class TaskList:
         items.insert(position - 1, item)
         item.setdefault("history", []).append({"at": now(), "state": item["state"], "by": None,
                                                "note": "moved to " + str(position) + ": " + one_line(call["reason"], "reason")})
+        self.trim(item)
         return {"id": item["id"], "position": position}
 
     def do_relink(self, items, call):
@@ -719,6 +737,7 @@ class TaskList:
         item.setdefault("history", []).append({"at": now(), "state": item["state"], "by": None,
                                                "note": f"links {item.get('links')} replaced: {reason}"})
         item["links"] = links
+        self.trim(item)
         return {"id": item["id"], "links": links}
 
     def do_list(self, items, call):

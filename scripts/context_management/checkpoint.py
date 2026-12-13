@@ -80,6 +80,9 @@ class Checkpoint:
         if root.resolve() not in self.path.parents or self.path.suffix != ".md":
             raise Refusal("path", "file must be a .md path inside the project", "file",
                           "give the checkpoint's project-relative path")
+        if self.path.stem.endswith("_archive"):   # <name>_archive.md is the archive of <name>.md
+            raise Refusal("path", "a checkpoint's name may not end _archive.md, which names a checkpoint's archive",
+                          "file", "pick another name")
         self.root = root
         self.archive = self.path.with_name(self.path.stem + "_archive.md")
         self.lock = self.path.with_name("." + self.path.name + ".lock")
@@ -90,7 +93,11 @@ class Checkpoint:
         entries, problems, kind = [], [], None
         if not self.path.exists():
             raise Refusal("missing", f"{self.path.name} does not exist", "file", "send the create call first")
-        for number, line in enumerate(self.path.read_text(encoding="utf-8").splitlines(), 1):
+        lines = self.path.read_text(encoding="utf-8").splitlines()
+        if TITLE not in lines and NOTE not in lines:   # not made by create, such as the checkpoint setup writes
+            raise Refusal("hand_written", f"{self.path.name} is a hand-written checkpoint, which this script does not "
+                          "keep", "file", "edit it by hand, or send create for a checkpoint of the task's own")
+        for number, line in enumerate(lines, 1):
             if not line.strip() or line == TITLE or line == NOTE:
                 continue
             if line.startswith("## "):
@@ -189,18 +196,19 @@ class Checkpoint:
                 if single and sum(1 for e in entries if e[0] == kind) > 1:
                     problems.append(f"more than one entry under {heading}")
             if problems:
-                raise Refusal("invalid", "; ".join(problems), "file", "remove the hand edits; change entries only "
-                              "with this script")
+                raise Refusal("invalid", "; ".join(problems), "file", "keep each line's text, delete the line, then "
+                              "send it with add as an entry; change entries only with this script")
             return {"entries": len(entries), "chars": size, "budget": BUDGET}
         self.holder(call)
         with task_list.locked(self.lock):
             entries, problems = self.read()
             if problems:
-                raise Refusal("invalid", "; ".join(problems), "file", "remove the hand edits first; send check")
+                raise Refusal("invalid", "; ".join(problems), "file", "keep each line's text, delete the line, then "
+                              "send it with add as an entry")
             moved = []
             if action == "add":
                 kind = call.get("kind")
-                if kind not in KINDS:
+                if not isinstance(kind, str) or kind not in KINDS:
                     raise Refusal("invalid_value", "kind must be one of " + ", ".join(sorted(KINDS)), "kind",
                                   "name the kind of entry")
                 text = task_list.one_line(call.get("text"), "text")
@@ -233,7 +241,7 @@ class Checkpoint:
 
 def answer(root: Path, call) -> dict:
     try:
-        if not isinstance(call, dict) or call.get("action") not in SCHEMA:
+        if not isinstance(call, dict) or not isinstance(call.get("action"), str) or call["action"] not in SCHEMA:
             raise Refusal("unknown_action", "the call must be an object with a known action", "action",
                           "run --schema for the calls")
         extra = set(call) - set(SCHEMA[call["action"]])
@@ -326,6 +334,15 @@ def self_test(work: Path) -> int:
     expect("hand_edit_named", "unknown section" in bad.get("message", "") and "not an entry" in bad.get("message", ""),
            bad.get("message"))
     call(False, "add_refused_after_hand_edit", action="add", file=name, kind="observation", text="x")
+    expect("hand_edit_fix_keeps_text", "keep each line's text" in (bad.get("fix") or ""), bad.get("fix"))
+    # A hand-written checkpoint, such as the one setup writes for a router, is refused whole and left as it is.
+    prose = root / "work" / "prose.md"
+    prose.write_text("---\nDocument Type: \"checkpoint\"\n---\n\n# Claude checkpoint\n\n## Next\n\n- Resume.\n",
+                     encoding="utf-8", newline="\n")
+    before = prose.read_bytes()
+    written = call(False, "hand_written_refused", action="add", file="work/prose.md", kind="observation", text="x")
+    expect("hand_written_named", written.get("error") == "hand_written" and "edit it by hand" in (written.get("fix") or "")
+           and "remove" not in (written.get("fix") or "") and prose.read_bytes() == before, written)
     # Only the session holding the task that names a checkpoint may change it; anyone may read it.
     held = "work/held/checkpoint.md"
     call(True, "create_held", action="create", file=held)

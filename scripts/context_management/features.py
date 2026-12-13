@@ -689,14 +689,18 @@ def require(call: dict[str, Any], required: tuple[str, ...], optional: tuple[str
 
 
 def full(lines: list[str]) -> bool:
-    """Whether a document of these lines passes its line limit or its size limit."""
-    return len(lines) > MAX_LINES or sum(len(line) + 1 for line in lines) > MAX_CHARS
+    """Whether a document of these lines passes its line limit or its size limit as finish_document writes it: with
+    the hash, last_modified and count fields it adds when the frontmatter lacks them, as a new document's does."""
+    head = lines[1:frontmatter_end(lines)] if lines[:1] == ["---"] else None
+    added = [] if head is None else [size for field, size in (("hash: ", 73), ("last_modified: ", 38), (f"{COUNT}: ", len(COUNT) + 7))
+             if not any(line.startswith(field) for line in head)]
+    return len(lines) + len(added) > MAX_LINES or sum(len(line) + 1 for line in lines) + sum(added) > MAX_CHARS
 
 
 def one_line(value: Any, field: str) -> str:
     if not isinstance(value, str) or not value.strip() or value != value.strip():
         raise Refusal("invalid_value", f"{field} must be nonempty text without surrounding spaces", field)
-    if "\n" in value or "\r" in value:
+    if len(f"x{value}x".splitlines()) > 1:   # every separator read_doc's line split would split at
         raise Refusal("invalid_value", f"{field} must be one line", field)
     if EM_DASH in value:
         raise Refusal("invalid_value", f"{field} has an em dash, which the project's text rules forbid", field,
@@ -1056,7 +1060,8 @@ def do_adopt(workspace: Workspace, call: dict[str, Any]) -> dict[str, Any]:
     if "text" not in call:
         raise Refusal("missing_field", "missing field text", "text", "give the text of the line added by hand")
     text = one_line(call["text"], "text")
-    found = [(doc, index) for doc in tool_documents(workspace) for index in section_items(doc, "## Entries")
+    found = [(doc, index) for doc in workspace.tree(workspace.resolve(call.get("path"))).values()   # the call's project only
+             for index in section_items(doc, "## Entries")
              if doc.lines[index] == "- " + text]
     if len(found) != 1:
         raise Refusal("unknown_line", f"{len(found)} lines added by hand read '- {text}'", "text",
@@ -1229,6 +1234,9 @@ def do_update(workspace: Workspace, call: dict[str, Any]) -> dict[str, Any]:
     doc.changed = True
     if target is doc:
         doc.lines[index] = line
+        if full(doc.lines):   # longer text: break out, or refuse with nothing written
+            rebalance(workspace, project, tree, doc)
+            doc, index, _, _ = find_entry(tree, identifier)
     else:
         del doc.lines[index]
         drop_empty_section(doc, "## Entries")
@@ -1271,6 +1279,10 @@ def do_frontmatter(workspace: Workspace, call: dict[str, Any]) -> dict[str, Any]
         parent.lines[routes[0]] = f"- [{match['label']}]({name}): {description}"
         parent.changed = True
     set_field(doc, "description", description)
+    for changed in (doc, parent):
+        if changed is not None and full(changed.lines):
+            raise Refusal("document_full", f"{changed.name} would pass 100 lines or its size limit with this "
+                          "description", "description", "shorten the description")
     workspace.write()
     return {"ok": True, "action": "frontmatter", "document": workspace.relative(doc),
             "route": parent.name if parent is not None else None}

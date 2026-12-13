@@ -237,10 +237,14 @@ def ask_venv(default: Path | None, read: Callable[[str], str]) -> Any:
 
 
 def terminal_read(prompt: str) -> str:
-    """Ask on stderr, which --report does not capture, and read the reply from stdin."""
+    """Ask on stderr, which --report does not capture, and read the reply from stdin. The end of input is no reply:
+    it raises EOFError, which stops setup, where an empty line is Enter."""
     sys.stderr.write(prompt)
     sys.stderr.flush()
-    return sys.stdin.readline().rstrip("\r\n")
+    line = sys.stdin.readline()
+    if not line:
+        raise EOFError
+    return line.rstrip("\r\n")
 
 
 # The exit status of an --apply that finished with only template placeholders left, so a caller can tell it apart
@@ -474,7 +478,8 @@ def plan_workspace(plan: Plan, manifest: dict[str, Any]) -> None:
             if not isinstance(current, str) or not isinstance(wanted, str):
                 return False
             try:
-                return V.canonical(V.expand_workspace_value(current, folder_paths)) == V.canonical(wanted)
+                return V.canonical(V.expand_workspace_value(current, folder_paths)) == V.canonical(
+                    V.expand_workspace_value(wanted, folder_paths))
             except ValueError:
                 return False
 
@@ -510,8 +515,11 @@ def plan_venv(plan: Plan, manifest: dict[str, Any]) -> None:
     }
     folder = Path(os.path.abspath(V.expand_workspace_value(venv["path"], folders)))
     # The venv usually sits outside the project, so the plan names it by its full path.
-    if (folder / "pyvenv.cfg").is_file():
+    if (folder / "pyvenv.cfg").is_file() and Path(V.venv_interpreter(str(folder))).is_file():
         plan.actions.append(("KEEP", f"{folder}: the project's venv exists"))
+    elif (folder / "pyvenv.cfg").is_file():
+        plan.conflicts.append(f"{folder}: holds pyvenv.cfg but no interpreter, an unfinished venv; give another folder "
+                              "in workspace.python_venv.path, or empty this one and setup makes the venv there")
     elif not venv["create"]:
         plan.conflicts.append(f"{folder}: the project's venv does not exist; give an existing venv's folder in "
                       "workspace.python_venv.path, or set workspace.python_venv.create to true and setup makes it")
@@ -526,9 +534,13 @@ def plan_venv(plan: Plan, manifest: dict[str, Any]) -> None:
 def create_venv(folder: Path) -> None:
     """Make a venv with the Python that runs setup, hidden. A Python without ensurepip makes one without pip."""
     folder.parent.mkdir(parents=True, exist_ok=True)
-    done = run_hidden([sys.executable, "-m", "venv", str(folder)], {})
-    if done.returncode != 0 and "ensurepip" in (done.stdout or "") + (done.stderr or ""):
-        done = run_hidden([sys.executable, "-m", "venv", "--clear", "--without-pip", str(folder)], {})
+    try:
+        done = run_hidden([sys.executable, "-m", "venv", str(folder)], {})
+        if done.returncode != 0 and "ensurepip" in (done.stdout or "") + (done.stderr or ""):
+            done = run_hidden([sys.executable, "-m", "venv", "--clear", "--without-pip", str(folder)], {})
+    except subprocess.TimeoutExpired:
+        raise SetupError(f"python -m venv {folder} ran past two minutes and was stopped; the folder may hold an "
+                         "unfinished venv, which the next setup run reports") from None
     if done.returncode != 0 or not (folder / "pyvenv.cfg").is_file():
         raise SetupError(f"python -m venv {folder} failed: {((done.stderr or done.stdout) or '').strip()[-400:]}")
 
@@ -2217,7 +2229,11 @@ def setup_main(args: argparse.Namespace) -> int:
             undecided = False  # planning reports what is wrong with the manifest
         if undecided:
             prefix = args.name_prefix or str((data.get("project") or {}).get("name_prefix") or "")
-            venv = ask_venv(default_venv(root, prefix), terminal_read)
+            try:
+                venv = ask_venv(default_venv(root, prefix), terminal_read)
+            except EOFError:
+                print("STOPPED  the input ended before the venv question was answered; nothing was changed")
+                return 1
     return initialize(manifest_path, root, args.apply, name_prefix=args.name_prefix, venv=venv)
 
 
