@@ -18,7 +18,7 @@ Run `scripts\validate-project-setup.py` with Python 3.12 or newer, giving it the
 
 It refuses duplicate JSON keys, constants outside the JSON standard and TOML that does not parse, and it reads TOML with the standard library's `tomllib` in the interpreter that runs it.
 
-It resolves the workspace folders before comparing their order with the manifest's, and requires every declared root to exist. When `project.name_prefix` is not empty, the project folder's name must start with it. Python and harness settings are checked only where the manifest declares them. For the project's venv, `python_venv` fails while `workspace.python_venv` is undecided or names a folder with no `pyvenv.cfg`, `python_path_resolved` fails when the workspace's interpreter is not the venv's, and `python_venv_separate` warns when the venv is the one that runs the context scripts. Each harness's access roots, Codex's `exclude_tmpdir_env_var` and the temp folders are checked separately.
+It resolves the workspace folders before comparing their order with the manifest's, and requires every declared root to exist. When `project.name_prefix` is not empty, the project folder's name must start with it. Python and harness settings are checked only where the manifest declares them. For the project's venv, `python_venv` fails while `workspace.python_venv` is undecided or names a folder with no `pyvenv.cfg`, and `python_path_resolved` fails when the workspace's interpreter is not the venv's. Each harness's access roots, Codex's `exclude_tmpdir_env_var` and the temp folders are checked separately.
 
 The workspace's `files.eol` setting and the manifest must both select LF as the line ending for text files.
 

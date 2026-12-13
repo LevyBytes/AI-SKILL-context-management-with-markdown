@@ -10,7 +10,6 @@ It exits 1 when it reports a problem.
 from __future__ import annotations
 
 import argparse
-import errno
 import hashlib
 import json
 import os
@@ -186,10 +185,10 @@ def publish(partial: Path, target: Path) -> None:
         os.link(partial, target)
     except FileExistsError:
         raise
-    except OSError:  # a file system without hard links; on Windows a rename also refuses a name in use
-        if target.exists():
-            raise FileExistsError(errno.EEXIST, "a file of that name is already there", str(target))
-        os.rename(partial, target)
+    except OSError:  # a file system without hard links: the name is reserved first, so nothing made since is replaced
+        reserved = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)   # FileExistsError when a file is there
+        os.close(reserved)
+        os.replace(partial, target)
         return
     try:
         partial.unlink()
@@ -237,7 +236,33 @@ def start_over(handle, size: int, previous: Path, target: Path, modes: tuple[str
     return 0
 
 
+LOCK_STALE = 600   # seconds after which a run's lock is taken as left by a run that stopped
+
+
 def update(source: Path, first: Path, hours: float, now: float, say: Callable[[str], None]) -> int:
+    """Bring the log's copy up to date, one run at a time: a second run while one holds the copy's lock changes
+    nothing, so two runs never write the same copy or temporary file."""
+    lock = first.with_name(first.name + ".lock")
+    first.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if lock.exists() and time.time() - lock.stat().st_mtime > LOCK_STALE:
+            lock.unlink()
+        handle = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        say(f"PROBLEM: another run is copying this log now ({lock.name}). Nothing changed; run again once it ends.")
+        return 1
+    try:
+        os.write(handle, str(os.getpid()).encode())
+        os.close(handle)
+        return copy_log(source, first, hours, now, say)
+    finally:
+        try:
+            lock.unlink()
+        except OSError:
+            pass
+
+
+def copy_log(source: Path, first: Path, hours: float, now: float, say: Callable[[str], None]) -> int:
     numbered = format_copies(first)
     copies = [path for path in [first, *(path for _, path in numbered)] if path.is_file()]
     copy = copies[-1] if copies else first
@@ -530,6 +555,41 @@ def run_self_test(work: Path) -> int:
             assert family(halted) == {first.name, target.name}
             return "an interrupted recovery leaves no new copy, and running again finishes it with the earlier copy intact and no third copy"
 
+        def one_run_at_a_time() -> str:
+            busy = rollouts / "rollout-2026-01-02T03-04-05-0005.jsonl"
+            busy.write_bytes(rollout_bytes("0005", "legacy", ["a"]))
+            lock = dest / f"{busy.name}.lock"
+            dest.mkdir(parents=True, exist_ok=True)
+            lock.write_text("another run", encoding="utf-8")
+            assert call_log(busy) == 1 and not (dest / busy.name).exists(), quiet
+            assert any("another run is copying this log" in line for line in quiet), quiet
+            assert lock.read_text(encoding="utf-8") == "another run"
+            os.utime(lock, (time.time() - LOCK_STALE - 5,) * 2)   # left by a run that stopped
+            assert call_log(busy) == 0 and (dest / busy.name).read_bytes() == busy.read_bytes() and not lock.exists()
+            return "a second run while one holds the copy's lock changes nothing, and a stale lock is taken over"
+
+        def publish_without_links() -> str:
+            made, taken = dest / "made.partial", dest / "taken.jsonl"
+            made.write_bytes(b"new\n")
+            taken.write_bytes(b"kept\n")
+            saved = os.link
+
+            def no_links(*_: object) -> None:
+                raise OSError("no hard links here")
+            os.link = no_links
+            try:
+                try:
+                    publish(made, taken)
+                    raise AssertionError("an existing copy was replaced")
+                except FileExistsError:
+                    pass
+                assert taken.read_bytes() == b"kept\n" and made.is_file()
+                publish(made, dest / "free.jsonl")
+            finally:
+                os.link = saved
+            assert (dest / "free.jsonl").read_bytes() == b"new\n" and not made.exists()
+            return "without hard links a copy is published only to a free name, never over a file already there"
+
         def format_unexplained() -> str:
             drifted = rollouts / "rollout-2026-01-02T03-04-05-0004.jsonl"
             first = dest / drifted.name
@@ -581,7 +641,8 @@ def run_self_test(work: Path) -> int:
             ("line_numbers", line_numbers), ("nothing_new", nothing_new), ("log_rewritten", log_rewritten),
             ("log_shorter", log_shorter), ("log_missing", log_missing), ("format_change", format_change),
             ("format_resume", format_resume), ("format_shorter", format_shorter), ("format_interrupted", format_interrupted),
-            ("format_unexplained", format_unexplained), ("codex_detection", codex_detection),
+            ("format_unexplained", format_unexplained), ("one_run_at_a_time", one_run_at_a_time),
+            ("publish_without_links", publish_without_links), ("codex_detection", codex_detection),
             ("no_session", no_session), ("dest_outside", dest_outside),
         ]:
             check(name, test)

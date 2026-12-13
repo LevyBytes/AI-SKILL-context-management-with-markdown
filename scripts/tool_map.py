@@ -314,6 +314,10 @@ def build_folders(root: Path, folders: list[Path], map_path: Path, in_skill: boo
         else:
             lines[2:2] = ["maps:", *(f"  - {scalar(child)}" for child in added)]
         maps[map_path] = "\n".join(lines)
+    if others:   # regenerating needs every folder the map was built from, or the others' maps are reported as leftovers
+        more = "".join(f" --scripts {folder.relative_to(root).as_posix()}" for folder in others)
+        maps = {path: text.replace("--scripts <tool folder>", "--scripts <tool folder>" + more, 1)
+                for path, text in maps.items()}
     return maps, problems
 
 
@@ -525,7 +529,8 @@ def run_self_test(work: Path) -> int:
         "map_two_folders",
         not problems and set(maps) == {two_map, copied_map} and "maps:\n  - context/TOOLS/context_scripts.yaml\ntools:\n" in maps[two_map]
         and "path: context/scripts/copied_tool.py" in maps[copied_map] and "copied_tool" not in maps[two_map]
-        and not clean and any("context_scripts.yaml maps no current tool folder" in item for item in one_folder),
+        and not clean and any("context_scripts.yaml maps no current tool folder" in item for item in one_folder)
+        and all("--scripts <tool folder> --scripts context/scripts --out" in text for text in maps.values()),
         f"a second tool folder gets a map of its own, listed in the main map; checking both folders is clean, and "
         f"checking the first alone reports the second's map ({problems}, {clean}, {one_folder})",
     )

@@ -1234,6 +1234,31 @@ def unrequested(url: str) -> str:
     return ""
 
 
+class UnrequestedRedirect(StudyError):
+    """A redirect to a page the script never requests, with that page's address and why it is not requested."""
+
+    def __init__(self, source: str, target: str, why: str):
+        super().__init__("{0} redirects to {1}, which is not requested: {2}".format(source, target, why))
+        self.target, self.why = target, why
+
+
+class Redirected(str):
+    """Why a candidate gave no copy, when it redirected to a page the script never requests: the note for that page,
+    as a candidate listed there would get, with the page's address."""
+
+    def __new__(cls, why: str, target: str):
+        value = super().__new__(cls, why)
+        value.target = target
+        return value
+
+
+def tried_entry(label: str, url: str, why: str) -> dict:
+    """One tried candidate; a blocked redirect is listed under the page it leads to, with where it came from."""
+    if isinstance(why, Redirected):
+        return {"source": label, "url": why.target, "result": str(why), "redirected_from": url}
+    return {"source": label, "url": url, "result": why}
+
+
 class UnrequestedRedirects(urllib.request.HTTPRedirectHandler):
     """Follow a redirect only to an address the script requests: one to ScienceDirect or ResearchGate is not
     followed, and the request ends with why, as a candidate listed there would."""
@@ -1241,7 +1266,7 @@ class UnrequestedRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         why = unrequested(newurl)
         if why:
-            raise StudyError("{0} redirects to {1}, which is not requested: {2}".format(req.full_url, newurl, why))
+            raise UnrequestedRedirect(req.full_url, newurl, why)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -1465,6 +1490,8 @@ def fetch_document(label: str, url: str, want: str, declared: Optional[list] = N
         else:
             data, charset = http_get(url, urllib.parse.urlsplit(url).hostname or "the site", PDF_ACCEPT,
                                      timeout=DOC_TIMEOUT), None
+    except UnrequestedRedirect as err:
+        return None, Redirected(err.why, err.target)
     except StudyError as err:
         return None, str(err)
     if data is None:
@@ -1536,7 +1563,7 @@ def find_document(ids: dict, arxiv_meta: dict, openalex: dict, links: tuple = ()
             found, why = fetch_document(label, url, want, declared if want == "html" else None)
             if found:
                 return (found[0], found[1], url), tried
-            tried.append({"source": label, "url": url, "result": why})
+            tried.append(tried_entry(label, url, why))
     # The given links supplement the platforms: tried last, each a page or a PDF by its address. arXiv's own
     # addresses keep arXiv's pacing.
     declared = []
@@ -1553,7 +1580,7 @@ def find_document(ids: dict, arxiv_meta: dict, openalex: dict, links: tuple = ()
             found, why = fetch_document(fetch_label, url, want, declared if stage is not declared else None)
             if found:
                 return (found[0], found[1], url), tried
-            tried.append({"source": label, "url": url, "result": why})
+            tried.append(tried_entry(label, url, why))
     return None, tried
 
 
@@ -2314,10 +2341,11 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
     for name, data, source in writes + copies:
         files[name] = {"name": name, "sha256": sha256_bytes(data), "source": source, "saved": today}
     for name in skipped if downloaded_from else []:   # the same bytes, not copied again: the address is still recorded
-        held = files.get(name) or {"name": name, "sha256": sha256_bytes((current_dir / name).read_bytes()),
-                                   "source": "", "saved": today}
+        final = dict(renames).get(name, name)   # under the name the file ends with; its bytes are read where it is now
+        held = files.get(final) or {"name": final, "sha256": sha256_bytes((current_dir / name).read_bytes()),
+                                    "source": "", "saved": today}
         if not held["source"].startswith("downloaded from "):
-            files[name] = dict(held, source="downloaded from {0}".format(downloaded_from)
+            files[final] = dict(held, source="downloaded from {0}".format(downloaded_from)
                                + (", " + held["source"] if held["source"] else ""))
     kept = {n for n, _, _ in writes + copies} | {new for _, new in renames}
     record["files"] = sorted((f for n, f in files.items() if n in kept or (current_dir / n).is_file()),
@@ -3171,6 +3199,36 @@ def run_self_test(work: Path) -> int:
                                                                add_files=(str(local / "paper.pdf"),))), "different")
         return (entry["source"].startswith("copied from ") and entry["sha256"] == sha256_bytes(b"%PDF local")
                 and again["skipped"] == ["paper.pdf"] and refused)
+
+    @check("downloaded_from_final_name", "--downloaded-from for a file already held goes to the name it ends with")
+    def _():
+        root, local = temporary / "add-renamed", temporary / "local-renamed"
+        local.mkdir()
+        (local / "paper.pdf").write_bytes(b"%PDF-1.4 held")
+        net = lambda: network({"doi:10.1509/jmr.13.0350": work_doi})
+        run(net(), lambda: save_study("10.1509/jmr.13.0350", root, add_files=(str(local / "paper.pdf"),),
+                                      want_document=False))
+        page = "https://www.researchgate.net/publication/1"
+        again = run(net(), lambda: save_study("10.1509/jmr.13.0350", root, add_files=(str(local / "paper.pdf"),),
+                                              downloaded_from=page))
+        names = {f["name"]: f["source"] for f in again["record"]["files"]}
+        final = again["record"].get("document")
+        return (again["skipped"] == ["paper.pdf"] and final and final != "paper.pdf" and "paper.pdf" not in names
+                and names[final].startswith("downloaded from " + page))
+
+    @check("redirect_listed_for_browser", "a candidate that redirects to ResearchGate is listed under the ResearchGate "
+           "page with its browser note, never requested")
+    def _():
+        target = "https://www.researchgate.net/publication/2_x"
+
+        def redirects(url, *args, **kwargs):
+            raise UnrequestedRedirect(url, target, unrequested(target))
+        with mock.patch.object(module, "http_get", side_effect=redirects), \
+                mock.patch.object(module, "fetch_page", side_effect=redirects):
+            found, why = fetch_document("Bing link", "https://example.org/paper.pdf", "pdf")
+        entry = tried_entry("Bing link", "https://example.org/paper.pdf", why)
+        return (found is None and entry["url"] == target and entry["result"] == BROWSER_NOTE
+                and entry["redirected_from"] == "https://example.org/paper.pdf")
 
     @check("add_file_as", "--add-file-as copies under the given name; a path or hidden name is refused")
     def _():

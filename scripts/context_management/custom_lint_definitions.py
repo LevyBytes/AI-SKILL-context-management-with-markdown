@@ -41,7 +41,8 @@ TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 
 def documents(docs: Path) -> list[Path]:
     """Every Markdown file in the docs folder whose frontmatter names this tool's Document Type, valid name or not."""
-    return sorted(path for path in docs.glob("*.md") if document_type(path) == tool.DOCUMENT_TYPE)
+    home = tool.doc_name([])   # the home document is read whatever type it claims, so a wrong type is reported
+    return sorted(path for path in docs.glob("*.md") if document_type(path) == tool.DOCUMENT_TYPE or path.name == home)
 
 
 def document_type(path: Path) -> str | None:
@@ -53,7 +54,8 @@ def document_type(path: Path) -> str | None:
     return tool.get_field(tool.Doc(path, lines), tool.TYPE_FIELD)
 
 
-def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[str], None] = print) -> int:
+def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[str], None] = print,
+         log_copies: Path | None = None) -> int:
     problems: list[tuple[str, str, int, str]] = []
     counts = {"documents": 0, "entries": 0}
 
@@ -142,7 +144,7 @@ def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[st
                 terms.setdefault(term.casefold(), (path, index + 1))
             if verify_sources:
                 try:
-                    tool.check_source(meta["source"], meta["date"], by_hand=True, copies=home / tool.LOG_COPIES)
+                    tool.check_source(meta["source"], meta["date"], by_hand=True, copies=log_copies or home / tool.LOG_COPIES)
                 except tool.Refusal as refusal:
                     fail("source", path, index + 1, refusal.message + (f"; {refusal.fix}" if refusal.fix else ""))
     for topic_key, held in by_topic.items():
@@ -240,6 +242,22 @@ def self_test(work: Path) -> int:
         status, lines = run_lint(home, docs, verify=True)
         if status != 0:
             raise AssertionError("sources written by the tool must verify:\n" + "\n".join(lines))
+        # A log rewritten since it was cited verifies from the project's copies folder, wherever the manifest puts it.
+        live = base / "session.jsonl"
+        kept = live.read_bytes()
+        custom = home / "logs" / "copies"
+        custom.mkdir(parents=True)
+        (custom / live.name).write_bytes(kept)
+        live.write_bytes(b'{"type": "summary"}\n' + kept)   # every cited line moves down one
+        try:
+            lines = []
+            moved_status = lint(home, docs, True, lines.append)
+            copied_status = lint(home, docs, True, lines.append, log_copies=custom)
+            if moved_status != 1 or copied_status != 0:
+                raise AssertionError(f"--log-copies must verify a rewritten log's citations ({moved_status}, "
+                                     f"{copied_status}):\n" + "\n".join(lines[-5:]))
+        finally:
+            live.write_bytes(kept)
         clean = base / "clean"
         shutil.copytree(docs, clean)
         main_doc = f"{tool.KIND}.md"
@@ -320,6 +338,14 @@ def self_test(work: Path) -> int:
             raise AssertionError("a document of another Document Type must be left to its own lint:\n" + "\n".join(lines))
         shutil.rmtree(docs)
         shutil.copytree(clean, docs)
+        main_doc = docs / tool.doc_name([])
+        main_doc.write_text(main_doc.read_text(encoding="utf-8").replace(
+            f'Document Type: "{tool.DOCUMENT_TYPE}"', 'Document Type: "other"', 1), encoding="utf-8", newline="\n")
+        status, lines = run_lint(home, docs)
+        if status != 1 or not any("Document Type" in line for line in lines):
+            raise AssertionError("the home document with a wrong Document Type must be reported:\n" + "\n".join(lines))
+        shutil.rmtree(docs)
+        shutil.copytree(clean, docs)
         edit(docs / alpha, " holds.", " holds well.")
         tool.run({"action": "frontmatter"}, home, docs)
         status, lines = run_lint(home, docs, verify=True)
@@ -345,6 +371,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project-root", type=Path, help="the project's folder")
     parser.add_argument("--docs", default="context", help="the documents' folder, relative to the project root")
     parser.add_argument("--verify-sources", action="store_true", help="also check every source against its session log, or its copy in work/codex_sessions once the log was rewritten")
+    parser.add_argument("--log-copies", type=Path, help="the session log copies folder, relative to the project root, when the manifest's context.session_log_copies is not work/codex_sessions")
     parser.add_argument("--self-test", action="store_true", help="run the self-test on sample projects")
     parser.add_argument("--work", type=Path, help="an approved folder for the self-test's sample files")
     args = parser.parse_args(argv)
@@ -359,7 +386,9 @@ def main(argv: list[str] | None = None) -> int:
     if not docs.is_dir():
         print(f"REFUSED  {docs} is not a folder")
         return 2
-    return lint(home, docs, args.verify_sources)
+    copies = None if args.log_copies is None else (args.log_copies if args.log_copies.is_absolute()
+                                                   else home / args.log_copies)
+    return lint(home, docs, args.verify_sources, log_copies=copies)
 
 
 if __name__ == "__main__":

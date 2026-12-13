@@ -58,6 +58,7 @@ STEPS_SENT = 5         # a task's newest steps sent in the state blocks; the res
 SENT_KEPT = 60         # the records of blocks sent that a session's state keeps
 RULES_PARTS = ("rules", "rules2")   # the SessionStart parts that send the first and second universal rules blocks
 STATE_PARTS = ("state", "state2")   # the SessionStart parts that send the first and second state blocks
+CHECKPOINT_NOTE = "<!-- Written only by context/scripts/checkpoint.py"   # the note checkpoint.py's create writes
 CHECKPOINT_PART = "checkpoint"       # the SessionStart part that sends the checkpoint this session's task names
 # After a compaction the first call that is not a read is refused once, with the state as the reason. A read cannot
 # change anything, so reads pass; a shell command can, and cannot be told from a read, so Codex, which reads through
@@ -72,7 +73,7 @@ GATE_ALSO_HELD = 14      # other calls refused once each while a hold is open, b
 REMIND_CALLS = 60        # tool calls since the last delivery before the task's constraints are sent again. Every prompt and held call restarts the count; replayed on real sessions, 60 gives a median of two a window
 REMIND_BUDGET = BUDGET   # characters for that reminder: the constraints are sent whole when a block can hold them
 # The universal rules with this topic outrank every other rule. They are sent first at session start and again with
-# every prompt, whatever their tags, and never cut.
+# every prompt, whatever their tags, each whole, as many as a block holds; the rest are counted and named.
 SAFETY_TOPIC = "safety"
 SAFETY_HEADING = "Safety rules, which outrank every other rule:"
 WRITES_KEPT = 50
@@ -423,6 +424,12 @@ class Hooks:
             body = path.read_text(encoding="utf-8").strip()
         except OSError:
             return f"{head}\n\n{MARKER} The task names this checkpoint, and it cannot be read."
+        front = body.split("\n---", 1)[0] if body.startswith("---") else ""
+        if CHECKPOINT_NOTE not in body and not re.search(r'^Document Type: "checkpoint"$', front, re.M):
+            # Only a checkpoint is sent unasked: one checkpoint.py keeps, or one whose frontmatter names it a checkpoint.
+            return (f"{head}\n\n{MARKER} The task names {name}, which is not a checkpoint: it has neither "
+                    "checkpoint.py's note nor frontmatter with Document Type \"checkpoint\", so it is not sent. "
+                    "Open it yourself only if it is this task's checkpoint.")
         room = BUDGET - len(head) - 2 - NOTE_ROOM
         if len(body) <= room:
             return f"{head}\n\n{body}"
@@ -437,20 +444,24 @@ class Hooks:
         return head + "\n\n" + "\n".join(kept) + "\n" + note[:NOTE_ROOM]
 
     def rules_blocks(self):
-        """([first block, second block or None], rules): the safety rules first, never cut, then the other runtime
+        """([first block, second block or None], rules): the safety rules first, each whole, then the other runtime
         universal rules in document order, as many as fit in the first block's BUDGET, the rest in the second's, which
         `--part rules2` sends. Rules that fit in neither are left out, and the second block's last line counts them
         and names where to read them."""
         rules = self.universal_rules()
         safety = self.universal_rules(safety=True)
         sent_first = {rid for rid, _ in safety}
+        safety_lines = [f"- {rid}: {text}" for rid, text in safety]
         lines = [f"- {rid}: {text}" for rid, text in rules if rid not in sent_first] or ["- none tagged runtime"]
         top = [self.header("Universal rules tagged runtime"), ""]
         intro = "From context/UNIVERSAL.md and the topic documents it routes, each in force:"
         if safety:
-            top += [SAFETY_HEADING] + [f"- {rid}: {text}" for rid, text in safety] + [""]
-            intro = "The other rules from context/UNIVERSAL.md and the topic documents it routes, each in force:"
-        heads = (top + [intro],
+            # The safety rules come first and take both blocks before any other rule, as many as fit.
+            lines = [SAFETY_HEADING, *safety_lines, "",
+                     "The other rules from context/UNIVERSAL.md and the topic documents it routes, each in force:",
+                     *lines]
+            intro = None
+        heads = (top + ([intro] if intro else []),
                  [self.header("Universal rules tagged runtime, continued"), "",
                   "The rest of the rules from those documents, each in force:"])
         blocks, rest = [], lines
@@ -464,9 +475,15 @@ class Hooks:
                 size += 1 + len(line)
             rest = rest[len(taken):]
             blocks.append("\n".join(head + taken) if taken else None)
+        rest = [line for line in rest if line.startswith("- ") and line != "- none tagged runtime"]
         if rest:
+            unsent = sum(line in safety_lines for line in rest)
             note = (f"- {len(rest)} more rules tagged runtime did not fit in these two blocks; read them in "
                     "context/UNIVERSAL.md and the topic documents it routes.")
+            if unsent:
+                note = (f"- NOT COMPLETE: {unsent} safety rules and {len(rest) - unsent} other rules did not fit in "
+                        "these two blocks. Before acting, read the safety rules in context/UNIVERSAL.md and the topic "
+                        "documents it routes.")
             blocks[1] = (blocks[1] or "\n".join(heads[1])) + "\n" + note
         return blocks, rules
 
@@ -483,9 +500,26 @@ class Hooks:
             first = f" Ready: [{ready[0]['id']}] {ready[0]['text']}." if ready else ""
             line = f"{who}: no task in progress.{first} File changes need a task, recorded with context/scripts/tasks.py."
         line = line[:LINE_BUDGET]
-        safety = self.universal_rules(safety=True)
-        first = [f"{MARKER} {SAFETY_HEADING}"] + [f"- {rid}: {text}" for rid, text in safety] if safety else []
-        return "\n".join(first + [line] + notices)
+        safety = [f"- {rid}: {text}" for rid, text in self.universal_rules(safety=True)]
+        first = [f"{MARKER} {SAFETY_HEADING}"] if safety else []
+        # The safety rules first, as many as fit in one block with the task line; the rest are counted and named.
+        room = BUDGET - OVERFLOW_ROOM - len(line) - 1 - len(first[0] if first else "")
+        for n, rule in enumerate(safety):
+            if len(rule) + 1 > room:
+                first.append(f"- NOT COMPLETE: {len(safety) - n} more safety rules did not fit. Before acting, read "
+                             "them in context/UNIVERSAL.md and the topic documents it routes.")
+                break
+            first.append(rule)
+            room -= len(rule) + 1
+        tail = [line]
+        for notice in notices:   # rule change notices take what room is left
+            if len(notice) + 1 > room:
+                tail.append(f"{MARKER} More rules changed than fit here; read context/UNIVERSAL.md and "
+                            "context/OWNER_DECISIONS.md.")
+                break
+            tail.append(notice)
+            room -= len(notice) + 1
+        return "\n".join(first + tail)
 
     def changes(self, state, kind, rules):
         """Notices for rules added, changed or withdrawn since this session last received them."""
@@ -797,7 +831,9 @@ class Hooks:
                         now = hashlib.sha256(real.read_bytes()).hexdigest()[:16] if real.is_file() else None
                         if now and index < len(hashes) and now != hashes[index]:
                             changed.append((item, now))
-            key = meta["id"] + "".join(f"!{digest}" for _, digest in changed)
+            # each changed file by its own path and new hash, so a change to another file is never taken as sent
+            key = meta["id"] + "".join(f"!{os.path.normcase(os.path.normpath(base / item))}@{digest}"
+                                         for item, digest in changed)
             if key in sent or key in ids:
                 continue
             detail = meta.get("kind") if label == "debrief" else meta.get("status")
@@ -1216,11 +1252,14 @@ def self_test(work: Path) -> int:
     expect("checkpoint_sent_whole", all(text in sent for text in ("Finish the oversized task", "No Git; the owner's "
            "line 1", "Editing the list by hand is refused", "## Dead ends", note_name)) and "Cut here" not in sent
            and len(sent) <= BUDGET, sent[:400])
-    (over / note_name).write_text("# Checkpoint\n\n" + "".join(f"- hand line {n} " + "y" * 180 + "\n"
+    (over / note_name).write_text("---\nDocument Type: \"checkpoint\"\n---\n\n# Checkpoint\n\n" + "".join(f"- hand line {n} " + "y" * 180 + "\n"
                                                               for n in range(80)), encoding="utf-8")
     sent = ctx(run_hook(over, "claude", CHECKPOINT_PART, json.dumps(data))[0] or {})
     expect("oversized_checkpoint_cut_and_named", len(sent) <= BUDGET and "hand line 0 " in sent and
            "hand line 79 " not in sent and f"{MARKER} Cut here" in sent, [len(sent), sent[-300:]])
+    (over / note_name).write_text("# Notes\n\nPROJECT TEXT THAT IS NOT A CHECKPOINT\n", encoding="utf-8")
+    sent = ctx(run_hook(over, "claude", CHECKPOINT_PART, json.dumps(data))[0] or {})
+    expect("non_checkpoint_named_not_sent", "is not a checkpoint" in sent and "NOT A CHECKPOINT" not in sent, sent)
     (over / note_name).unlink()
     sent = ctx(run_hook(over, "claude", CHECKPOINT_PART, json.dumps(data))[0] or {})
     expect("missing_checkpoint_said", "cannot be read" in sent, sent)
@@ -1365,6 +1404,27 @@ def self_test(work: Path) -> int:
            "in force whether sent or not" in lines[1] and "NOT COMPLETE" in lines[1] and "Before acting, read" in
            lines[1], [len(p) for p in parts] + [sent_rules, lines[1]])
 
+    # Safety rules past one block take the second, and those past both are counted and named, never sent over BUDGET.
+    unsafe = work / "many-safety"
+    (unsafe / "context").mkdir(parents=True, exist_ok=True)
+    (unsafe / "context" / "UNIVERSAL.md").write_text("# Universal\n\n## Entries\n\n" + "".join(
+        f'- <!-- {{"id": "5afe{n:08x}", "tags": ["runtime"], "topic": "safety"}} --> {pad("safety", n, 300)}\n'
+        for n in range(1, 81)) + '- <!-- {"id": "0the00000001", "tags": ["runtime"], "topic": "scope"} --> Other.\n',
+        encoding="utf-8")
+    many = Hooks(unsafe, "claude", {"session_id": "S"})
+    blocks, _ = many.rules_blocks()
+    joined = "\n".join(block for block in blocks if block)
+    sent_safety = [n for n in range(1, 81) if f"- 5afe{n:08x}:" in joined]
+    prompt = many.prompt_line([], [])
+    in_prompt = sum(f"- 5afe{n:08x}:" in prompt for n in range(1, 81))
+    expect("safety_rules_past_both_blocks_are_named",
+           all(block and len(block) <= BUDGET for block in blocks) and sent_safety == list(range(1, len(sent_safety) + 1))
+           and 0 < len(sent_safety) < 80 and f"NOT COMPLETE: {80 - len(sent_safety)} safety rules and 1 other" in blocks[1]
+           and SAFETY_HEADING in blocks[0],
+           [len(block or "") for block in blocks] + [len(sent_safety), (blocks[1] or "")[-200:]])
+    expect("prompt_safety_rules_within_budget", len(prompt) <= BUDGET and 0 < in_prompt < 80
+           and f"NOT COMPLETE: {80 - in_prompt} more safety rules" in prompt, [len(prompt), in_prompt])
+
     tight = work / "tight"
     rules_file(tight, 30)
     (tight / "context" / "UNIVERSAL.md").write_text("# Universal\n\n## Entries\n\n", encoding="utf-8")
@@ -1508,6 +1568,26 @@ def self_test(work: Path) -> int:
     out, _ = hook("claude", "PreToolUse", "D2", tool_name="Read", tool_input={"file_path": str(store)})
     expect("delivery_warns_changed_file", "de0000000001" in ctx(out) and "src/store.py has changed since" in ctx(out),
            ctx(out))
+    # Two files of one entry changed to the same bytes are two changes: the second is sent too.
+    pair_a, pair_b = root / "src" / "pair_a.py", root / "src" / "pair_b.py"
+    pair_a.write_bytes(b"A = 1\n")
+    pair_b.write_bytes(b"B = 1\n")
+    record("DEBRIEF.md", "debrief", [
+        ({"id": "de0000000001", "path": ".", "kind": "root-cause", "status": "current", "date": "2026-12-12",
+          "codebase": ["src/store.py"], "hashes": [sha]}, "The store loses writes without its lock."),
+        ({"id": "de0000000003", "path": ".", "kind": "co-change", "status": "current", "date": "2026-12-12",
+          "codebase": ["src/pair_a.py", "src/pair_b.py"],
+          "hashes": [hashlib.sha256(p.read_bytes()).hexdigest()[:16] for p in (pair_a, pair_b)]},
+         "The two pair files change together.")])
+    hook("claude", "PreToolUse", "D4", tool_name="Read", tool_input={"file_path": str(pair_a)})
+    pair_a.write_bytes(b"SAME = 1\n")
+    out, _ = hook("claude", "PreToolUse", "D4", tool_name="Read", tool_input={"file_path": str(pair_a)})
+    first_change = ctx(out)
+    pair_a.write_bytes(b"A = 1\n")
+    pair_b.write_bytes(b"SAME = 1\n")
+    out, _ = hook("claude", "PreToolUse", "D4", tool_name="Read", tool_input={"file_path": str(pair_b)})
+    expect("delivery_keyed_by_file_and_hash", "src/pair_a.py has changed since" in first_change
+           and "src/pair_b.py has changed since" in ctx(out), [first_change, ctx(out)])
     out, _ = hook("codex", "PreToolUse", "E", tool_name="apply_patch",
                   tool_input={"command": "*** Begin Patch\n*** Update File: src/other.py\n@@\n-x\n+y\n*** End Patch\n"})
     expect("delivery_on_codex_patch", "blocker b0000000000c (open" in ctx(out), ctx(out))

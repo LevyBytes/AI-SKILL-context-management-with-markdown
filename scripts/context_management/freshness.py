@@ -199,6 +199,7 @@ def command_tokens(text: str) -> list:
     path_target strips; text with an unclosed quote splits at whitespace."""
     lexer = shlex.shlex(text, posix=False)
     lexer.whitespace_split = True
+    lexer.commenters = ""   # a # inside an argument, such as a fragment or a format string, is not a comment
     try:
         return list(lexer)
     except ValueError:
@@ -355,6 +356,7 @@ def self_test(work: Path) -> int:
     (root / "ignored").mkdir()
     (root / "src" / "app.py").write_text("def present():\n    return 1\n", encoding="utf-8")
     (root / "src" / "run.sh").write_text("echo\n", encoding="utf-8")
+    (root / "src" / "my tool.py").write_text("\n", encoding="utf-8")
     (root / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
     (root / "ignored" / "lib.py").write_text("def hidden():\n    pass\n", encoding="utf-8")
     (root / ".gitignore").write_text("ignored/\n", encoding="utf-8")
@@ -385,6 +387,7 @@ def self_test(work: Path) -> int:
         "- Root first: `src/core.rs` is the root's src, not the repository's.",
         "- A whole folder gone: `context/scripts/tool.py` is checked, `storytold/craft-i18n` is not.",
         "- A workspace folder's notes/ does not hide the repository's `notes/plan.md`.",
+        "- Spaces: [spaced](src/my%20tool.py), [angled](<src/my tool.py>), `python \"src/my tool.py\" --tag a#b src/after_hash.py`.",
         "```bash",
         "$ python src/old_tool.py --check",
         "python src/app.py",
@@ -403,6 +406,7 @@ def self_test(work: Path) -> int:
         ("CLAUDE.md", "command", "src/old_tool.py"), ("AGENTS.md", "link", "docs/brief.md"),
         ("CLAUDE.md", "path", "crates/gone.rs"), ("CLAUDE.md", "path", "/docs/missing.md"),
         ("CLAUDE.md", "path", "src/core.rs"), ("CLAUDE.md", "path", "context/scripts/tool.py"),
+        ("CLAUDE.md", "command", "src/after_hash.py"),
     }
     results = [
         ("finds_each_stale_name", stale == expected, sorted(stale ^ expected)),

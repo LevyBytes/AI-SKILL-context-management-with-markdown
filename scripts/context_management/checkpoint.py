@@ -94,7 +94,7 @@ class Checkpoint:
         if not self.path.exists():
             raise Refusal("missing", f"{self.path.name} does not exist", "file", "send the create call first")
         lines = self.path.read_text(encoding="utf-8").splitlines()
-        if TITLE not in lines and NOTE not in lines:   # not made by create, such as the checkpoint setup writes
+        if NOTE not in lines:   # the note only create writes; a hand-written file, such as setup's checkpoint, lacks it
             raise Refusal("hand_written", f"{self.path.name} is a hand-written checkpoint, which this script does not "
                           "keep", "file", "edit it by hand, or send create for a checkpoint of the task's own")
         for number, line in enumerate(lines, 1):
@@ -126,7 +126,19 @@ class Checkpoint:
         return "\n".join(lines) + "\n"
 
     def to_archive(self, moved):
-        """Append entries to the archive, word for word, each with why it left the checkpoint."""
+        """Append entries to the archive, word for word, each with why it left the checkpoint. An entry the archive
+        already holds for the same reason, left by a call whose checkpoint write then failed, is not added again."""
+        held = set()
+        if self.archive.exists():
+            for line in self.archive.read_text(encoding="utf-8").splitlines():
+                found = ENTRY.match(line)
+                if found:
+                    try:
+                        meta = json.loads(found.group(1))
+                    except ValueError:
+                        continue
+                    held.add((meta.get("id"), meta.get("why")))
+        moved = [m for m in moved if (m[1].get("id"), m[3]) not in held]
         if not moved:
             return
         head = "" if self.archive.exists() else (f"# Checkpoint archive\n\n<!-- Entries moved out of "
@@ -199,8 +211,10 @@ class Checkpoint:
                 raise Refusal("invalid", "; ".join(problems), "file", "keep each line's text, delete the line, then "
                               "send it with add as an entry; change entries only with this script")
             return {"entries": len(entries), "chars": size, "budget": BUDGET}
-        self.holder(call)
-        with task_list.locked(self.lock):
+        # The task list's lock is held from the claim check through the write, always before the checkpoint's own, so a
+        # handover in tasks.py cannot fall between them and an outgoing holder's write cannot land after it.
+        with task_list.locked(task_list.TaskList(self.root).lock), task_list.locked(self.lock):
+            self.holder(call)
             entries, problems = self.read()
             if problems:
                 raise Refusal("invalid", "; ".join(problems), "file", "keep each line's text, delete the line, then "
@@ -327,6 +341,26 @@ def self_test(work: Path) -> int:
     expect("full_names_the_fix", refused.get("error") == "full" and "supersede" in (refused.get("fix") or ""), refused)
     expect("full_changes_nothing", "one more" not in (root / full).read_text(encoding="utf-8")
            and not (root / "work/task/full_archive.md").exists())
+    # A checkpoint write that fails after its entries were archived is sent again: the archive gets no second row.
+    retry = "work/retry/checkpoint.md"
+    call(True, "create_retry", action="create", file=retry)
+    gone = call(True, "add_retry", action="add", file=retry, kind="subgoal", text="finish the retry case")
+    real_write = task_list.write_atomic
+
+    def fail_once(*args, **kwargs):
+        task_list.write_atomic = real_write
+        raise OSError("the disk is full")
+    task_list.write_atomic = fail_once
+    try:
+        answer(root, {"action": "resolve", "file": retry, "harness": "claude", "session": "A", "id": gone["id"],
+                      "reason": "done"})
+    except OSError:
+        pass
+    finally:
+        task_list.write_atomic = real_write
+    call(True, "resolve_retried", action="resolve", file=retry, id=gone["id"], reason="done")
+    rows = (root / "work/retry/checkpoint_archive.md").read_text(encoding="utf-8").count(gone["id"])
+    expect("retry_archives_once", rows == 1, rows)
     # A hand edit is found, and stops further writes until removed.
     with path.open("a", encoding="utf-8", newline="\n") as handle:
         handle.write("\n## Addition 2026-01-01\n\n- free prose\n")
@@ -369,6 +403,56 @@ def self_test(work: Path) -> int:
     call(True, "create_free", action="create", file="work/free/checkpoint.md")
     call(True, "a_checkpoint_no_task_names_stays_open", action="add", file="work/free/checkpoint.md", session="B",
          kind="observation", text="B's own")
+    # A generic title is not the writer's mark: only the note create writes makes a file managed.
+    titled = root / "work" / "titled.md"
+    titled.write_text(f"{TITLE}\n\n## Objective\n\n", encoding="utf-8", newline="\n")
+    refused = call(False, "title_alone_is_hand_written", action="add", file="work/titled.md", kind="observation",
+                   text="x")
+    expect("title_alone_named_hand_written", refused.get("error") == "hand_written", refused)
+    # A handover that commits while a write waits for the task list wins: the outgoing holder's write is refused.
+    import threading
+    gate = threading.Event()
+    reply = {}
+
+    def outgoing_write():
+        gate.wait()
+        reply.update(answer(root, {"action": "add", "file": held, "harness": "claude", "session": "A",
+                                   "kind": "observation", "text": "late write by A"}))
+    with task_list.locked(tl.lock):
+        writer = threading.Thread(target=outgoing_write)
+        writer.start()
+        gate.set()
+        writer.join(0.5)
+        expect("write_waits_for_the_task_list", writer.is_alive() and not reply, reply)
+        items = task_list.read_list(tl.path)
+        for item in items:
+            if item["id"] == task["id"]:
+                item["claim"] = {"harness": "claude", "session": "C", "at": task_list.now()}
+        task_list.write_atomic(tl.path, json.dumps(items, indent=1, ensure_ascii=False) + "\n")
+    writer.join(15)
+    expect("outgoing_write_refused_after_handover", reply.get("error") == "not_claimed"
+           and "late write by A" not in (root / held).read_text(encoding="utf-8"), reply)
+    # Unblocking checks the checkpoint again: another task may have taken it while this one was blocked.
+    blocked = tl.run({"action": "block", "id": task["id"], "harness": "claude", "session": "C", "kind": "dependency",
+                      "reason": "waits", "blocker_id": None})
+    if blocked.get("state") == "blocked":
+        second = tl.run({"action": "add", "text": "Second task", "target": "docs/b.md", "depends_on": [], "links": [],
+                         "check": None, "allowed": ["edit docs/b.md"], "excluded": ["Git"],
+                         "origin": {"log": str(log), "line": 1, "words": "do it"}})
+        took = tl.run({"action": "start", "id": second["id"], "harness": "claude", "session": "D", "next": "n",
+                       "checkpoint": held, "switch": None})
+        try:
+            tl.run({"action": "unblock", "id": task["id"], "harness": "claude", "session": "C", "next": "n",
+                    "origin": None})
+            unblocked = "accepted"
+        except task_list.Refusal as refusal:
+            unblocked = refusal.code
+        expect("unblock_refuses_a_taken_checkpoint", took.get("state") == "in progress"
+               and unblocked == "checkpoint_taken"
+               and next(i for i in task_list.read_list(tl.path) if i["id"] == task["id"])["state"] == "blocked",
+               [took, unblocked])
+    else:
+        expect("unblock_refuses_a_taken_checkpoint", False, blocked)
     failed = [r for r in results if not r["passed"]]
     print(json.dumps({"ok": not failed, "cases": len(results), "failed": failed}, indent=1, ensure_ascii=False))
     return 0 if not failed else 1

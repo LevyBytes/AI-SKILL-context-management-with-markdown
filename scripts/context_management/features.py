@@ -608,8 +608,9 @@ class Workspace:
         return tree
 
     def write(self) -> list[str]:
-        """Stage every changed document beside its target, then swap them all in, so a failure while staging leaves
-        every document as it was."""
+        """Stage every changed document beside its target, each in a temporary file created for it alone with the
+        document's own mode, then swap them all in. A failure while staging leaves every document as it was; a failure
+        while swapping puts back the documents already swapped, so the next call sees the tree as it was."""
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         changed = [doc for doc in self.cache.values() if doc.changed]
         staged = []
@@ -619,16 +620,33 @@ class Workspace:
                 if "\r" in text or EM_DASH in text:
                     raise Refusal("document_text", f"{doc.name} would hold a carriage return or an em dash",
                                   fix="repair the document by hand; see the manual")
-                temporary = doc.path.with_name(doc.path.name + ".writing")
-                temporary.write_bytes(text.encode("utf-8"))
-                staged.append((temporary, doc.path))
+                handle, name = tempfile.mkstemp(prefix=doc.path.name + ".", suffix=".writing", dir=doc.path.parent)
+                staged.append((Path(name), doc.path))
+                with os.fdopen(handle, "wb") as out:
+                    out.write(text.encode("utf-8"))
+                os.chmod(name, doc.path.stat().st_mode & 0o7777 if doc.path.exists() else 0o644)
         except BaseException:
             for temporary, _ in staged:
                 with contextlib.suppress(OSError):
                     temporary.unlink()
             raise
-        for temporary, target in staged:
-            os.replace(temporary, target)
+        swapped = []
+        try:
+            for temporary, target in staged:
+                before = target.read_bytes() if target.exists() else None
+                os.replace(temporary, target)
+                swapped.append((target, before))
+        except BaseException:
+            for target, before in reversed(swapped):
+                with contextlib.suppress(OSError):
+                    if before is None:
+                        target.unlink()
+                    else:
+                        target.write_bytes(before)
+            for temporary, _ in staged:
+                with contextlib.suppress(OSError):
+                    temporary.unlink()
+            raise
         return [doc.name for doc in changed]
 
     def relative_path(self, path: Path) -> str:
@@ -689,12 +707,17 @@ def require(call: dict[str, Any], required: tuple[str, ...], optional: tuple[str
 
 
 def full(lines: list[str]) -> bool:
-    """Whether a document of these lines passes its line limit or its size limit as finish_document writes it: with
-    the hash, last_modified and count fields it adds when the frontmatter lacks them, as a new document's does."""
-    head = lines[1:frontmatter_end(lines)] if lines[:1] == ["---"] else None
-    added = [] if head is None else [size for field, size in (("hash: ", 73), ("last_modified: ", 38), (f"{COUNT}: ", len(COUNT) + 7))
-             if not any(line.startswith(field) for line in head)]
-    return len(lines) + len(added) > MAX_LINES or sum(len(line) + 1 for line in lines) + sum(added) > MAX_CHARS
+    """Whether a document of these lines passes its line limit or its size limit as finish_document writes it: a copy
+    is finished, with its hash, last_modified and refreshed count, and measured. A document of exactly the limit fits."""
+    if lines[:1] == ["---"] and frontmatter_end(lines):
+        probe = Doc(Path(PROBE_NAME), list(lines))
+        finish_document(probe, PROBE_STAMP)
+        lines = probe.lines
+    return len(lines) > MAX_LINES or sum(len(line) + 1 for line in lines) > MAX_CHARS
+
+
+PROBE_NAME = "probe.md"                  # the copy full() finishes is never written
+PROBE_STAMP = "2000-01-01T00:00:00Z"     # the width of every last_modified finish_document writes
 
 
 def one_line(value: Any, field: str) -> str:
@@ -889,7 +912,11 @@ def log_path(value: str) -> Path:
         raise Refusal("invalid_value", "source.log must be an absolute path to a .jsonl session log", "source.log")
     if not path.is_file():
         raise Refusal("source_missing", f"{value} does not exist", "source.log", "cite a session log on disk")
-    return Path(os.path.realpath(path))
+    real = Path(os.path.realpath(path))
+    if real.suffix.lower() != ".jsonl":   # the path saved is the real one, which the lint checks again on reading
+        raise Refusal("invalid_value", f"{value} leads to {real.name}, not a .jsonl session log", "source.log",
+                      "cite the session log itself")
+    return real
 
 
 def check_source(source: Any, date: str, by_hand: bool = False, copies: Path | None = None) -> dict[str, Any]:
@@ -1174,6 +1201,7 @@ def add_entry(workspace: Workspace, project: Project, meta: dict[str, Any], text
     created, moved = rebalance(workspace, project, tree, target)
     doc, index, _, _ = find_entry(tree, meta["id"])
     workspace.write()
+    doc, index, _, _ = find_entry(tree, meta["id"])   # after the write: finishing a new document adds frontmatter lines
     return {"ok": True, "action": "add", "id": meta["id"], "path": project.portable, "document": workspace.relative(doc),
             "line": index + 1, "lines": len(doc.lines), "created": created, "moved": moved}
 
@@ -1244,6 +1272,7 @@ def do_update(workspace: Workspace, call: dict[str, Any]) -> dict[str, Any]:
         rebalance(workspace, project, tree, target)
         doc, index, _, _ = find_entry(tree, identifier)
     workspace.write()
+    doc, index, _, _ = find_entry(tree, identifier)   # after the write: finishing a new document adds frontmatter lines
     return {"ok": True, "action": "update", "id": identifier, "document": workspace.relative(doc), "line": index + 1}
 
 
@@ -1312,13 +1341,15 @@ def locked(docs: Path) -> Iterator[None]:
             if time.monotonic() > deadline:
                 raise Refusal("busy", f"another call is writing these {LABEL} documents", fix="send the call again") from None
             time.sleep(0.1)
+    mark = f"{os.getpid()} {time.time_ns()}".encode()   # this call's own, so it never removes another call's lock
     try:
-        os.write(handle, str(os.getpid()).encode())
+        os.write(handle, mark)
         os.close(handle)
         yield
     finally:
         with contextlib.suppress(OSError):
-            lock.unlink()
+            if lock.read_bytes() == mark:
+                lock.unlink()
 
 
 def run(call: Any, home: Path, docs: Path) -> dict[str, Any]:
@@ -1552,6 +1583,7 @@ def self_test(work: Path) -> int:
             for n in range(10, 100):
                 reply = entry(str(ledger), n, ["alpha", "beta", "gamma"][n % 3], ["one"])
                 checks.assertTrue(reply["ok"], reply)
+                checks.assertIn(f'"id": "{reply["id"]}"', (docs / Path(reply["document"]).name).read_text(encoding="utf-8").split("\n")[reply["line"] - 1], reply)   # the line after finishing
             tree_docs = sorted(path.name for path in docs.glob("Ledger_FEATURES*.md"))
             checks.assertEqual(tree_docs, ["Ledger_FEATURES.md", "Ledger_FEATURES_alpha.md", "Ledger_FEATURES_beta.md",
                                            "Ledger_FEATURES_gamma.md"])
@@ -1570,6 +1602,7 @@ def self_test(work: Path) -> int:
             for n in range(100, 400):
                 reply = entry(str(other), n, "core", [f"s{n % 4}"] + (["deep"] if n % 2 else []))
                 checks.assertTrue(reply["ok"], reply)
+                checks.assertIn(f'"id": "{reply["id"]}"', (docs / Path(reply["document"]).name).read_text(encoding="utf-8").split("\n")[reply["line"] - 1], reply)   # the line after finishing
             release_docs = sorted(path.name for path in docs.glob("Release_FEATURES*.md"))
             checks.assertIn("Release_FEATURES_core.md", release_docs)
             checks.assertIn("Release_FEATURES_core_s0.md", release_docs)
@@ -1577,6 +1610,44 @@ def self_test(work: Path) -> int:
                 checks.assertLessEqual(len(path.read_text(encoding="utf-8").splitlines()), MAX_LINES, path.name)
                 checks.assertNotIn(b"\r", path.read_bytes())
             results.append("breakout in two steps")
+            # A write that fails while swapping documents in puts back the ones it swapped: the tree stays as it was.
+            names = sorted(path.name for path in docs.glob("*.md"))[:2]
+            before = {name: (docs / name).read_bytes() for name in names}
+            failing = Workspace(home, docs)
+            for name in names:
+                failing.doc(name).changed = True
+            real_replace, swaps = os.replace, []
+
+            def second_fails(source, target):
+                if swaps:
+                    raise OSError("the disk is full")
+                real_replace(source, target)
+                swaps.append(target)
+            os.replace = second_fails
+            try:
+                failing.write()
+                checks.fail("a failed swap was reported as written")
+            except OSError:
+                pass
+            finally:
+                os.replace = real_replace
+            checks.assertEqual({name: (docs / name).read_bytes() for name in names}, before)
+            checks.assertEqual(list(docs.glob("*.writing")), [])
+            results.append("a failed swap puts back what it swapped")
+            # A call removes only its own lock: one taken over meanwhile, as a stale lock is, stays with its new holder.
+            with locked(docs):
+                (docs / f".{LABEL}.lock").write_bytes(b"another call")
+            checks.assertEqual((docs / f".{LABEL}.lock").read_bytes(), b"another call")
+            (docs / f".{LABEL}.lock").unlink()
+            # The path saved for a log is its real one, so a .jsonl name leading to another file is refused.
+            real_realpath = os.path.realpath
+            os.path.realpath = lambda value, *args, **kwargs: str(Path(str(value)).with_suffix(".txt"))
+            try:
+                with checks.assertRaises(Refusal):
+                    log_path(str(log))
+            finally:
+                os.path.realpath = real_realpath
+            results.append("own lock only, and real log paths")
 
             MAX_LINES = 30
             full = None
@@ -1595,6 +1666,18 @@ def self_test(work: Path) -> int:
             checks.assertFalse(over_limit([long_line] * (MAX_CHARS // 1000)))
             checks.assertTrue(over_limit([long_line] * (MAX_CHARS // 1000 + 1)))
             checks.assertLess(MAX_CHARS // 1000 + 1, MAX_LINES)
+            # The size is measured as the document is written: a finished document of exactly MAX_CHARS fits, and one
+            # more character does not, with the hash, last_modified and count finish_document adds counted at their width.
+            head = ["---", 'description: "Open when testing sizes."', "---", "", "# Sizes", ""]
+
+            def finished_size(lines):
+                probe = Doc(Path(PROBE_NAME), list(lines))
+                finish_document(probe, PROBE_STAMP)
+                return sum(len(line) + 1 for line in probe.lines)
+            filler = MAX_CHARS - finished_size(head + [""])
+            checks.assertEqual(finished_size(head + ["y" * filler]), MAX_CHARS)
+            checks.assertFalse(over_limit(head + ["y" * filler]))
+            checks.assertTrue(over_limit(head + ["y" * (filler + 1)]))
             results.append("full by size under the line limit")
 
             reply = entry(str(inventory), 6, "core", ["start"])

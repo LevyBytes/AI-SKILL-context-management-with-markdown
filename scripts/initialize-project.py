@@ -179,8 +179,15 @@ class VenvUndecided(SetupError):
 
 
 VENV_EXISTING_QUESTION = "Do you have an already existing venv you would like to use for this project?"
-# The answer build_plan gets when nobody was asked; None is an answer, the owner's no to both questions.
+# The answer build_plan gets when nobody was asked; None is an answer, a project with no Python.
 NOT_ASKED = object()
+
+
+def shared_venv() -> dict[str, Any] | None:
+    """The answer no to both questions gives: the venv that runs the context tools, shared with the project, or None
+    when the tools run from no venv."""
+    toolkit = V.toolkit_venv()
+    return {"path": str(toolkit), "create": False} if toolkit is not None else None
 
 
 def default_venv(root: Path, prefix: str) -> Path | None:
@@ -204,11 +211,13 @@ def venv_questions(root: Path, prefix: str) -> VenvUndecided:
     each answer gives."""
     default = default_venv(root, prefix)
     created = {"path": str(default) if default is not None else "<a new folder>", "create": True}
+    shared = shared_venv()
     lines = [
         f"1. {VENV_EXISTING_QUESTION} If yes, set workspace.python_venv to "
         '{"path": "<the venv\'s folder, the one holding pyvenv.cfg>", "create": false}.',
-        f"2. If not: {venv_create_question(default)} If yes, set it to {json.dumps(created)}; if no, set it to null "
-        "and the project gets no Python environment.",
+        f"2. If not: {venv_create_question(default)} If yes, set it to {json.dumps(created)}; if no, set it to "
+        + (f"{json.dumps(shared)}, and the project shares the venv that runs the context tools." if shared else
+           "null, and the project gets no Python environment."),
     ]
     return VenvUndecided("workspace.python_venv is undecided: ask the owner the questions above, record the answer in "
                          "the manifest and run setup again. Setup makes the venv with python -m venv and changes no "
@@ -228,12 +237,15 @@ def ask_venv(default: Path | None, read: Callable[[str], str]) -> Any:
             if (Path(folder) / "pyvenv.cfg").is_file():
                 return {"path": os.path.abspath(folder), "create": False}
             read(f"{folder} holds no pyvenv.cfg, so it is no venv. Press Enter to try again. ")
+    shared = shared_venv()
+    other = f"share {shared['path']}, the venv that runs the context tools" if shared else "none"
     if default is None:
-        folder = read(f"{venv_create_question(None)} Give the folder, or Enter for none: ").strip().strip('"')
-        return {"path": os.path.abspath(folder), "create": True} if folder else None
-    while (reply := read(f"{venv_create_question(default)} [Y/n] ").strip().lower()) not in {"", "y", "yes", "n", "no"}:
+        folder = read(f"{venv_create_question(None)} Give the folder, or Enter to {other}: ").strip().strip('"')
+        return {"path": os.path.abspath(folder), "create": True} if folder else shared
+    while (reply := read(f"{venv_create_question(default)} n is {other}. [y/N] ").strip().lower()) not in {
+            "", "y", "yes", "n", "no"}:
         pass
-    return {"path": str(default), "create": True} if reply in {"", "y", "yes"} else None
+    return {"path": str(default), "create": True} if reply in {"y", "yes"} else shared
 
 
 def terminal_read(prompt: str) -> str:
@@ -485,6 +497,16 @@ def plan_workspace(plan: Plan, manifest: dict[str, Any]) -> None:
 
         merge_value(data, [*settings_path, "python.defaultInterpreterPath"], V.venv_interpreter(venv_path), added, conflicts,
                     resolves_to)
+    elif venv is None:
+        # A project switched to no venv keeps the values an earlier run wrote; name them, and leave them to the owner.
+        settings = data.get("settings") if isinstance(data.get("settings"), dict) else {}
+        env = settings.get(V.WINDOWS_TERMINAL_ENV) if isinstance(settings.get(V.WINDOWS_TERMINAL_ENV), dict) else {}
+        for key, value in (("python.defaultInterpreterPath", settings.get("python.defaultInterpreterPath")),
+                           (f"{V.WINDOWS_TERMINAL_ENV}.PROJECT_PYTHON_VENV", env.get("PROJECT_PYTHON_VENV"))):
+            if value is not None:
+                plan.actions.append(("WARNING", f"{plan.label(path)}: {key} is {value}, from the venv this project "
+                                     "used before workspace.python_venv became null; setup leaves it, remove it if "
+                                     "the project no longer uses that venv"))
     # Each project skill link is excluded from search too, or a search walks into the skill folder it points to.
     exclusions = [str(item) for item in V.require_list(contract.get("required_search_exclusions", []), "workspace.required_search_exclusions")]
     exclusions += [entry["link"] for entry in manifest_skill_links(manifest)]
@@ -515,7 +537,14 @@ def plan_venv(plan: Plan, manifest: dict[str, Any]) -> None:
     }
     folder = Path(os.path.abspath(V.expand_workspace_value(venv["path"], folders)))
     # The venv usually sits outside the project, so the plan names it by its full path.
-    if (folder / "pyvenv.cfg").is_file() and Path(V.venv_interpreter(str(folder))).is_file():
+    complete = (folder / "pyvenv.cfg").is_file() and Path(V.venv_interpreter(str(folder))).is_file()
+    if complete and venv["create"] and venv_owner(folder) != V.canonical(plan.root):
+        # create asks for a venv of the project's own: one made for another project, or the toolkit's, is not reused
+        # unless the manifest says so with create false.
+        plan.conflicts.append(f"{folder}: already holds a venv that setup did not make for this project; give a new "
+                              "folder in workspace.python_venv.path, or set workspace.python_venv.create to false to "
+                              "use this venv on purpose")
+    elif complete:
         plan.actions.append(("KEEP", f"{folder}: the project's venv exists"))
     elif (folder / "pyvenv.cfg").is_file():
         plan.conflicts.append(f"{folder}: holds pyvenv.cfg but no interpreter, an unfinished venv; give another folder "
@@ -531,7 +560,18 @@ def plan_venv(plan: Plan, manifest: dict[str, Any]) -> None:
                              "PATH is not changed"))
 
 
-def create_venv(folder: Path) -> None:
+VENV_OWNER = ".context-management-project"   # in a venv setup made: the project it was made for
+
+
+def venv_owner(folder: Path) -> str | None:
+    """The project a venv was made for by setup, or None for a venv setup did not make."""
+    try:
+        return (folder / VENV_OWNER).read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def create_venv(folder: Path, project: Path | None = None) -> None:
     """Make a venv with the Python that runs setup, hidden. A Python without ensurepip makes one without pip."""
     folder.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -543,6 +583,8 @@ def create_venv(folder: Path) -> None:
                          "unfinished venv, which the next setup run reports") from None
     if done.returncode != 0 or not (folder / "pyvenv.cfg").is_file():
         raise SetupError(f"python -m venv {folder} failed: {((done.stderr or done.stdout) or '').strip()[-400:]}")
+    if project is not None:   # the next run keeps it as this project's own
+        (folder / VENV_OWNER).write_text(V.canonical(project) + "\n", encoding="utf-8")
 
 
 def plan_claude(plan: Plan, manifest: dict[str, Any]) -> None:
@@ -1159,7 +1201,7 @@ def build_plan(manifest_path: Path, root: Path, name_prefix: str | None = None, 
 def apply_plan(plan: Plan) -> None:
     # The venv comes first: when python -m venv fails, nothing else has been written.
     for folder in plan.venvs:
-        create_venv(folder)
+        create_venv(folder, plan.root)
     for folder in plan.folders:
         folder.mkdir(parents=True, exist_ok=True)
     for path, data in plan.writes.items():
@@ -1803,9 +1845,15 @@ def run_self_test(work: Path) -> int:
             answers = {
                 "existing": ask_venv(default, scripted(["y", str(existing)])),
                 "existing-retry": ask_venv(default, scripted(["y", str(temporary), "", str(existing)])),
-                "create": ask_venv(default, scripted(["n", ""])),
-                "none": ask_venv(default, scripted(["", "n"])),
+                "create": ask_venv(default, scripted(["n", "y"])),
+                "shared": ask_venv(default, scripted(["", ""])),
             }
+            saved_toolkit = V.toolkit_venv
+            V.toolkit_venv = lambda: None   # tools run from no venv: no to both is no venv
+            try:
+                answers["none"] = ask_venv(default, scripted(["", "n"]))
+            finally:
+                V.toolkit_venv = saved_toolkit
             printed = []
             status = initialize(manifest, root, apply=False, out=printed.append, venv=answers["create"])
         finally:
@@ -1818,11 +1866,12 @@ def run_self_test(work: Path) -> int:
             "init_venv_answers",
             default == temporary / "devroot" / "Python" / "venvs" / "fixture_project"
             and answers == {"existing": wanted_existing, "existing-retry": wanted_existing,
-                            "create": {"path": str(default), "create": True}, "none": None}
+                            "create": {"path": str(default), "create": True}, "shared": shared_venv(), "none": None}
             and status == 0 and not root.exists()
             and any(line.startswith("UPDATE") and "the owner's answer" in line for line in printed)
             and any(line.startswith("CREATE") and str(default) in line and "PATH is not changed" in line for line in printed),
-            f"the terminal answers give an existing venv, a new one under DEVROOT or none, and the plan saves the "
+            f"the terminal answers give an existing venv, a new one under DEVROOT, the tools' venv shared, or none "
+            f"when the tools run from no venv, and the plan saves the "
             f"answer and makes the venv only with --apply ({answers}, {default}, exit {status})",
         )
 
@@ -1862,6 +1911,39 @@ def run_self_test(work: Path) -> int:
             and resolved == PLACEHOLDERS_LEFT and (made / "pyvenv.cfg").is_file(),
             f"switching venvs is refused with one conflict for the interpreter and one for the terminal's venv, and "
             f"setting those two values in the workspace file resolves it ({conflicts}, exit {refused} then {resolved})",
+        )
+
+        # A switch to no venv leaves the two values the earlier run wrote, named as warnings, never conflicts.
+        data["workspace"]["python_venv"] = None
+        manifest.write_bytes(json_bytes(data))
+        dropped = build_plan(manifest, root)
+        warned = [detail for kind, detail in dropped.actions if kind == "WARNING"]
+        expect(
+            "init_venv_null_warns_leftovers",
+            len(warned) == 2 and "python.defaultInterpreterPath" in warned[0] and "PROJECT_PYTHON_VENV" in warned[1]
+            and all("setup leaves it" in item for item in warned)
+            and not any(": settings.python.defaultInterpreterPath" in item or "env.windows.PROJECT_PYTHON_VENV is" in item
+                        for item in dropped.conflicts),
+            f"null names the interpreter and the terminal's venv left from before as warnings, not conflicts ({warned}, "
+            f"{dropped.conflicts})",
+        )
+
+        # create true never adopts a venv setup did not make for this project, such as another project's or the
+        # toolkit's; create false chooses one on purpose.
+        foreign = stand_in_venv(base / "foreign-venv")
+        data["workspace"]["python_venv"] = {"path": str(foreign), "create": True}
+        manifest.write_bytes(json_bytes(data))
+        adopting = build_plan(manifest, root)
+        data["workspace"]["python_venv"] = {"path": str(foreign), "create": False}
+        manifest.write_bytes(json_bytes(data))
+        chosen = build_plan(manifest, root)
+        expect(
+            "init_venv_create_never_adopts",
+            any("did not make for this project" in item for item in adopting.conflicts) and not adopting.venvs
+            and not any("did not make" in item for item in chosen.conflicts)
+            and (made / VENV_OWNER).read_text(encoding="utf-8").strip() == V.canonical(root),
+            f"create true refuses a venv made elsewhere, create false keeps it, and setup's own venv names its project "
+            f"({adopting.conflicts}, {chosen.conflicts})",
         )
 
         outcomes = []

@@ -10,8 +10,9 @@ Usage:
   python setup.py --self-test --work <folder>
 
 setup.cmd on Windows and setup.sh on Linux start this script with Python 3.12 or newer. On Windows, setup.cmd has
-already set DEVROOT, DEVSKILLS and DEVTOOLS and made the venv; on Linux this script asks for the three variables,
-writes them to ~/.profile and makes the venv in $DEVTOOLS/Python/venvs/cm.
+already set DEVROOT, DEVSKILLS and DEVTOOLS and chosen or made the tools' venv; on Linux this script asks for the
+three variables, writes them to ~/.profile and asks which venv runs the tools: an existing one, saved in
+$DEVTOOLS/cm-setup/tools-venv.txt, or a new one it makes in $DEVTOOLS/Python/venvs/cm.
 
 In a console the script asks each question there, and Enter takes the suggested answer. An agent's shell takes no
 input, so an agent runs --detect, asks the owner the questions in chat, writes the answers to a JSON file and runs
@@ -57,6 +58,7 @@ TOOL_MAP = {
 SKILL_ROOT = Path(__file__).resolve().parents[2]
 VARIABLES = ("DEVROOT", "DEVSKILLS", "DEVTOOLS")
 VENV = ("Python", "venvs", "cm")
+TOOLS_VENV_FILE = ("cm-setup", "tools-venv.txt")   # under DEVTOOLS: an existing venv the owner chose for the tools
 VSCODE_API = "https://update.code.visualstudio.com/api/update"
 CLAUDE_BASE = "https://downloads.claude.ai/claude-code-releases"
 GITHUB_LATEST = "https://api.github.com/repos/{}/releases/latest"
@@ -265,9 +267,26 @@ class Session:
     def tools_dir(self) -> Path:
         return self.var("DEVTOOLS") or self.m.home / "tools"
 
-    def venv_python(self) -> Path:
-        venv = self.tools_dir().joinpath(*VENV)
+    def interpreter(self, venv: Path) -> Path:
         return venv / ("Scripts/python.exe" if self.m.windows else "bin/python")
+
+    def saved_venv(self) -> Path:
+        """The tools' venv: the existing one the owner chose, saved in DEVTOOLS/cm-setup/tools-venv.txt, while it
+        still has its interpreter; else DEVTOOLS/Python/venvs/cm."""
+        try:
+            folder = Path(self.tools_dir().joinpath(*TOOLS_VENV_FILE).read_text(encoding="utf-8").strip())
+        except OSError:
+            folder = None
+        if folder and folder.is_absolute() and self.interpreter(folder).is_file():
+            return folder
+        return self.tools_dir().joinpath(*VENV)
+
+    def tools_venv(self) -> Path:
+        chosen = self.answers.get("tools_venv")
+        return Path(chosen) if chosen and chosen != "n" else self.saved_venv()
+
+    def venv_python(self) -> Path:
+        return self.interpreter(self.tools_venv())
 
     def default_folder(self, tool: str) -> Path | None:
         return {"vscode": self.tools_dir() / "VSCode", "git": self.tools_dir() / "Git" if self.m.windows else None,
@@ -597,6 +616,11 @@ QUESTIONS: list[Question] = [
     ask_variable("DEVROOT", "the folder for projects and development files", lambda s: s.m.home / "dev"),
     ask_variable("DEVSKILLS", "the folder that keeps your skills", lambda s: (s.var("DEVROOT") or s.m.home / "dev") / "SKILLS"),
     ask_variable("DEVTOOLS", "the folder for tools such as Python, VS Code and Codex", lambda s: s.m.home / "tools"),
+    # On Windows setup.ps1 asks this one first; setup.py reads the same answer while the choice is not saved yet.
+    Question("tools_venv", lambda s: "Which venv should run the context tools? Give an existing venv's folder, the "
+             f"one holding pyvenv.cfg, or n to make {s.tools_dir().joinpath(*VENV)}", "venv", lambda s: "n",
+             lambda s: not s.interpreter(s.saved_venv()).is_file(),
+             when="while the tools' venv does not exist"),
     Question("vscode", tool_text("vscode"), "tool", lambda s: "n" if s.m.wsl else "y", lambda s: not s.found("vscode"),
              when="VS Code is not found"),
     Question("vscode_extensions", extensions_text, "yn", lambda s: "y",
@@ -642,8 +666,8 @@ QUESTIONS: list[Question] = [
              "Give its folder, the one holding pyvenv.cfg, or n", "venv", lambda s: "n",
              lambda s: s.value("project") == "y", when="project is y"),
     Question("project_venv_create", lambda s: f"Would you like to create a new venv for this project at "
-             f"{project_venv_default(s)}? Setup makes it with python -m venv and changes no PATH; n leaves the project "
-             "without one", "yn", lambda s: "y",
+             f"{project_venv_default(s)}? Setup makes it with python -m venv and changes no PATH; n shares "
+             f"{s.venv_python().parent.parent}, the venv that runs the context tools", "yn", lambda s: "n",
              lambda s: s.value("project") == "y" and s.value("project_venv") == "n", when="project_venv is n"),
     Question("purpose", lambda s: "The project's purpose, for its brief (Enter leaves a placeholder)", "line",
              lambda s: "", lambda s: s.value("project") == "y", when="project is y", required=False),
@@ -818,7 +842,12 @@ def build_plan(s: Session) -> list[Step]:
         values = {name: str(s.var(name)) for name in VARIABLES}
         steps.append(Step(f"Write {', '.join(f'{k}={v}' for k, v in values.items())} to ~/.profile and make the "
                           "folders", lambda: write_variables(s, values), critical=True))
-    if not s.venv_python().is_file():
+    chosen = s.answers.get("tools_venv")
+    if chosen and chosen != "n":
+        steps.append(Step(f"Run the context tools with the venv {chosen}, saved in "
+                          f"{s.tools_dir().joinpath(*TOOLS_VENV_FILE)}", lambda: save_tools_venv(s, Path(chosen)),
+                          critical=True))
+    elif not s.venv_python().is_file():
         steps.append(Step(f"Make the venv {s.venv_python().parent.parent}", lambda: make_venv(s), critical=True))
     for tool in ("vscode", "git", "claude", "codex"):
         choice = s.tool_choice(tool)
@@ -1010,6 +1039,15 @@ def write_variables(s: Session, values: dict[str, str]) -> str:
     write_text(profile, profile_block(text, "variables", [f"export {k}={sh_quote(v)}" for k, v in values.items()]))
     s.m.env.update(values)
     return f"written to {profile}; new terminals have them"
+
+
+def save_tools_venv(s: Session, venv: Path) -> str:
+    if not s.interpreter(venv).is_file():
+        raise StepFailed(f"{venv} has no {s.interpreter(venv).relative_to(venv)}, so it cannot run the tools")
+    saved = s.tools_dir().joinpath(*TOOLS_VENV_FILE)
+    saved.parent.mkdir(parents=True, exist_ok=True)
+    saved.write_text(f"{venv}\n", encoding="utf-8", newline="\n")
+    return f"the tools run with {venv}"
 
 
 def make_venv(s: Session) -> str:
@@ -1271,11 +1309,25 @@ def copy_skill(s: Session) -> str:
 
 
 def skill_script(s: Session, relative: str) -> Path:
-    """The script in the skill's DEVSKILLS copy when there is one, so projects take their tools from that copy."""
+    """The script in the skill's DEVSKILLS copy when there is one, so projects take their tools from that copy. When
+    the owner chose to replace that copy, this copy's script is what will be there, so the plan uses it even before
+    the copy is made."""
     target = s.skill_target()
-    if target and (target / relative).is_file():
+    replacing = s.answers.get("skill_copy") == "replace"
+    if target and not replacing and (target / relative).is_file():
         return target / relative
     return s.skill_root / relative
+
+
+def supports_python_venv(script: Path) -> bool:
+    """Whether an initializer reads workspace.python_venv: it calls the validator's python_venv, and the validator
+    beside it defines that function."""
+    validator = script.with_name("validate-project-setup.py")
+    try:
+        return ("V.python_venv(" in script.read_text(encoding="utf-8")
+                and "\ndef python_venv(" in validator.read_text(encoding="utf-8"))
+    except OSError:
+        return False
 
 
 def python_command(s: Session, script: Path, *args: str) -> list[str]:
@@ -1334,8 +1386,8 @@ def project_manifest(s: Session) -> dict[str, Any]:
         manifest["workspace"]["python_venv"] = {"path": existing, "create": False}
     elif s.value("project_venv_create") == "y":
         manifest["workspace"]["python_venv"] = {"path": str(project_venv_default(s)), "create": True}
-    else:
-        manifest["workspace"]["python_venv"] = None
+    else:   # no to both: the project shares the venv that runs the context tools
+        manifest["workspace"]["python_venv"] = {"path": str(s.venv_python().parent.parent), "create": False}
     chosen = str(s.value("project_skills"))
     if chosen != "none":
         source: dict[str, Any] = {"root": str(s.var("DEVSKILLS"))}
@@ -1372,7 +1424,7 @@ def initialize_command(s: Session, manifest: Path, apply: bool, report: Path | N
     if report:
         args += ["--report", str(report)]
     script = skill_script(s, "scripts/initialize-project.py")
-    if "python_venv" not in script.read_text(encoding="utf-8"):   # a kept DEVSKILLS copy older than the venv question
+    if not supports_python_venv(script):   # a kept DEVSKILLS copy older than the venv question
         raise StepFailed(f"{script} predates workspace.python_venv, which this manifest sets; update the skill's "
                          "DEVSKILLS copy instead of keeping it, then run setup again")
     return python_command(s, script, *args)
@@ -1728,6 +1780,19 @@ def self_test(work: Path) -> int:
         needed.append(links_needed(kept, state))
     expect("links_kept_for_different_copy", state == "different" and needed == [True, False], f"{state} {needed}")
 
+    # A copy being replaced is planned with this copy's initializer; a kept one is checked for venv support by the
+    # definitions it needs, not by a word anywhere in it.
+    old = copy / "scripts" / "initialize-project.py"
+    old.parent.mkdir(parents=True)
+    old.write_text("# reads workspace.python_interpreter; python_venv is a later setting\n", encoding="utf-8")
+    (old.parent / "validate-project-setup.py").write_text("def python_interpreter(c):\n    pass\n", encoding="utf-8")
+    replacing = Session(m, {"skills": "all", "skill_harnesses": "both", "skill_copy": "replace"})
+    planned = skill_script(replacing, "scripts/initialize-project.py")
+    kept_script = skill_script(kept, "scripts/initialize-project.py")
+    expect("replace_plans_with_incoming_initializer", planned == SKILL_ROOT / "scripts" / "initialize-project.py"
+           and kept_script == old and supports_python_venv(planned) and not supports_python_venv(old),
+           f"{planned} {kept_script}")
+
     # Profile blocks and PATH lists change once and keep everything else.
     text = profile_block("export A=1\n", "variables", ["export DEVROOT='/x'"])
     again = profile_block(text, "variables", ["export DEVROOT='/y'"])
@@ -1759,7 +1824,7 @@ def self_test(work: Path) -> int:
                "git": "n", "claude": "y", "codex": "y", "path": "y", "skills": "all", "skill_harnesses": "both",
                "project": "y", "project_name": "Sample", "project_folder": str(devroot / "PROJECTS" / "Sample"),
                "name_prefix": "", "layout": "single", "workspace_file": ".vscode/Sample.code-workspace",
-               "project_venv": "n", "project_venv_create": "y", "purpose": "Try the setup.", "boundaries": "Only this folder.", "publication": "None.",
+               "tools_venv": "n", "project_venv": "n", "project_venv_create": "y", "purpose": "Try the setup.", "boundaries": "Only this folder.", "publication": "None.",
                "objective_claude": "Read the brief.", "objective_codex": "Read the brief.",
                "project_skills": "none", "hooks": "y"}
     answers_file = work / "linux_run" / "answers.json"
@@ -1813,13 +1878,13 @@ def self_test(work: Path) -> int:
     message = stop_message(lambda: console_ask(Session(m), lambda prompt: next(replies)))
     expect("console_declined_twice", "declined" in message, message)
     codex_folder = str(work / "console" / "codex")
-    replies = iter(["", "y", str(work / "console" / "tools"), "n", "n", "n", "c", codex_folder, "n", "none", "n"])
+    replies = iter(["", "y", str(work / "console" / "tools"), "", "n", "n", "n", "c", codex_folder, "n", "none", "n"])
     s = Session(m)
     console_ask(s, lambda prompt: next(replies))
     expect("console_answers", s.answers.get("DEVROOT") == str(m.home / "dev")
            and s.answers.get("DEVSKILLS") == str(m.home / "dev" / "SKILLS")
            and s.answers.get("codex") == {"folder": codex_folder} and s.answers.get("path") == "n"
-           and s.answers.get("project") == "n", json.dumps(s.answers))
+           and s.answers.get("project") == "n" and s.answers.get("tools_venv") == "n", json.dumps(s.answers))
 
     # p, then Enter: with nothing found the question comes back; an installation made meanwhile is taken.
     def feed(items: list[str], record: list[str], meanwhile: Callable[[str], None] = lambda prompt: None
@@ -1836,7 +1901,7 @@ def self_test(work: Path) -> int:
         return read
 
     m = machine("console_p", interactive=True)
-    replies = ["", "", "", "p", "", "n", "n", "n", "n", "none", "n"]
+    replies = ["", "", "", "", "p", "", "n", "n", "n", "n", "none", "n"]
     prompts: list[str] = []
     back = Session(m)
     stopped = stop_message(lambda: console_ask(back, feed(replies, prompts)))
@@ -1986,9 +2051,9 @@ def self_test(work: Path) -> int:
            and manifest["launcher"]["code_exe"] == str(Path("D:/tools/VSCode/Code.exe"))
            and manifest["skill_sources"] == [{"root": str(Path("D:/dev/SKILLS"))}]
            and manifest["context"]["brief"]["purpose"] is None, json.dumps(manifest["launcher"]))
-    # The project's venv: a new one under DEVROOT by default, an existing one when named, or none.
-    expect("venv_default_new", manifest["workspace"]["python_venv"] == {"path": str(Path("D:/dev/Python/venvs/win")),
-                                                                       "create": True},
+    # The project's venv: the tools' venv shared by default, an existing one when named, or a new one under DEVROOT.
+    tools_venv = str(Session(m).venv_python().parent.parent)
+    expect("venv_default_shared", manifest["workspace"]["python_venv"] == {"path": tools_venv, "create": False},
            json.dumps(manifest["workspace"]["python_venv"]))
     existing = work / "venv_answer" / "existing"
     existing.mkdir(parents=True, exist_ok=True)
@@ -1997,13 +2062,43 @@ def self_test(work: Path) -> int:
                     "workspace_file": ".vscode/Win.code-workspace", "project_skills": "none"}
     chosen = project_manifest(Session(m, {**venv_answers, "project_venv": str(existing)}))["workspace"]["python_venv"]
     declined = project_manifest(Session(m, {**venv_answers, "project_venv": "n", "project_venv_create": "n"}))
+    created = project_manifest(Session(m, {**venv_answers, "project_venv": "n", "project_venv_create": "y"}))
     s = Session(m, venv_answers)
     refused = stop_message(lambda: check_answer(s, QUESTIONS_BY_ID["project_venv"], str(work)))
     expect("venv_answers", chosen == {"path": str(existing), "create": False}
-           and declined["workspace"]["python_venv"] is None and "pyvenv.cfg" in refused
+           and declined["workspace"]["python_venv"] == {"path": tools_venv, "create": False}
+           and created["workspace"]["python_venv"] == {"path": str(Path("D:/dev/Python/venvs/win")), "create": True}
+           and "pyvenv.cfg" in refused
            and check_answer(s, QUESTIONS_BY_ID["project_venv"], "") == "n"
            and not QUESTIONS_BY_ID["project_venv_create"].applies(Session(m, {**venv_answers, "project_venv": str(existing)})),
            f"{chosen}, {declined['workspace']['python_venv']}, {refused}")
+
+    # The tools' venv: asked on Linux while none exists; an existing one is saved, used, and not asked for again.
+    lm = machine("tools_venv", env={"DEVROOT": str(work / "tv" / "dev"), "DEVSKILLS": str(work / "tv" / "skills"),
+                                    "DEVTOOLS": str(work / "tv" / "tools")})
+    own = work / "tv" / "own-venv"
+    (own / "bin").mkdir(parents=True, exist_ok=True)
+    (own / "pyvenv.cfg").write_text("home = fixture\n", encoding="utf-8")
+    (own / "bin" / "python").write_text("", encoding="utf-8")
+    question = QUESTIONS_BY_ID["tools_venv"]
+    asked = question.applies(Session(lm))
+    chosen_s = Session(lm, {"tools_venv": check_answer(Session(lm), question, str(own))})
+    titles = [step.title for step in build_plan(chosen_s)]
+    default_titles = [step.title for step in build_plan(Session(lm, {"tools_venv": "n"}))]
+    saved = save_tools_venv(chosen_s, own)
+    later = Session(lm)
+    expect("tools_venv_asked_and_saved",
+           asked and chosen_s.venv_python() == own / "bin" / "python"
+           and any(title.startswith(f"Run the context tools with the venv {own}") for title in titles)
+           and not any(title.startswith("Make the venv") for title in titles)
+           and any(title.startswith("Make the venv") and title.endswith(str(Path("Python/venvs/cm")))
+                   for title in default_titles)
+           and "the tools run with" in saved and later.venv_python() == own / "bin" / "python"
+           and not question.applies(later)
+           and project_manifest(Session(lm, {**venv_answers, "project_folder": str(work / "tv" / "dev" / "P"),
+                                             "project_venv": "n", "project_venv_create": "n"}))["workspace"]
+           ["python_venv"] == {"path": str(own), "create": False},
+           f"{asked}, {titles}, {default_titles}, {later.venv_python()}")
 
     failed = [name for name, ok, _ in results if not ok]
     print(f"SUMMARY passed={len(results) - len(failed)} failed={len(failed)} skipped={len(skipped)} not-run=0")

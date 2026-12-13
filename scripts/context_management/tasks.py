@@ -534,13 +534,7 @@ class TaskList:
                              f"of {Path(handover['log']).name})")
         chosen = call["checkpoint"] if call["checkpoint"] is not None else item.get("checkpoint")
         if chosen is not None:
-            chosen = one_line(chosen, "checkpoint")
-            sharing = [i for i in items if i is not item and i not in mine and i.get("state") == "in progress"
-                       and i.get("checkpoint")
-                       and (self.root / i["checkpoint"]).resolve() == (self.root / chosen).resolve()]
-            if sharing:
-                raise Refusal("checkpoint_taken", f"{chosen} is the checkpoint of task {sharing[0]['id']}, which is in "
-                              "progress", "checkpoint", "give this task a checkpoint of its own")
+            self.checkpoint_free(items, item, one_line(chosen, "checkpoint"), mine)
         if mine:
             if call["switch"] is None:
                 raise Refusal("one_in_progress", f"this session already holds task {mine[0]['id']}", "switch",
@@ -595,6 +589,14 @@ class TaskList:
         self.mark(item, "blocked", who, call["kind"])
         return {"id": item["id"], "state": "blocked"}
 
+    def checkpoint_free(self, items, item, chosen, leaving=()):
+        """Refuse a checkpoint another task in progress names, other than the tasks this call pauses."""
+        sharing = [i for i in items if i is not item and i not in leaving and i.get("state") == "in progress"
+                   and i.get("checkpoint") and (self.root / i["checkpoint"]).resolve() == (self.root / chosen).resolve()]
+        if sharing:
+            raise Refusal("checkpoint_taken", f"{chosen} is the checkpoint of task {sharing[0]['id']}, which is in "
+                          "progress", "checkpoint", "give this task a checkpoint of its own")
+
     def do_unblock(self, items, call):
         who = self.by(call)
         item = self.find(items, call["id"])
@@ -612,6 +614,8 @@ class TaskList:
         if busy:
             raise Refusal("one_in_progress", f"this session already holds task {busy[0]['id']}", "id",
                           "finish, block or verify it first")
+        if item.get("checkpoint"):   # another task may have taken the checkpoint while this one was blocked
+            self.checkpoint_free(items, item, item["checkpoint"])
         item["blocked"] = None
         item["claim"] = {"harness": who["harness"], "session": who["session"], "at": now()}
         item["next"] = one_line(call["next"], "next")

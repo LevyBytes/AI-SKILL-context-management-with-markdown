@@ -4,8 +4,9 @@ Start the context management setup on Windows: path variables, Python 3.12 or ne
 
 .DESCRIPTION
 setup.cmd runs this script, because a double-clicked .ps1 opens in Notepad. It sets DEVROOT, DEVSKILLS and DEVTOOLS,
-finds Python 3.12 or newer or installs Python 3.14 into DEVTOOLS\Python\Python314, makes the venv
-DEVTOOLS\Python\venvs\cm, and then runs scripts\install\setup.py with that venv for everything else.
+asks which venv runs the tools: an existing one the owner names, saved in DEVTOOLS\cm-setup\tools-venv.txt, or
+DEVTOOLS\Python\venvs\cm, which it makes after finding Python 3.12 or newer or installing Python 3.14 into
+DEVTOOLS\Python\Python314. Then it runs scripts\install\setup.py with that venv for everything else.
 
 In a console it asks each question there, and Enter takes the suggested answer. An agent's shell takes no input, so an
 agent runs setup.cmd -Detect, asks the owner the questions in chat, writes the answers to a JSON file and runs
@@ -286,9 +287,31 @@ function Find-Python([string]$Tools) {
     return $null
 }
 
+function Get-ToolsVenv([string]$Tools) {
+    # The tools' venv: the existing one the owner chose, saved in DEVTOOLS\cm-setup\tools-venv.txt, while it still
+    # has its python.exe; else DEVTOOLS\Python\venvs\cm. setup.py reads the same file.
+    $saved = Join-Path $Tools 'cm-setup\tools-venv.txt'
+    if (Test-Path -LiteralPath $saved -PathType Leaf) {
+        $folder = ([string](Get-Content -LiteralPath $saved -Raw -Encoding UTF8)).Trim()
+        if ($folder -and [IO.Path]::IsPathRooted($folder) -and (Test-Path -LiteralPath (Join-Path $folder 'Scripts\python.exe') -PathType Leaf)) { return $folder }
+    }
+    return (Join-Path $Tools 'Python\venvs\cm')
+}
+
+function Resolve-VenvAnswer([string]$Reply) {
+    # Enter, y or n: make the default venv ($null). A folder: an existing venv whose python.exe is 3.12 or newer.
+    $text = $Reply.Trim().Trim('"')
+    if ($text -eq '' -or $text -match '^(y|yes|n|no)$') { return $null }
+    if (-not [IO.Path]::IsPathRooted($text)) { throw [SetupStop]::new("tools_venv must be an absolute folder: $text") }
+    if (-not (Test-Path -LiteralPath (Join-Path $text 'pyvenv.cfg') -PathType Leaf) -or -not (Test-PythonExe (Join-Path $text 'Scripts\python.exe'))) {
+        throw [SetupStop]::new("tools_venv: $text holds no venv of Python 3.12 or newer; give a venv's folder, or Enter to make one")
+    }
+    return $text
+}
+
 # ------------------------------------------------------------------ questions
 
-function Get-BootstrapQuestions($State, [hashtable]$Chosen, [string]$Drive, [bool]$NeedPython, [string]$DefaultPythonFolder, [string]$Elevation = 'can-elevate') {
+function Get-BootstrapQuestions($State, [hashtable]$Chosen, [string]$Drive, [bool]$NeedPython, [string]$DefaultPythonFolder, [string]$Elevation = 'can-elevate', [string]$MissingVenv = '') {
     $questions = New-Object System.Collections.Generic.List[object]
     $missing = @($VariableNames | Where-Object { -not $State[$_].Value -or $State[$_].Conflict })
     foreach ($name in $missing) {
@@ -302,8 +325,11 @@ function Get-BootstrapQuestions($State, [hashtable]$Chosen, [string]$Drive, [boo
         if ($Elevation -eq 'standard') { $text += ' This account cannot approve a UAC prompt, so system scope would need an administrator to sign in.' }
         $questions.Add([pscustomobject]@{ id = 'variable_scope'; text = $text; suggested = (Get-ScopeSuggestion $Elevation); answers = 'system or user' })
     }
+    if ($MissingVenv) {
+        $questions.Add([pscustomobject]@{ id = 'tools_venv'; text = "Which venv should run the context tools? Enter makes $MissingVenv; or give an existing venv's folder."; suggested = 'y'; answers = "y to make $MissingVenv, or an existing venv's folder" })
+    }
     if ($NeedPython) {
-        $questions.Add([pscustomobject]@{ id = 'python'; text = "Python 3.12 or newer was not found. Install Python $PythonSeries into ${DefaultPythonFolder}?"; suggested = 'y'; answers = 'y, n, {"folder": <folder>} or {"existing": <python.exe>}' })
+        $questions.Add([pscustomobject]@{ id = 'python'; text = "Python 3.12 or newer was not found. Install Python $PythonSeries into ${DefaultPythonFolder}?"; suggested = 'y'; answers = 'y, n, {"folder": <folder>} or {"existing": <python.exe>}; not needed when tools_venv names an existing venv' })
     }
     return $questions
 }
@@ -421,7 +447,7 @@ function Invoke-Setup {
     foreach ($name in $VariableNames) { if ($state[$name].Value -and -not $state[$name].Conflict) { $chosen[$name] = $state[$name].Value } }
     $tools = $chosen['DEVTOOLS']
     if (-not $tools) { $tools = Get-Suggestion 'DEVTOOLS' $chosen $drive }
-    $venv = Join-Path $tools 'Python\venvs\cm'
+    $venv = Get-ToolsVenv $tools
     $venvPython = Join-Path $venv 'Scripts\python.exe'
     $haveVenv = [bool](Test-PythonExe $venvPython)
     $python = $null
@@ -429,7 +455,7 @@ function Invoke-Setup {
     $pythonFolder = Join-Path $tools ('Python\Python' + $PythonSeries.Replace('.', ''))
     $needPython = -not $haveVenv -and -not $python
     # Always an array: under strict mode, Windows PowerShell 5.1 has no Count for no result or for a single object.
-    $questions = @(Get-BootstrapQuestions $state $chosen $drive $needPython $pythonFolder $elevation)
+    $questions = @(Get-BootstrapQuestions $state $chosen $drive $needPython $pythonFolder $elevation $(if ($haveVenv) { '' } else { $venv }))
     $sac = Get-SmartAppControlState
 
     if ($Detect) {
@@ -489,11 +515,25 @@ function Invoke-Setup {
     }
     foreach ($name in $VariableNames) { if (-not $chosen[$name]) { $chosen[$name] = $state[$name].Value } }
     $tools = $chosen['DEVTOOLS']
-    $venv = Join-Path $tools 'Python\venvs\cm'
+    $venv = Get-ToolsVenv $tools
     $venvPython = Join-Path $venv 'Scripts\python.exe'
+    $chosenVenv = $null
+    if ($questions | Where-Object { $_.id -eq 'tools_venv' }) {
+        while ($true) {
+            if ($Answers) {
+                if (-not $answerTable.ContainsKey('tools_venv')) { throw [SetupStop]::new('no answer for tools_venv') }
+                $reply = [string]$answerTable['tools_venv']
+            } else {
+                $reply = Read-Answer 'Which venv should run the context tools?' "[Enter = make $venv, or an existing venv's folder]"
+            }
+            try { $chosenVenv = Resolve-VenvAnswer $reply; break }
+            catch [SetupStop] { if ($Answers) { throw }; Write-Line "  $($_.Exception.Message)" }
+        }
+        if ($chosenVenv) { $venv = $chosenVenv; $venvPython = Join-Path $venv 'Scripts\python.exe' }
+    }
     $pythonFolder = Join-Path $tools ('Python\Python' + $PythonSeries.Replace('.', ''))
     $pythonChoice = $null
-    if ($questions | Where-Object { $_.id -eq 'python' }) {
+    if (($questions | Where-Object { $_.id -eq 'python' }) -and -not $chosenVenv) {
         while ($true) {
             if ($Answers) {
                 if (-not $answerTable.ContainsKey('python')) { throw [SetupStop]::new('no answer for python') }
@@ -529,6 +569,8 @@ function Invoke-Setup {
     $toSet = @($VariableNames | Where-Object { $chosen[$_] -ne $state[$_].Value -or $state[$_].Conflict })
     if ($toSet.Count -gt 0) { $plan.Add("Set $(($VariableNames | ForEach-Object { "$_=$($chosen[$_])" }) -join ', ') for the $scope and make the folders") }
     if ($pythonChoice -and $pythonChoice.Action -eq 'install') { $plan.Add("Install Python $PythonSeries into $($pythonChoice.Path) from python.org's package on nuget.org, with no installer and no PATH change") }
+    $savedVenv = Join-Path $tools 'cm-setup\tools-venv.txt'
+    if ($chosenVenv) { $plan.Add("Run the context tools with the venv $venv, saved in $savedVenv") }
     if (-not (Test-PythonExe $venvPython)) { $plan.Add("Make the venv $venv") }
     $plan.Add('Run scripts\install\setup.py with the venv for the tools, the skill, skill links and a project')
     Write-Line ''
@@ -591,6 +633,11 @@ function Invoke-Setup {
     } else {
         foreach ($name in $VariableNames) { Set-Item -Path "Env:$name" -Value $chosen[$name] }
     }
+    if ($chosenVenv) {
+        Write-Line "`nSaving the tools' venv $venv"
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $savedVenv) | Out-Null
+        [IO.File]::WriteAllText($savedVenv, "$venv`n", (New-Object Text.UTF8Encoding $false))
+    }
     if (-not (Test-PythonExe $venvPython)) {
         $base = $python
         if ($pythonChoice -and $pythonChoice.Action -eq 'existing') { $base = $pythonChoice.Path }
@@ -639,6 +686,22 @@ function Invoke-SelfTest([string]$Folder) {
     $folderAnswer = Resolve-PythonAnswer ([pscustomobject]@{ folder = 'E:\Py' }) 'D:\tools\Python\Python314'
     Expect 'python_answers' ((Resolve-PythonAnswer 'Y' 'D:\t').Path -eq 'D:\t' -and $folderAnswer.Path -eq 'E:\Py' -and
         (Get-Stop { Resolve-PythonAnswer 'n' 'D:\t' }) -like '*needs Python*' -and (Get-Stop { Resolve-PythonAnswer 'maybe' 'D:\t' }) -like '*answer is*')
+    # The tools' venv: the saved choice while its python.exe is there, else the default; an answer must be a real venv.
+    $toolsRoot = Join-Path $Folder 'tools'
+    $ownVenv = Join-Path $Folder 'own-venv'
+    New-Item -ItemType Directory -Force -Path (Join-Path $ownVenv 'Scripts'), (Join-Path $toolsRoot 'cm-setup') | Out-Null
+    $defaultVenv = Get-ToolsVenv $toolsRoot
+    [IO.File]::WriteAllText((Join-Path $toolsRoot 'cm-setup\tools-venv.txt'), "$ownVenv`n", (New-Object Text.UTF8Encoding $false))
+    $withoutPython = Get-ToolsVenv $toolsRoot
+    Set-Content -LiteralPath (Join-Path $ownVenv 'Scripts\python.exe') -Value '' -Encoding Ascii
+    $withPython = Get-ToolsVenv $toolsRoot
+    $venvState = [ordered]@{}
+    foreach ($name in $VariableNames) { $venvState[$name] = [pscustomobject]@{ Machine = "D:\$name"; User = $null; Value = "D:\$name"; Conflict = $false } }
+    $venvAsked = @(Get-BootstrapQuestions $venvState @{}'D:' $false 'D:\t' 'can-elevate' 'D:\tools\Python\venvs\cm' | Where-Object { $_.id -eq 'tools_venv' })
+    Expect 'tools_venv_choice' ($defaultVenv -eq (Join-Path $toolsRoot 'Python\venvs\cm') -and $withoutPython -eq $defaultVenv -and
+        $withPython -eq $ownVenv -and $null -eq (Resolve-VenvAnswer '') -and $null -eq (Resolve-VenvAnswer 'n') -and
+        (Get-Stop { Resolve-VenvAnswer 'relative\venv' }) -like '*absolute*' -and (Get-Stop { Resolve-VenvAnswer $toolsRoot }) -like '*holds no venv*' -and
+        $venvAsked.Count -eq 1 -and $venvAsked[0].text -like '*D:\tools\Python\venvs\cm*') "$defaultVenv | $withoutPython | $withPython"
     $versions = @('3.13.9', '3.14.2', '3.14.0-a1', '3.14.10', '3.15.0-b2', '3.14.9')
     Expect 'python_version_choice' ((Select-PythonVersion $versions '3.14') -eq '3.14.10' -and $null -eq (Select-PythonVersion $versions '3.16') -and
         $null -eq (Select-PythonVersion @('3.14.0-rc1') '3.14'))

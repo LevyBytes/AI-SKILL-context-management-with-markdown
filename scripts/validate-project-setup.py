@@ -865,13 +865,32 @@ def create_directory_link(link: Path, target: Path) -> None:
         os.symlink(target, link, target_is_directory=True)
 
 
-EXPANDED_COPY = re.compile(r"^<!-- agents-file begin .*?^<!-- agents-file end [^\n]*-->$", re.MULTILINE | re.DOTALL)
+EXPANDED_BEGIN = re.compile(r"^<!-- agents-file begin .*-->\s*$")
+EXPANDED_END = re.compile(r"^<!-- agents-file end .*-->\s*$")
+
+
+def without_expanded_copies(text: str) -> str:
+    """The text without the copies agents_files.py expanded from other repositories. Lines are split on any line
+    ending, so a CRLF router is read the same; a marker inside a fenced code block is an example, not a marker."""
+    lines = text.splitlines()
+    fenced: set[int] = set()
+    for start, end, _ in markdown_fences(lines):
+        fenced.update(range(start, len(lines) if end is None else end + 1))
+    kept, inside = [], False
+    for index, line in enumerate(lines):
+        if inside:
+            inside = not (index not in fenced and EXPANDED_END.match(line))
+        elif index not in fenced and EXPANDED_BEGIN.match(line):
+            inside = True
+        else:
+            kept.append(line)
+    return "\n".join(kept)
 
 
 def markdown_link_targets(text: str, router: Path, root: Path) -> set[str]:
     """The router's local link targets, leaving out the copies agents_files.py expanded from other repositories,
     whose links belong to their own repository."""
-    visible_lines = visible_markdown_lines(EXPANDED_COPY.sub("", text))
+    visible_lines = visible_markdown_lines(without_expanded_copies(text))
     targets: set[str] = set()
     for match in INLINE_MARKDOWN_LINK.finditer("\n".join(visible_lines)):
         destination = (match.group(1) or match.group(2)).split("#", 1)[0]
@@ -1152,19 +1171,12 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
                 except ValueError as exc:
                     report.fail("python_venv", str(exc))
                 else:
-                    python_expected = venv_interpreter(venv["path"])
+                    python_expected = venv_interpreter(str(venv_folder))   # expanded, as the workspace value is
                     if (venv_folder / "pyvenv.cfg").is_file():
                         report.pass_("python_venv", f"the project's venv exists: {venv_folder}")
                     else:
                         report.fail("python_venv", f"the project's venv is missing: {venv_folder} holds no pyvenv.cfg"
                                     + ("" if venv["create"] else "; set create to true and setup makes it"))
-                    toolkit = toolkit_venv()
-                    if toolkit is not None and canonical(venv_folder) == canonical(toolkit):
-                        report.warn("python_venv_separate", f"the project uses {toolkit}, the venv that runs the "
-                                    "context scripts; packages the project installs land there too")
-                    else:
-                        report.pass_("python_venv_separate", "the project's venv is not the one that runs the context "
-                                     "scripts")
             if python_expected is None:
                 report.skip("python_path_resolved", "the manifest names no venv to check")
                 report.skip("python_interpreter_exists", "the manifest names no venv to check")
@@ -2247,7 +2259,8 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
             "file_eol": "\n",
             **({"python_interpreter": sys.executable} if mutation == "legacy-python-interpreter" else {
                 "python_venv": None if mutation == "launcher-disabled" else VENV_ASK if mutation == "venv-undecided"
-                else {"path": str(fixture_venv), "create": False}}),
+                else {"path": "${workspaceFolder:Fixture}/../venv" if mutation == "venv-tokenized" else str(fixture_venv),
+                      "create": False}}),
             "automatic_python_activation": None if mutation == "launcher-disabled" else False,
             "required_search_exclusions": ["**/scratch"],
         },
@@ -2427,6 +2440,23 @@ def run_self_test(work: Path) -> int:
         "skill_source_root",
         f"a skill source root written as $NAME/<rest> expands, and an unset variable and a relative folder are refused (refused {refused})",
     )
+    # An expanded repository copy's links are not router links, in a CRLF router too; a marker inside a fenced
+    # example is not a marker, so the router links after it are still checked.
+    router_file = temporary / "router" / "CLAUDE.md"
+    router_file.parent.mkdir()
+    copy = "<!-- agents-file begin {\"name\": \"r\"} -->\n[far](../../elsewhere/x.md)\n<!-- agents-file end {\"name\": \"r\"} -->\n"
+    example = "```md\n<!-- agents-file begin {\"name\": \"e\"} -->\n```\n"
+    try:
+        crlf = markdown_link_targets(("# R\n\n" + copy + "\n- [a](a.md)\n").replace("\n", "\r\n"), router_file,
+                                     router_file.parent)
+        fenced = markdown_link_targets("# R\n\n" + example + "- [a](a.md)\n" + copy + "- [b](b.md)\n", router_file,
+                                       router_file.parent)
+        expanded_ok = len(crlf) == 1 and len(fenced) == 2
+    except ValueError as error:
+        expanded_ok, crlf, fenced = False, str(error), None
+    (summary.pass_ if expanded_ok else summary.fail)(
+        "expanded_copy_links", f"expanded copies are left out of router links in LF and CRLF routers, and a fenced "
+        f"example marker hides nothing ({crlf}, {fenced})")
     # Hooks and Codex trust are the owner's steps after setup: not run until taken, passed once taken, and failed for
     # a hook file the harness cannot read.
     saved = os.environ.get("CODEX_HOME")
@@ -2565,7 +2595,8 @@ def run_self_test(work: Path) -> int:
         ("venv-interpreter-mismatch", "venv-interpreter-mismatch", "python_path_resolved"),
         ("venv-undecided", "venv-undecided", "python_venv"),
         ("legacy-python-interpreter", "legacy-python-interpreter", "python_venv"),
-        ("valid-venv-toolkit", "venv-toolkit", None),
+        ("valid-venv-shared", "venv-toolkit", None),
+        ("valid-venv-tokenized", "venv-tokenized", None),
         ("valid-decision-record", "decision-record", None),
         ("decision-record-quoted", "decision-record-quoted", "decision_record"),
         ("decision-record-unsourced", "decision-record-unsourced", "decision_record"),
@@ -2623,7 +2654,7 @@ def run_self_test(work: Path) -> int:
             case_root = temporary / name
             manifest, project = build_fixture(case_root, mutation)
             if mutation == "venv-toolkit":
-                # The sample's venv stands in for the one running the context scripts.
+                # The sample's venv stands in for the one running the context scripts: a shared venv validates clean.
                 saved_toolkit = globals()["toolkit_venv"]
                 globals()["toolkit_venv"] = lambda: case_root / "venv"
                 try:
@@ -2633,13 +2664,11 @@ def run_self_test(work: Path) -> int:
             else:
                 result = validate_setup(manifest, project)
             failures = [check for check in result.checks if check.status == "failed"]
-            statuses = {check.code: check.status for check in result.checks}
             if expected_failure is None:
                 if failures:
                     summary.fail(f"fixture_{name}", f"the valid sample failed: {[check.code for check in failures]}")
-                elif statuses.get("python_venv_separate") != ("warning" if mutation == "venv-toolkit" else
-                                                              None if mutation == "launcher-disabled" else "passed"):
-                    summary.fail(f"fixture_{name}", f"python_venv_separate was {statuses.get('python_venv_separate')}")
+                elif any(check.status == "warning" and "venv" in check.code for check in result.checks):
+                    summary.fail(f"fixture_{name}", "a project sharing a venv, the tools' included, was warned")
                 elif name == "valid" and not tree_codes <= {check.code for check in result.checks if check.status == "passed"}:
                     summary.fail(f"fixture_{name}", f"the document tree checks did not all pass: {sorted(tree_codes)}")
                 else:

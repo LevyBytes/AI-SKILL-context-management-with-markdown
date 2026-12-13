@@ -33,7 +33,7 @@ An origin's `line` must be the line that holds the owner's message itself. A Cod
 | `add` | A new task, queued. `position` is optional. | The origin's words are not in that log line; the same work is already open |
 | `start` | Queued to in progress, claimed. `id: null` takes the first ready task. `handover` is optional. | A dependency is not verified. Another active session holds the task, unless `handover` names the owner's message handing it over. This session already holds a task, unless `switch` gives the reason for pausing that one, which returns it to queued with its fields. |
 | `step` | Adds a step and sets `next`; `files`, `pending` and `questions` are replaced unless null | This session does not hold the task |
-| `block`, `unblock` | Blocked, with kind `owner`, `blocker` (with a BLOCKERS.md id) or `dependency`, and back | Unblocking kind `owner` without the owner's answer as `origin` |
+| `block`, `unblock` | Blocked, with kind `owner`, `blocker` (with a BLOCKERS.md id) or `dependency`, and back | Unblocking kind `owner` without the owner's answer as `origin`, or a task whose checkpoint another task in progress took while it was blocked |
 | `verify` | In progress to verified | No `debrief`, an empty list or an id no debrief document holds. The check exits with a nonzero status. Without a check: no evidence file, or one older than the start. |
 | `drop` | Any state to dropped | No origin: only the owner withdraws a task |
 | `move`, `relink` | The priority, or the links, with a reason | A position outside the list; a link that does not exist |

@@ -7,7 +7,7 @@ Open when setting up a machine for context management in Claude Code and Codex f
 One run takes a machine from a downloaded copy of this skill to a project that Claude Code and Codex can work in. Each part waits for its own question:
 
 1. The path variables `DEVROOT` (projects and development files), `DEVSKILLS` (skills) and `DEVTOOLS` (tools), first, because everything after them lives in their folders. Setup cannot go on without them.
-2. Python 3.12 or newer and the venv `$DEVTOOLS/Python/venvs/cm`, which runs the skill's scripts and every project command setup writes.
+2. Python 3.12 or newer and the tools' venv, which runs the skill's scripts and every project command setup writes. While it has none, setup asks which venv to use: Enter makes `$DEVTOOLS/Python/venvs/cm`, and an existing venv's folder is used instead and saved in `$DEVTOOLS/cm-setup/tools-venv.txt`, so later runs use it without asking. A project shares this venv unless the owner asks for another ([Project venv](project-venv.md)).
 3. VS Code, Git, Claude Code and Codex, each only when it is not found.
 4. The Claude Code and Codex extensions in VS Code.
 5. The installed tools' folders on the user PATH.
@@ -20,7 +20,7 @@ Setup changes no folder permissions and runs no Git command, and the only PATH c
 
 ## Starting it
 
-- Windows: run `setup.cmd` from the skill's folder. A double-clicked `.ps1` opens in Notepad, so `setup.cmd` starts `setup.ps1`, which sets the variables, finds Python or installs it, makes the venv and hands over to `setup.py`.
+- Windows: run `setup.cmd` from the skill's folder. A double-clicked `.ps1` opens in Notepad, so `setup.cmd` starts `setup.ps1`, which sets the variables, asks which venv runs the tools, finds Python or installs it when that venv is to be made, makes it and hands over to `setup.py`.
 - Linux: run `sh setup.sh`. It finds Python 3.12 or newer, or offers the package manager's command to install it, and hands over to `setup.py`, which asks for the variables itself.
 
 A skill downloaded as a ZIP in a browser carries the downloaded-file mark into every file, and Smart App Control blocks `.cmd` and `.ps1` files that have it. Clear the mark on the ZIP before unpacking it: open its Properties and select Unblock, or run `Unblock-File` on it.
@@ -35,7 +35,7 @@ An agent's shell takes no input, so an agent never waits on a prompt:
 2. Ask the owner those questions in chat, and write the answers as one JSON object keyed by id. A tool answer is `"y"`, `"n"`, `{"folder": "<folder>"}` or `{"existing": "<executable or folder>"}`.
 3. Run with `-Answers <file>` or `--answers <file>` to see the plan, and show the owner the whole plan. With an answers file, setup does not ask "Apply this plan?", so the owner's yes in chat takes its place: run again with `-Apply` or `--apply` only after it. A question that applies and has no answer stops setup before anything is written, and names the ids it needs.
 
-On Windows, a machine without Python answers in two rounds: the first file holds `setup.ps1`'s questions (`DEVROOT`, `DEVSKILLS`, `DEVTOOLS`, `variable_scope`, `python`), and once the venv exists, `setup.cmd -Detect` prints `setup.py`'s. One file can hold both rounds' answers.
+On Windows, a machine without Python answers in two rounds: the first file holds `setup.ps1`'s questions (`DEVROOT`, `DEVSKILLS`, `DEVTOOLS`, `variable_scope`, `tools_venv`, `python`; `python` is not needed when `tools_venv` names an existing venv), and once the venv exists, `setup.cmd -Detect` prints `setup.py`'s. One file can hold both rounds' answers.
 
 ## Checks before anything changes
 
