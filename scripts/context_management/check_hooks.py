@@ -112,7 +112,8 @@ def expected(harness: str, root: Path) -> dict:
                                             command("checkpoint", message="Loading the checkpoint", limit=3000),
                                             command("rules", message="Loading universal rules", limit=3000),
                                             command("rules2", message="Loading more universal rules", limit=3000)]}],
-                # 3000, as for SessionStart: the safety rules go with every prompt and are never cut.
+                # 3000, as for SessionStart: the safety rules go with every prompt. PreToolUse gets 1000, which
+                # context_hooks.py keeps everything it adds to one call under, counted in UTF-8 bytes.
                 "UserPromptSubmit": [{"hooks": [command(limit=3000)]}],
                 "PreToolUse": [{"matcher": "apply_patch|Bash", "hooks": [command(limit=1000)]}],
                 "PostToolUse": [{"matcher": "apply_patch", "hooks": [command()]}],

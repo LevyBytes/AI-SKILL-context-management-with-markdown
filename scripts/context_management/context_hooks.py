@@ -85,6 +85,11 @@ SHELL_TOOLS = {"claude": {"Bash", "PowerShell"}, "codex": {"Bash"}}   # Codex na
 # the hook can rely on, so in Codex entries arrive with apply_patch only.
 DELIVER_TOOLS = {"claude": {"Read", "NotebookRead"} | EDIT_TOOLS["claude"], "codex": EDIT_TOOLS["codex"]}
 DELIVER_BUDGET = 3000    # characters sent with one call; entries left out are sent at the file's next read or edit
+# check_hooks.py gives Codex's PreToolUse handler an additionalContextLimit of 1,000 tokens; at most one token per UTF-8
+# byte, so a Codex tool call carries at most 1,000 bytes of everything the hook adds.
+CODEX_CALL_LIMIT = 1000
+TOO_LONG_NAMED = 4       # entries too long for the call named in one closing line; the rest wait for a later call
+TOO_LONG_ROOM = 120      # room kept for that line: four ids of 12 characters and its words
 MIN_ROOM = 400          # characters a delivery or reminder needs left in the call's block to be sent with it
 DELIVERED_KEPT = 500     # entry ids a session's state keeps as sent
 # The records sent with a file: Document Type, the label each line starts with, and the statuses that are sent.
@@ -663,20 +668,28 @@ class Hooks:
                 "permissionDecisionReason": f"{MARKER} Heredocs are blocked in this project: write the script or "
                 f"text to a file with {writer}, then run it by its path."}}
 
-    def filled(self, lines, budget, cut_note):
-        """The lines that fit in budget characters, in order, ending with cut_note when any were left out."""
-        if sum(len(line) + 1 for line in lines) - 1 <= budget:
+    def filled(self, lines, budget, cut_note, measure=len):
+        """The lines that fit in budget, measured by measure, in order, ending with cut_note when any were left out."""
+        if sum(measure(line) + 1 for line in lines) - 1 <= budget:
             return "\n".join(lines)   # everything fits: no room is kept for a notice that is not needed
         kept, size = [], 0
         for line in lines:
-            if size + len(line) + 1 > budget - len(cut_note) - 1:
+            if size + measure(line) + 1 > budget - measure(cut_note) - 1:
                 # A heading, a comment or a blank line with nothing under it says nothing: drop it before the notice.
                 while kept and (not kept[-1].strip() or kept[-1].startswith(("#", "<!--")) or kept[-1].endswith(":")):
                     kept.pop()
                 return "\n".join(kept + [cut_note])
             kept.append(line)
-            size += len(line) + 1
+            size += measure(line) + 1
         return "\n".join(kept)
+
+    def call_size(self, text):
+        """A text's size against the limit of what one tool call can carry: characters for Claude Code, UTF-8 bytes
+        for Codex, whose hook file counts tokens, at most one per byte."""
+        return len(text.encode("utf-8")) if self.harness == "codex" else len(text)
+
+    def call_limit(self):
+        return CODEX_CALL_LIMIT if self.harness == "codex" else BUDGET
 
     def gate_text(self, mine):
         """What a held call is refused with: that it is held and not forbidden, then the task's constraints, the
@@ -766,7 +779,8 @@ class Hooks:
                  "its constraints. No model wrote this text."]
         for item in mine:
             lines += self.constraint_lines(item)
-        text = self.filled(lines, room, f"{MARKER} Cut here; context/scripts/tasks.py show gives the rest.")
+        text = self.filled(lines, room, f"{MARKER} Cut here; context/scripts/tasks.py show gives the rest.",
+                           self.call_size)
 
         def change(state):
             state["calls"] = 0
@@ -815,6 +829,14 @@ class Hooks:
         if not targets:
             return None
         sent = set(self.read_state().get("delivered") or [])
+        names = ", ".join(self.label(path) for path in targets.values())
+        if len(names) > 200:
+            names = f"{len(targets)} files in this call"
+        header = (f"{MARKER} Recorded about {names} by earlier AI sessions, not endorsed by the owner; check each "
+                  "against the code before relying on it. No model wrote this text.")
+        # The header and the closing line for entries too long to send take their room first.
+        budget -= self.call_size(header) + 1 + TOO_LONG_ROOM
+        longest = min(DELIVER_BUDGET, self.call_limit() - self.call_size(header) - 1 - TOO_LONG_ROOM)
         lines, ids, size, too_long = [], [], 0, []
         for label, meta, text in self.coded_entries():
             base = self.root / str(meta.get("path") or ".")
@@ -840,28 +862,27 @@ class Hooks:
             note = "".join(f" {item} has changed since this was recorded; check it against the code."
                            for item, _ in changed)
             line = f"- {label} {meta['id']} ({detail}, {meta.get('date')}): {text}{note}"
-            if len(line) + 1 > DELIVER_BUDGET:
-                too_long.append(meta["id"])
-                ids.append(key)
+            if self.call_size(line) + 1 > longest:
+                if len(too_long) < TOO_LONG_NAMED:
+                    too_long.append(meta["id"])
+                    ids.append(key)
                 continue
-            if size + len(line) + 1 > budget:
+            if size + self.call_size(line) + 1 > budget:
                 break
             lines.append(line)
             ids.append(key)
-            size += len(line) + 1
+            size += self.call_size(line) + 1
         if too_long:
             lines.append(f"- {', '.join(too_long)}: too long to send here; read them in the context documents.")
         if not lines:
             return None
-        names = ", ".join(self.label(path) for path in targets.values())
 
         def change(state):
             delivered = state.setdefault("delivered", [])
             delivered += ids
             del delivered[:-DELIVERED_KEPT]
         self.update_state(change)
-        return "\n".join([f"{MARKER} Recorded about {names} by earlier AI sessions, not endorsed by the owner; check "
-                          "each against the code before relying on it. No model wrote this text."] + lines)
+        return "\n".join([header] + lines)
 
     def pre_tool(self):
         """The gate first, then the guards, then the debrief delivery and the reminder. The gate, the delivery and the
@@ -880,7 +901,8 @@ class Hooks:
             return answer
         parts = [answer["hookSpecificOutput"]["additionalContext"]] if answer else []
         for name, step, most in (("delivery", self.delivery, DELIVER_BUDGET), ("reminder", self.reminder, REMIND_BUDGET)):
-            room = min(most, BUDGET - sum(len(part) + 1 for part in parts))   # all parts share one block's budget
+            # all parts share what one call can carry: one block in Claude Code, Codex's smaller PreToolUse limit
+            room = min(most, self.call_limit() - sum(self.call_size(part) + 1 for part in parts))
             if room < MIN_ROOM:
                 continue   # nothing is marked sent or reset: it goes with a later call
             try:
@@ -1596,6 +1618,23 @@ def self_test(work: Path) -> int:
     hook("claude", "SessionStart", "D", "state", source="compact")
     out, _ = hook("claude", "PreToolUse", "D", tool_name="Read", tool_input={"file_path": str(store)})
     expect("delivery_again_after_compaction", "de0000000001" in ctx(out) and not denied(out), ctx(out))
+    # Codex carries at most CODEX_CALL_LIMIT bytes with a call: two-byte text counts double, an entry that fits waits
+    # for the next call, and one longer than any call is named instead.
+    saved_debrief = (root / "context" / "DEBRIEF.md").read_bytes()
+    record("DEBRIEF.md", "debrief", [
+        ({"id": f"de00000000c{n}", "path": ".", "kind": "root-cause", "status": "current", "date": "2026-12-12",
+          "codebase": ["src/store.py"]}, f"entry {n} " + "é" * size) for n, size in ((1, 300), (2, 300), (3, 700))])
+    patch = {"command": "*** Begin Patch\n*** Update File: src/store.py\n*** End Patch\n"}
+    first = ctx(hook("codex", "PreToolUse", "CX", tool_name="apply_patch", tool_input=patch)[0])
+    second = ctx(hook("codex", "PreToolUse", "CX", tool_name="apply_patch", tool_input=patch)[0])
+    claude_once = ctx(hook("claude", "PreToolUse", "CC", tool_name="Edit", tool_input={"file_path": str(store)})[0])
+    (root / "context" / "DEBRIEF.md").write_bytes(saved_debrief)
+    expect("codex_call_within_its_limit",
+           len(first.encode("utf-8")) <= CODEX_CALL_LIMIT and len(second.encode("utf-8")) <= CODEX_CALL_LIMIT
+           and "entry 1 " in first and "entry 2 " not in first and "de00000000c3: too long to send here" in second
+           and "entry 2 " in second and "entry 3 " not in first + second
+           and all(f"entry {n} " in claude_once for n in (1, 2, 3)),
+           [len(first.encode("utf-8")), len(second.encode("utf-8")), first[-200:], second[-200:]])
     (root / "context" / "DEBRIEF.md").write_text('---\nDocument Type: "debrief"\n---\n\n- <!-- {broken --> x\n',
                                                  encoding="utf-8")
     out, code = hook("claude", "PreToolUse", "D3", tool_name="Read", tool_input={"file_path": str(store)})
