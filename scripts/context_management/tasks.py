@@ -431,7 +431,6 @@ class TaskList:
         self.path = root / "context" / LIST_FILE
         self.archive = root / "context" / ARCHIVE_FILE
         self.lock = root / "context" / f".{LIST_FILE}.lock"
-        self.overflow: dict[str, list] = {}   # task id -> overflow rows this call's changes wrote, not yet committed
 
     def find(self, items, task_id):
         for item in items:
@@ -473,12 +472,11 @@ class TaskList:
 
     def trim(self, item):
         """Keep a task's growing fields within KEPT, so the list stays small enough to read and to send. Steps and
-        history are logs: the oldest leave, one row each. Pending items and questions are lists the session orders:
-        the first stay, and one row holds the rest of the current list, written when it differs from the field's last
-        row, so that row is the current list. The task's `archived` counts, for the logs, every entry ever moved, for
-        the lists, the entries past the kept ones. The rows wait in self.overflow until the record is written."""
+        history are logs: the oldest leave. Pending items and questions are lists the session orders: the first
+        stay. What leaves goes word for word to the task's overflow file, which only grows, and the task's
+        `archived` counts it: for the logs every entry ever moved, for the lists the entries of the current list."""
         counts = item.setdefault("archived", {})
-        rows, stamp = [], now()
+        moved = []
         for field, kept in KEPT.items():
             values = item.get(field) or []
             if len(values) <= kept:
@@ -486,62 +484,25 @@ class TaskList:
             if field in LOG_FIELDS:
                 out, item[field] = values[:-kept], values[-kept:]
                 counts[field] = counts.get(field, 0) + len(out)
-                rows += [{"field": field, "moved": stamp, "value": value} for value in out]
             else:
                 out, item[field] = values[kept:], values[:kept]
                 counts[field] = len(out)
-                if self.last_list(item, field) != out:
-                    rows.append({"field": field, "moved": stamp, "values": out})
-        if rows:
-            self.overflow.setdefault(item["id"], []).extend(rows)
-
-    def committed_overflow(self, item) -> bytes:
-        """The part of a task's overflow file its record committed: the length the record names, or for a record
-        written before it named one, the whole file."""
-        try:
-            data = self.overflow_file(item["id"]).read_bytes()
-        except OSError:
-            return b""
-        length = item.get("overflow_bytes")
-        return data[:length] if isinstance(length, int) and 0 <= length <= len(data) else data
-
-    def last_list(self, item, field):
-        """The rest of a list field as its last overflow row holds it, this call's rows first; None without one."""
-        for row in reversed(self.overflow.get(item["id"], [])):
-            if row["field"] == field and "values" in row:
-                return row["values"]
-        for line in reversed(self.committed_overflow(item).decode("utf-8", errors="replace").splitlines()):
-            with contextlib.suppress(ValueError, AttributeError):
-                row = json.loads(line)
-                if row.get("field") == field and isinstance(row.get("values"), list):
-                    return row["values"]
-        return None
-
-    def write_overflow(self, items) -> list:
-        """Write this call's overflow rows, each task's file first cut back to the length its record committed, so the
-        rows of a call that failed go; synced, with each record naming its file's new length. Returns (file, length
-        before) for each file written, so a failed record write can cut them back."""
-        written = []
-        for task_id, rows in self.overflow.items():
-            item = next((i for i in items if i.get("id") == task_id), None)
-            if item is None:
-                continue   # the task left the list in this call: no record commits its rows
-            path = self.overflow_file(task_id)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            data = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode("utf-8")
-            with open(os.open(path, os.O_RDWR | os.O_CREAT, 0o666), "r+b") as handle:
-                size = os.fstat(handle.fileno()).st_size
-                length = item.get("overflow_bytes")
-                start = length if isinstance(length, int) and 0 <= length <= size else size
-                handle.truncate(start)
-                handle.seek(start)
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            item["overflow_bytes"] = start + len(data)
-            written.append((path, start))
-        self.overflow = {}
-        return written
+            moved += [(field, value) for value in out]
+        if not moved:
+            return
+        path = self.overflow_file(item["id"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        have = set()
+        if path.exists() and any(field not in LOG_FIELDS for field, _ in moved):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                with contextlib.suppress(ValueError):
+                    entry = json.loads(line)
+                    have.add((entry.get("field"), json.dumps(entry.get("value"), sort_keys=True)))
+        stamp = now()
+        with path.open("a", encoding="utf-8", newline="\n") as handle:
+            for field, value in moved:
+                if field in LOG_FIELDS or (field, json.dumps(value, sort_keys=True)) not in have:
+                    handle.write(json.dumps({"field": field, "moved": stamp, "value": value}, ensure_ascii=False) + "\n")
 
     def claim_status(self, item):
         claim = item.get("claim") or {}
@@ -578,18 +539,8 @@ class TaskList:
             call["_evidence"] = self.gather_evidence(before, call)
         with locked(self.lock):
             items = read_list(self.path)
-            self.overflow = {}
             reply = getattr(self, "do_" + name)(items, call)
-            # The record commits its overflow rows: they are written and synced first, and the record, written last,
-            # names the length they end at. A failed write of the record cuts the files back.
-            written = self.write_overflow(items)
-            try:
-                write_atomic(self.path, dump(items))
-            except BaseException:
-                for path, length in written:
-                    with contextlib.suppress(OSError), open(path, "r+b") as handle:
-                        handle.truncate(length)
-                raise
+            write_atomic(self.path, dump(items))
         return reply
 
     def do_add(self, items, call):
@@ -1103,14 +1054,13 @@ def self_test(work: Path) -> int:
                           "pending": many if n in (42, 43) else None, "questions": None})
     held_task = side.run({"action": "show", "id": trimmed})["task"]
     overflow = [json.loads(line) for line in side.overflow_file(trimmed).read_text(encoding="utf-8").splitlines()]
-    pending_rows = [e["values"] for e in overflow if e["field"] == "pending"]
     old_steps = [e["value"]["text"] for e in overflow if e["field"] == "progress"]
     results.append({"case": "steps_trimmed_oldest_to_overflow", "passed":
                     [s["text"] for s in held_task["progress"]] == [f"step {n}" for n in range(25, 45)]
                     and old_steps == [f"step {n}" for n in range(25)] and reply["steps"] == 45
                     and held_task["archived"]["progress"] == 25, "reply": reply})
     results.append({"case": "pending_trimmed_first_kept_no_duplicates", "passed": held_task["pending"] == many[:12]
-                    and pending_rows == [many[12:]]
+                    and [e["value"] for e in overflow if e["field"] == "pending"] == many[12:]
                     and reply["archived"]["pending"] == 3 and reply["overflow"].endswith(f"{trimmed}.jsonl"),
                     "reply": reply})
     results.append({"case": "history_trimmed", "passed": len(held_task["history"]) == KEPT["history"]
@@ -1121,43 +1071,6 @@ def self_test(work: Path) -> int:
                     and side.run({"action": "show", "id": trimmed})["task"]["pending"] == ["one"], "reply": reply})
     results.append({"case": "trimmed_list_still_valid", "passed": not side.run({"action": "check"})["problems"],
                     "reply": side.run({"action": "check"})})
-    # A list's last overflow row is the current list: sent as A, B, then A again, the last row is A.
-    for rest in (["A"], ["B"], ["A"], ["A"]):
-        side.run({"action": "step", "id": trimmed, **t, "text": "list " + rest[0], "next": "n", "files": None,
-                  "pending": many[:12] + rest, "questions": None})
-    rows = [json.loads(line) for line in side.overflow_file(trimmed).read_text(encoding="utf-8").splitlines()]
-    lists = [row["values"] for row in rows if row["field"] == "pending"]
-    results.append({"case": "overflow_last_row_is_the_current_list", "passed": lists[-3:] == [["A"], ["B"], ["A"]],
-                    "reply": lists})
-    # The record commits its overflow rows: a call whose record cannot be written leaves none behind, and a row left
-    # past the committed length, as by a call that stopped, is cut before the next rows.
-    held = side.run({"action": "show", "id": trimmed})["task"]
-    committed = side.overflow_file(trimmed).read_bytes()
-    real_atomic = write_atomic
-
-    def failing_atomic(path: Path, text: str) -> None:
-        raise Refusal("busy", "the list could not be written", None, "send the call again")
-    globals()["write_atomic"] = failing_atomic
-    try:
-        failed = side.run({"action": "step", "id": trimmed, **t, "text": "list C", "next": "n", "files": None,
-                           "pending": many[:12] + ["C"], "questions": None})
-    except Refusal as refusal:
-        failed = {"error": refusal.code}
-    finally:
-        globals()["write_atomic"] = real_atomic
-    after_failure = side.overflow_file(trimmed).read_bytes()
-    with side.overflow_file(trimmed).open("ab") as handle:
-        handle.write(b'{"field": "pending", "moved": "x", "values": ["left by a call that stopped' + b"!" * 400
-                     + b'"]}\n')   # longer than the next rows: only a cut leaves none of it
-    side.run({"action": "step", "id": trimmed, **t, "text": "list D", "next": "n", "files": None,
-              "pending": many[:12] + ["D"], "questions": None})
-    final = side.run({"action": "show", "id": trimmed})["task"]
-    tail = side.overflow_file(trimmed).read_bytes()[len(committed):].decode("utf-8")
-    results.append({"case": "overflow_committed_with_the_record", "passed": failed.get("error") == "busy"
-                    and after_failure == committed and held["overflow_bytes"] == len(committed)
-                    and "left by a call that stopped" not in tail and '"D"' in tail
-                    and final["overflow_bytes"] == len(side.overflow_file(trimmed).read_bytes()),
-                    "reply": {"failed": failed, "tail": tail}})
     wide = [f"docs/file_{k}.md" for k in range(FILES_SHOWN + 5)]
     reply = side.run({"action": "step", "id": trimmed, **t, "text": "many files", "next": "n", "files": wide,
                       "pending": None, "questions": None})

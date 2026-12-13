@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import glob
-import importlib.util
 import hashlib
 import json
 import os
@@ -736,38 +735,17 @@ def parse_not_carried(text: str, name: str = "not-carried-over") -> tuple[list[S
     return entries, problems
 
 
-COPIER = None   # session-log-copy.py, loaded when a numbered copy is first weighed
-
-
-def log_copier() -> Any:
-    """session-log-copy.py from beside this script, loaded once: the copier decides which files open one session."""
-    global COPIER
-    if COPIER is None:
-        path = Path(__file__).resolve().with_name("session-log-copy.py")
-        if not path.is_file():
-            raise RuntimeError(f"session-log-copy.py is not beside {Path(__file__).name}; restore it from the skill")
-        spec = importlib.util.spec_from_file_location("session_log_copy", path)
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-        COPIER = module
-    return COPIER
-
-
 def copies_of(log: Path, copies: Path | None) -> list[Path]:
     """A log's copies in the session log copies folder: the files of the same name, then the copies session-log-copy.py
-    starts after a Codex history format change, <stem>.format-<n><suffix>, by number. A numbered copy counts only when
-    it opens the same Codex session as a copy of the same name or the live log, by session id and opening time, as the
-    copier decides it: another session's log can carry such a name when given to the copier with --log."""
+    starts after a Codex history format change, <stem>.format-<n><suffix>, by number."""
     if copies is None or not copies.is_dir():
         return []
     same = sorted(path for path in copies.rglob(glob.escape(log.name)) if path.is_file())   # [ ] * ? as written
-    family = same + ([log] if log.is_file() else [])
     pattern = re.compile(re.escape(log.stem) + r"\.format-([2-9]|[1-9][0-9]+)" + re.escape(log.suffix))
     later = []
     for path in copies.rglob(f"{glob.escape(log.stem)}.format-*{glob.escape(log.suffix)}"):
         match = pattern.fullmatch(path.name)
-        if match and path.is_file() and any(log_copier().same_session(member, path) for member in family):
+        if match and path.is_file():
             later.append((int(match.group(1)), str(path), path))
     return same + [path for _, _, path in sorted(later)]
 
@@ -1469,22 +1447,11 @@ def run_self_test(work: Path) -> int:
             assert earlier == {"origin_words_mismatch"}, f"observed {sorted(earlier)}"
             observed = problem_codes(record, copies=both)
             assert observed == set(), f"observed {sorted(observed)}"
-            # A numbered copy of another session, as a log given to the copier with --log can be named, never
-            # clears the citation, nor does a numbered copy with no copy of the log's own name to show its session.
-            other_session, alone = temporary / "format_copies_other", temporary / "format_copies_alone"
-            jsonl(other_session / gone.name, legacy)
-            jsonl(other_session / f"{gone.stem}.format-2.jsonl",
-                  [{**paginated[0], "payload": {**paginated[0]["payload"], "id": "another"}}, *paginated[1:]])
-            jsonl(alone / "sub" / f"{gone.stem}.format-2.jsonl", paginated)
-            observed = problem_codes(record, copies=other_session)
-            assert observed == {"origin_words_mismatch"}, f"observed {sorted(observed)}"
-            observed = problem_codes(record, copies=alone)
-            assert observed == {"origin_log_missing"}, f"observed {sorted(observed)}"
             unsaid = record_text(logs, tail=f"- Keep the changelog current.\n{meta(gone, 4, 'Keep the release notes', 'a1a1a1a1a1a1')}")
             observed = problem_codes(unsaid, copies=both)
             assert observed == {"origin_words_mismatch"}, f"observed {sorted(observed)}"
-            return ("a message cited after a Codex history format change is read from the copy started then, of the same "
-                    "session only; other names, other sessions and unsaid words are still reported")
+            return ("a message cited after a Codex history format change is read from the copy started then; other "
+                    "names and unsaid words are still reported")
 
         def quotation() -> str:
             return expect(record_text(logs, extra="\n> Use tabs in Makefiles please, i keep fixing this\n"), {"record_quotation"})

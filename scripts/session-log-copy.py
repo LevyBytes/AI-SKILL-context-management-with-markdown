@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -167,29 +168,15 @@ def format_change(copy: Path, handle) -> tuple[str, str] | None:
     return modes
 
 
-def same_session(first: Path, other: Path) -> bool:
-    """Whether both files open the same Codex session, by id and opening time."""
-    try:
-        metas = session_meta(first_line(first)), session_meta(first_line(other))
-    except OSError:
-        return False
-    if None in metas:
-        return False
-    return all(isinstance(metas[0].get(key), str) and metas[0][key] and metas[0][key] == metas[1].get(key)
-               for key in ("id", "timestamp"))
-
-
-def format_copies(first: Path, members: bool = True) -> list[tuple[int, Path]]:
-    """The copies started after history format changes, <stem>.format-<n><suffix> beside the first copy, by number.
-    Another log can have such a name, given with --log, so with members only the files that open the first copy's
-    session count; without, every file with such a name, as when choosing a number no file has."""
-    if not first.parent.is_dir() or (members and not first.is_file()):
+def format_copies(first: Path) -> list[tuple[int, Path]]:
+    """The copies started after history format changes, <stem>.format-<n><suffix> beside the first copy, by number."""
+    if not first.parent.is_dir():
         return []
     pattern = re.compile(re.escape(first.stem) + r"\.format-([2-9]|[1-9][0-9]+)" + re.escape(first.suffix))
     found = []
     for item in first.parent.iterdir():
         match = pattern.fullmatch(item.name)
-        if match and item.is_file() and (not members or same_session(first, item)):
+        if match and item.is_file():
             found.append((int(match.group(1)), item))
     return sorted(found)
 
@@ -200,28 +187,15 @@ def publish(partial: Path, target: Path) -> None:
         os.link(partial, target)
     except FileExistsError:
         raise
-    except OSError:  # a file system without hard links: the name is reserved first, so nothing made since is replaced
-        reserved = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)   # FileExistsError when a file is there
-        os.close(reserved)
-        os.replace(partial, target)
+    except OSError:  # a file system without hard links; on Windows a rename also refuses a name in use
+        if target.exists():
+            raise FileExistsError(errno.EEXIST, "a file of that name is already there", str(target))
+        os.rename(partial, target)
         return
     try:
         partial.unlink()
     except OSError:
         pass  # the next run removes the leftover name
-
-
-def finish_reserved(first: Path, say: Callable[[str], None]) -> None:
-    """Finish a new copy that a run without hard links left as its reserved name, an empty file, beside the finished
-    copy it had not yet moved there. publish() reserves the name only once the copy is complete, so the copy is moved
-    onto it; an empty numbered copy with no finished copy beside it is left as it is."""
-    for _, path in format_copies(first, members=False):   # a reserved name is empty: its complete copy shows the session
-        partial = path.with_name(path.name + PARTIAL)
-        if (path.stat().st_size == 0 and partial.is_file() and not os.path.samefile(partial, path)
-                and first.is_file() and same_session(first, partial)):
-            os.replace(partial, path)
-            say(f"Finished {path.name}, which an interrupted run had reserved but left empty, with its complete copy "
-                f"{partial.name}.")
 
 
 def drop_leftover(copy: Path, say: Callable[[str], None]) -> None:
@@ -310,9 +284,8 @@ LOCK_WAIT = 10.0   # seconds a run waits while another run works in the same cop
 
 
 def update(source: Path, first: Path, hours: float, now: float, say: Callable[[str], None]) -> int:
-    """Bring the log's copy up to date, one run at a time per copies folder: every name there, a numbered copy or a
-    log's own name given with --log, is chosen, reserved and written under one lock, so two runs never write the same
-    file. A run waits up to LOCK_WAIT seconds for another, then changes nothing."""
+    """Bring the log's copy up to date, one run at a time per copies folder, so two runs never append the same
+    lines to one copy. A run waits up to LOCK_WAIT seconds for another, then changes nothing."""
     first.parent.mkdir(parents=True, exist_ok=True)
     lock = first.parent / LOCK_NAME
     deadline = time.monotonic() + LOCK_WAIT
@@ -341,7 +314,6 @@ def update(source: Path, first: Path, hours: float, now: float, say: Callable[[s
 
 
 def copy_log(source: Path, first: Path, hours: float, now: float, say: Callable[[str], None]) -> int:
-    finish_reserved(first, say)   # before the active copy is chosen and its age read
     numbered = format_copies(first)
     copies = [path for path in [first, *(path for _, path in numbered)] if path.is_file()]
     copy = copies[-1] if copies else first
@@ -354,13 +326,6 @@ def copy_log(source: Path, first: Path, hours: float, now: float, say: Callable[
         say("PROBLEM: the log is no longer on disk; the copy is kept as it is." if exists else "PROBLEM: the log is not on disk, and there is no copy.")
         return 1
     if exists:
-        partial = copy.with_name(copy.name + PARTIAL)
-        if copy.stat().st_size == 0 and partial.is_file() and not os.path.samefile(partial, copy):
-            # An empty name a run without hard links reserved, its complete copy beside it: that run's copy, which
-            # may be another session's when this log was given with --log under the same name, is finished first.
-            os.replace(partial, copy)
-            say(f"Finished {copy.name}, which an interrupted run had reserved but left empty, with its complete copy "
-                f"{partial.name}.")
         drop_leftover(copy, say)
     copied = copy.stat().st_size if exists else 0
     if exists:
@@ -379,8 +344,7 @@ def copy_log(source: Path, first: Path, hours: float, now: float, say: Callable[
         if exists and (shorter or not same_prefix(handle, copy, copied)):
             modes = format_change(copy, handle)
             if modes is not None:
-                taken = format_copies(first, members=False)
-                number = taken[-1][0] + 1 if taken else 2
+                number = numbered[-1][0] + 1 if numbered else 2
                 return start_over(handle, size, copy, first.with_name(f"{first.stem}.format-{number}{first.suffix}"), modes, say)
             if shorter:
                 say(f"PROBLEM: the log ({size:,} bytes) is shorter than the copy ({copied:,} bytes). Nothing changed.")
@@ -451,14 +415,9 @@ def run_self_test(work: Path) -> int:
     results: list[tuple[str, bool, str]] = []
     quiet: list[str] = []
 
-    class Skipped(Exception):
-        """A case this volume cannot run, with why."""
-
     def check(name: str, test: Callable[[], str]) -> None:
         try:
             results.append((name, True, test()))
-        except Skipped as skip:
-            results.append((name, None, f"skipped: {skip}"))
         except Exception as exc:  # a failed check is reported, not raised
             results.append((name, False, f"{type(exc).__name__}: {exc}"))
 
@@ -610,24 +569,6 @@ def run_self_test(work: Path) -> int:
             assert (dest / shrunk.name).read_bytes() == legacy and (dest / f"{shrunk.stem}.format-2.jsonl").read_bytes() == paginated
             return "a format change that leaves the log shorter than the copy is recovered the same way"
 
-        def explicit_family() -> str:
-            explicit = rollouts / "explicit"
-            explicit.mkdir()
-            numbered_log, plain_log = explicit / "run.format-2.jsonl", explicit / "run.jsonl"
-            numbered_bytes = rollout_bytes("0009", "legacy", ["n"])
-            numbered_log.write_bytes(numbered_bytes)
-            assert call_log(numbered_log) == 0 and (dest / numbered_log.name).read_bytes() == numbered_bytes, quiet
-            plain_log.write_bytes(rollout_bytes("0010", "legacy", ["p"]))
-            assert call_log(plain_log) == 0, quiet
-            assert (dest / plain_log.name).read_bytes() == plain_log.read_bytes(), quiet
-            assert (dest / numbered_log.name).read_bytes() == numbered_bytes, "another log's copy was taken as this one's"
-            age(dest / plain_log.name, 5)
-            plain_log.write_bytes(rollout_bytes("0010", "paginated", ["p", "q"]))
-            assert call_log(plain_log) == 0, quiet
-            assert (dest / "run.format-3.jsonl").read_bytes() == plain_log.read_bytes(), quiet
-            assert (dest / numbered_log.name).read_bytes() == numbered_bytes
-            return "a log named like a numbered copy keeps its own copy, and the other log's next copy takes a free number"
-
         class Interrupted(Exception):
             pass
 
@@ -658,129 +599,12 @@ def run_self_test(work: Path) -> int:
             partial.write_bytes(paginated[: paginated.index(b"\n") + 7])  # stopped partway through a record
             assert call_log(halted) == 0, quiet
             assert target.read_bytes() == paginated and not partial.exists()
+            os.link(target, partial)  # stopped after naming the new copy, before removing its temporary name
+            assert call_log(halted) == 0, quiet
+            assert not partial.exists() and target.read_bytes() == paginated
             assert first.read_bytes() == legacy and first.stat().st_mtime_ns == stamp
             assert family(halted) == {first.name, target.name}
             return "an interrupted recovery leaves no new copy, and running again finishes it with the earlier copy intact and no third copy"
-
-        def leftover_name_removed() -> str:
-            # A run stopped after naming its new copy, before removing the temporary name, which is a hard link to it.
-            halted = rollouts / "rollout-2026-01-02T03-04-05-0003.jsonl"   # format_interrupted's, finished there
-            first, target = dest / halted.name, dest / f"{halted.stem}.format-2.jsonl"
-            partial = dest / f"{target.name}{PARTIAL}"
-            finished, stamp = target.read_bytes(), first.stat().st_mtime_ns
-            try:
-                os.link(target, partial)
-            except OSError as error:
-                raise Skipped(f"this volume makes no hard links ({error})") from None
-            assert call_log(halted) == 0, quiet
-            assert not partial.exists() and target.read_bytes() == finished
-            assert first.stat().st_mtime_ns == stamp and family(halted) == {first.name, target.name}
-            return "a temporary name left beside the finished copy it links to is removed by the next run"
-
-        def leftover_case_skips_without_links() -> str:
-            saved = os.link
-
-            def no_links(*_: object) -> None:
-                raise OSError("no hard links here")
-            os.link = no_links
-            try:
-                leftover_name_removed()
-                raise AssertionError("the hard-link case ran without hard links")
-            except Skipped:
-                pass
-            finally:
-                os.link = saved
-            return "the hard-link case is skipped, not failed, on a volume without hard links"
-
-        def reserved_interrupted() -> str:
-            # Without hard links a run reserves the new copy's name as an empty file and then moves the finished copy
-            # onto it; one stopped between the two leaves both. The next run finishes it, though the empty file is new.
-            halted = rollouts / "rollout-2026-01-02T03-04-05-0006.jsonl"
-            first, target = dest / halted.name, dest / f"{halted.stem}.format-2.jsonl"
-            partial = dest / f"{target.name}{PARTIAL}"
-            legacy, paginated = rollout_bytes("0006", "legacy", ["a", "b"]), rollout_bytes("0006", "paginated", ["a", "b", "c"])
-            halted.write_bytes(legacy)
-            assert call_log(halted) == 0
-            age(first, 5)
-            halted.write_bytes(paginated)
-            partial.write_bytes(paginated)
-            target.write_bytes(b"")
-            halted.unlink()   # finished even when the live log is gone
-            assert call_log(halted) == 1, quiet
-            assert target.read_bytes() == paginated and not partial.exists(), (target.read_bytes(), quiet)
-            assert any(line.startswith(f"Finished {target.name}") for line in quiet), quiet
-            assert first.read_bytes() == legacy and family(halted) == {first.name, target.name}
-            # A log given with --log under such a reserved name never writes into it: the reserved copy, another
-            # session's, is finished first, and this log, which does not start with its bytes, changes nothing.
-            named = rollouts / "rollout-2026-01-02T03-04-05-0009.format-2.jsonl"
-            named.write_bytes(rollout_bytes("0009", "legacy", ["x"]))
-            other = rollout_bytes("0010", "paginated", ["y"])
-            (dest / f"{named.name}{PARTIAL}").write_bytes(other)
-            age(dest / f"{named.name}{PARTIAL}", 5)   # due: the run compares this log with the finished copy
-            (dest / named.name).write_bytes(b"")
-            assert call_log(named) == 1, quiet
-            assert (dest / named.name).read_bytes() == other and not (dest / f"{named.name}{PARTIAL}").exists(), quiet
-            return ("a new copy reserved but left empty by a run without hard links is finished by the next run, "
-                    "before a log given that name could write into it")
-
-        def one_run_at_a_time() -> str:
-            global LOCK_WAIT
-            busy = rollouts / "rollout-2026-01-02T03-04-05-0005.jsonl"
-            other = rollouts / "rollout-2026-01-02T03-04-05-0007.jsonl"
-            busy.write_bytes(rollout_bytes("0005", "legacy", ["a"]))
-            other.write_bytes(rollout_bytes("0007", "legacy", ["b"]))
-            dest.mkdir(parents=True, exist_ok=True)
-            lock = dest / LOCK_NAME
-            lock.write_text("left by a run that stopped", encoding="utf-8")   # no one holds it: it never blocks
-            assert call_log(busy) == 0 and (dest / busy.name).read_bytes() == busy.read_bytes(), quiet
-            assert not lock.exists()
-            import subprocess
-            take = ("import msvcrt, os, sys; h = os.open(sys.argv[1], os.O_RDONLY | os.O_CREAT); "
-                    "msvcrt.locking(h, msvcrt.LK_NBLCK, 1)" if os.name == "nt" else
-                    "import fcntl, os, sys; h = os.open(sys.argv[1], os.O_RDONLY | os.O_CREAT); "
-                    "fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)")
-            hidden = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            holder = subprocess.Popen([sys.executable, "-c", take + "; print('held', flush=True); sys.stdin.read()",
-                                       str(lock)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                                      creationflags=hidden)
-            saved_wait, LOCK_WAIT = LOCK_WAIT, 0.3
-            try:
-                assert holder.stdout.readline().strip() == "held"
-                # Another log's run in the same folder waits too: a numbered name and a name given with --log are
-                # never chosen or written by two runs at once.
-                assert call_log(other) == 1 and not (dest / other.name).exists(), quiet
-                assert any("another run is copying a log" in line for line in quiet), quiet
-            finally:
-                LOCK_WAIT = saved_wait
-                holder.stdin.close()
-                holder.wait()
-                holder.stdout.close()
-            assert call_log(other) == 0 and (dest / other.name).read_bytes() == other.read_bytes(), quiet
-            assert not lock.exists()
-            return ("a second run in the copies folder while one holds its lock changes nothing, and a lock file no "
-                    "one holds never blocks")
-
-        def publish_without_links() -> str:
-            made, taken = dest / "made.partial", dest / "taken.jsonl"
-            made.write_bytes(b"new\n")
-            taken.write_bytes(b"kept\n")
-            saved = os.link
-
-            def no_links(*_: object) -> None:
-                raise OSError("no hard links here")
-            os.link = no_links
-            try:
-                try:
-                    publish(made, taken)
-                    raise AssertionError("an existing copy was replaced")
-                except FileExistsError:
-                    pass
-                assert taken.read_bytes() == b"kept\n" and made.is_file()
-                publish(made, dest / "free.jsonl")
-            finally:
-                os.link = saved
-            assert (dest / "free.jsonl").read_bytes() == b"new\n" and not made.exists()
-            return "without hard links a copy is published only to a free name, never over a file already there"
 
         def format_unexplained() -> str:
             drifted = rollouts / "rollout-2026-01-02T03-04-05-0004.jsonl"
@@ -818,6 +642,42 @@ def run_self_test(work: Path) -> int:
             assert not (dest / helper.name).exists() and not (dest / other.name).exists()
             return "Codex copies the newest rollout in the project, skipping subagent and other-folder sessions"
 
+        def one_run_at_a_time() -> str:
+            global LOCK_WAIT
+            busy = rollouts / "rollout-2026-01-02T03-04-05-0005.jsonl"
+            other = rollouts / "rollout-2026-01-02T03-04-05-0007.jsonl"
+            busy.write_bytes(rollout_bytes("0005", "legacy", ["a"]))
+            other.write_bytes(rollout_bytes("0007", "legacy", ["b"]))
+            dest.mkdir(parents=True, exist_ok=True)
+            lock = dest / LOCK_NAME
+            lock.write_text("left by a run that stopped", encoding="utf-8")   # no one holds it: it never blocks
+            assert call_log(busy) == 0 and (dest / busy.name).read_bytes() == busy.read_bytes(), quiet
+            assert not lock.exists()
+            import subprocess
+            take = ("import msvcrt, os, sys; h = os.open(sys.argv[1], os.O_RDONLY | os.O_CREAT); "
+                    "msvcrt.locking(h, msvcrt.LK_NBLCK, 1)" if os.name == "nt" else
+                    "import fcntl, os, sys; h = os.open(sys.argv[1], os.O_RDONLY | os.O_CREAT); "
+                    "fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)")
+            hidden = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            holder = subprocess.Popen([sys.executable, "-c", take + "; print('held', flush=True); sys.stdin.read()",
+                                       str(lock)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                      creationflags=hidden)
+            saved_wait, LOCK_WAIT = LOCK_WAIT, 0.3
+            try:
+                assert holder.stdout.readline().strip() == "held"
+                # Another log's run in the same folder waits too.
+                assert call_log(other) == 1 and not (dest / other.name).exists(), quiet
+                assert any("another run is copying a log" in line for line in quiet), quiet
+            finally:
+                LOCK_WAIT = saved_wait
+                holder.stdin.close()
+                holder.wait()
+                holder.stdout.close()
+            assert call_log(other) == 0 and (dest / other.name).read_bytes() == other.read_bytes(), quiet
+            assert not lock.exists()
+            return ("a second run in the copies folder while one holds its lock changes nothing, and a lock file no "
+                    "one holds never blocks")
+
         def no_session() -> str:
             shutil.rmtree(codex)
             assert call({}) == 1
@@ -832,11 +692,9 @@ def run_self_test(work: Path) -> int:
             ("first_copy", first_copy), ("subagent_logs", subagent_logs), ("not_due", not_due), ("append_due", append_due),
             ("line_numbers", line_numbers), ("nothing_new", nothing_new), ("log_rewritten", log_rewritten),
             ("log_shorter", log_shorter), ("log_missing", log_missing), ("format_change", format_change),
-            ("format_resume", format_resume), ("format_shorter", format_shorter), ("explicit_family", explicit_family),
-            ("format_interrupted", format_interrupted), ("leftover_name_removed", leftover_name_removed),
-            ("leftover_case_skips_without_links", leftover_case_skips_without_links),
-            ("reserved_interrupted", reserved_interrupted), ("format_unexplained", format_unexplained), ("one_run_at_a_time", one_run_at_a_time),
-            ("publish_without_links", publish_without_links), ("codex_detection", codex_detection),
+            ("format_resume", format_resume), ("format_shorter", format_shorter), ("format_interrupted", format_interrupted),
+            ("format_unexplained", format_unexplained), ("one_run_at_a_time", one_run_at_a_time),
+            ("codex_detection", codex_detection),
             ("no_session", no_session), ("dest_outside", dest_outside),
         ]:
             check(name, test)
@@ -846,10 +704,9 @@ def run_self_test(work: Path) -> int:
         if within(work, temporary):
             shutil.rmtree(temporary)
     for name, passed, detail in results:
-        print(f"{'SKIPPED' if passed is None else 'PASSED' if passed else 'FAILED':8} {name}: {detail}")
-    failed = sum(passed is False for _, passed, _ in results)
-    skipped = sum(passed is None for _, passed, _ in results)
-    print(f"SUMMARY passed={len(results) - failed - skipped} failed={failed} skipped={skipped}")
+        print(f"{'PASSED' if passed else 'FAILED':8} {name}: {detail}")
+    failed = sum(not passed for _, passed, _ in results)
+    print(f"SUMMARY passed={len(results) - failed} failed={failed}")
     return 1 if failed else 0
 
 

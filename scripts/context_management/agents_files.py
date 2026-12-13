@@ -45,7 +45,6 @@ BEGIN = re.compile(r"^<!-- agents-file begin (\{.*\}) -->$")
 END = re.compile(r'^<!-- agents-file end \{"name": "([^"]+)"\} -->$')
 MARKER = "<!-- agents-file"
 LOCK = ".agents-files.lock"   # held for the whole call, so two calls never interleave their router writes
-PENDING = ".agents-files.pending.json"   # both routers' new texts, written before either router is replaced
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 ATX = re.compile(r"^ {0,3}(#{1,6})(?=[ \t]|$)(.*)$")
 SETEXT = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
@@ -208,7 +207,7 @@ class Router:
         for number, chunk in enumerate(body):
             section += ([""] if number else []) + chunk
         if self.start is None:
-            code, still_open = fence_state(self.lines)
+            code, _ = fence_state(self.lines)
             anchor = next((i for i, l in enumerate(self.lines) if l.strip() == AFTER and not code[i]), None)
             if anchor is not None:
                 after = next((i for i in range(anchor + 1, len(self.lines))
@@ -216,15 +215,15 @@ class Router:
             else:
                 after = next((i for i, l in enumerate(self.lines) if l.startswith("## ") and not code[i]),
                              len(self.lines))
-            if after == len(self.lines) and still_open:
-                # At the end, after a code block that is never closed, the section would be read as code.
-                raise Refusal("open_code_block", f"{self.path.name} ends inside a code block that is never closed, "
-                              f"where the {SECTION} section would go", "close the code block, then send the call again")
             head, tail = self.lines[:after], self.lines[after:]
         else:
             head, tail = self.lines[:self.start], self.lines[self.end:]
         while head and not head[-1].strip():
             head = head[:-1]
+        if fence_state(head + [""] + section)[1]:
+            # The section, or what follows it, would be read as code: its entries would no longer be entries.
+            raise Refusal("open_code_block", f"{self.path.name} has a code block that is never closed where the "
+                          f"{SECTION} section is or would go", "close the code block, then send the call again")
         lines = head + [""] + section + ([""] + tail if tail else [])
         text = self.newline.join(lines) + self.newline
         return text
@@ -321,52 +320,29 @@ def replace_with(target: Path, data: bytes) -> None:
         raise
 
 
-def publish(root: Path, texts: dict) -> None:
-    """Replace each router with its new text. Both texts go first into PENDING, so an update interrupted between the
-    two replacements is finished by recover() at the next call instead of leaving the routers apart. A router that is
-    a link is written through to its target, once, so the link stays a link."""
+def publish(texts: dict) -> None:
+    """Replace each router with its new text. A router that is a link is written through to its target, once, so the
+    link stays a link. When a replacement fails, a router this call already replaced gets back its text as the call
+    read it, so a failed call leaves the routers as they were."""
     targets = {}
     for path, text in texts.items():
         targets.setdefault(path.resolve(), text)
-    journal = root / PENDING
-    replace_with(journal, json.dumps({str(path): text for path, text in targets.items()},
-                                     ensure_ascii=False).encode("utf-8"))
-    finish(journal, root)
-
-
-def finish(journal: Path, root: Path) -> list:
-    """Replace every router PENDING names whose text differs, then remove PENDING; returns the routers replaced. Every
-    path PENDING names must resolve to this project's CLAUDE.md or AGENTS.md as they resolve now, or nothing is
-    written: a journal from elsewhere, or one left before a router link was retargeted, never picks the file."""
-    entries = json.loads(journal.read_text(encoding="utf-8"))
-    allowed = {os.path.normcase(str((root / name).resolve())) for name in ROUTERS}
-    if not isinstance(entries, dict) or not all(isinstance(text, str) for text in entries.values()):
-        raise ValueError("it is not an object of router paths and texts")
-    for name in entries:
-        if os.path.normcase(str(Path(name).resolve())) not in allowed:
-            raise ValueError(f"it names {name}, which is not this project's {' or '.join(ROUTERS)}")
-    replaced = []
-    for name, text in entries.items():
-        path = Path(name)
-        data = text.encode("utf-8")
-        if path.is_file() and path.read_bytes() == data:
-            continue
-        replace_with(path, data)
-        replaced.append(path.name)
-    journal.unlink()
-    return replaced
-
-
-def recover(root: Path) -> list:
-    """Finish an update an interruption left between the two routers; returns the routers it replaced."""
-    journal = root / PENDING
-    if not journal.is_file():
-        return []
+    done = []
     try:
-        return finish(journal, root)
-    except (OSError, ValueError, AttributeError) as error:
-        raise Refusal("pending_update", f"{PENDING} holds an unfinished router update that cannot be finished: {error}",
-                      "compare CLAUDE.md and AGENTS.md with it, keep the right text in both, then remove it") from None
+        for path, text in targets.items():
+            original = path.read_bytes() if path.is_file() else None
+            replace_with(path, text.encode("utf-8"))
+            done.append((path, original))
+    except BaseException:
+        for path, original in reversed(done):
+            try:
+                if original is None:
+                    path.unlink()
+                else:
+                    replace_with(path, original)
+            except OSError:
+                pass   # the refusal stands; status then shows the routers apart
+        raise
 
 
 def answer(root: Path, call) -> dict:
@@ -392,7 +368,6 @@ def run_call(root: Path, call) -> dict:
     extra = sorted(set(call) - set(SCHEMA[action]))
     if extra:
         raise Refusal("extra_field", f"{action} takes no field {extra[0]}", "run --schema")
-    recovered = recover(root)
     found = routers(root)
     today = datetime.date.today().isoformat()
     if action == "status":
@@ -410,8 +385,6 @@ def run_call(root: Path, call) -> dict:
             entries.append(entry)
         same = len({tuple(tuple(i["lines"]) for i in r.entries) for r in found}) == 1
         reply = {"ok": True, "action": action, "entries": entries, "routers_agree": same}
-        if recovered:
-            reply["recovered"] = recovered
         return reply
     name = call.get("name")
     if not isinstance(name, str) or not NAME.match(name):
@@ -476,10 +449,8 @@ def run_call(root: Path, call) -> dict:
             new = {"kind": "block", "name": name, "path": meta["source"],
                    "lines": block(name, meta["source"], source, meta["route"], today)}
         texts = {r.path: r.render(replace(r, name, new)) for r in found}
-    publish(root, texts)   # every text is built before the first write
+    publish(texts)   # every text is built before the first write
     reply = {"ok": True, "action": action, "name": name, "routers": [p.name for p in texts]}
-    if recovered:
-        reply["recovered"] = recovered
     if warnings:
         reply["warnings"] = warnings
     return reply
@@ -601,7 +572,7 @@ def self_test(work: Path) -> int:
     lone_text = (lone / "CLAUDE.md").read_text(encoding="utf-8")
     expect("section_first_without_precedence", reply["ok"] and re.findall(r"^## (.+)$", lone_text, re.M)
            == ["Repository Rules", "Context Documents"], (reply, lone_text))
-    # An update stopped between the two routers is finished by the next call.
+    # A replacement that fails after the first router was replaced puts that router back: the routers stay as they were.
     pair = work / "pair"
     pair.mkdir()
     for name in ROUTERS:
@@ -609,7 +580,7 @@ def self_test(work: Path) -> int:
     real_replace, count = os.replace, []
 
     def stop_after_first(source, target):
-        if str(target).endswith(ROUTERS) and count:
+        if str(target).endswith(ROUTERS) and count and Path(source).read_bytes() != router.encode("utf-8"):
             raise OSError("interrupted")
         real_replace(source, target)
         if str(target).endswith(ROUTERS):
@@ -623,27 +594,15 @@ def self_test(work: Path) -> int:
     finally:
         os.replace = real_replace
     texts = [(pair / name).read_text(encoding="utf-8") for name in ROUTERS]
-    expect("interruption_leaves_routers_apart", not stopped["ok"] and texts[0] != texts[1]
-           and (pair / PENDING).is_file(), stopped)
-    healed = answer(pair, {"action": "status"})
-    texts = [(pair / name).read_text(encoding="utf-8") for name in ROUTERS]
-    expect("next_call_finishes_the_update", healed["ok"] and healed.get("recovered") and texts[0] == texts[1]
-           and "alpha rules" in texts[0] and not (pair / PENDING).exists() and healed["routers_agree"], healed)
-    # A journal naming any file but this project's routers is refused whole, and nothing it names is written.
-    outside = work / "outside.txt"
-    outside.write_text("keep me", encoding="utf-8")
-    before = [(pair / name).read_bytes() for name in ROUTERS]
-    (pair / PENDING).write_text(json.dumps({str(outside): "replaced", str((pair / "CLAUDE.md").resolve()): "x"}),
-                                encoding="utf-8")
-    planted = answer(pair, {"action": "status"})
-    expect("journal_outside_routers_refused", planted.get("error") == "pending_update"
-           and "not this project's" in planted.get("message", "") and outside.read_text(encoding="utf-8") == "keep me"
-           and [(pair / name).read_bytes() for name in ROUTERS] == before, planted)
-    (pair / PENDING).unlink(missing_ok=True)
+    expect("failed_replacement_puts_the_first_back", not stopped["ok"] and texts == [router, router]
+           and not list(pair.glob(".agents-files.*.tmp")), stopped)
+    added = answer(pair, {"action": "add", "name": "alpha", "source": str(repo / "AGENTS.md"), "trigger": "Open when alpha."})
+    expect("add_after_a_failed_one_lands", added["ok"] and all("alpha rules" in (pair / name).read_text(encoding="utf-8")
+                                                               for name in ROUTERS), added)
     # Links planted at the names staging once used are never written through: the files they reach keep their text.
     sibling = pair / "sibling.txt"
     sibling.write_text("keep me", encoding="utf-8")
-    planted_names = [pair / (PENDING + ".tmp"), pair / "CLAUDE.md.agents-files.tmp"]
+    planted_names = [pair / "CLAUDE.md.agents-files.tmp"]
     try:
         for name in planted_names:
             os.link(sibling, name)
@@ -653,11 +612,11 @@ def self_test(work: Path) -> int:
         skipped.append({"case": "staging_never_follows_a_planted_link", "why": f"no hard links here: {error}"})
     if can_hard_link:
         original = (pair / "CLAUDE.md").read_bytes()
-        publish(pair, {pair / "CLAUDE.md": original.decode("utf-8") + "<!-- published -->\n"})
+        publish({pair / "CLAUDE.md": original.decode("utf-8") + "<!-- published -->\n"})
         published = (pair / "CLAUDE.md").read_text(encoding="utf-8")
         expect("staging_never_follows_a_planted_link", sibling.read_text(encoding="utf-8") == "keep me"
-               and published.endswith("<!-- published -->\n") and not os.path.samefile(pair / "CLAUDE.md", sibling)
-               and not (pair / PENDING).exists(), published[-60:])
+               and published.endswith("<!-- published -->\n") and not os.path.samefile(pair / "CLAUDE.md", sibling),
+               published[-60:])
         (pair / "CLAUDE.md").write_bytes(original)
     for name in planted_names + [sibling]:
         name.unlink(missing_ok=True)
@@ -721,7 +680,15 @@ def self_test(work: Path) -> int:
                                 "trigger": "Open when alpha."})
     expect("no_section_in_an_open_code_block", refused.get("error") == "open_code_block"
            and all((unclosed / name).read_text(encoding="utf-8") == open_block for name in ROUTERS), refused)
-    # A replacement that fails leaves no staged copy: the journal stays for the next call, which finishes the update.
+    # A section that already ends inside a code block never closed takes no new entry either.
+    open_section = router + "\n## Repository Rules\n\n- alpha rules (`../repos/alpha/AGENTS.md`): Open when alpha.\n\n```md\nnever closed\n"
+    for name in ROUTERS:
+        (unclosed / name).write_text(open_section, encoding="utf-8", newline="\n")
+    refused = answer(unclosed, {"action": "add", "name": "beta", "source": str(work / "repos" / "beta" / "AGENTS.md"),
+                                "trigger": "Open when beta."})
+    expect("no_entry_in_an_open_code_block_of_the_section", refused.get("error") == "open_code_block"
+           and all((unclosed / name).read_text(encoding="utf-8") == open_section for name in ROUTERS), refused)
+    # A replacement that fails leaves no staged copy, and the routers as they were.
     stuck = work / "stuck"
     stuck.mkdir()
     for name in ROUTERS:
@@ -744,7 +711,8 @@ def self_test(work: Path) -> int:
     leftovers = sorted(path.name for path in stuck.glob(".agents-files.*.tmp"))
     finished = answer(stuck, {"action": "status"})
     expect("failed_replacement_leaves_no_staged_copy", not denied.get("ok") and leftovers == []
-           and finished.get("recovered") and not list(stuck.glob(".agents-files.*.tmp")), [denied, leftovers, finished])
+           and finished.get("routers_agree") and "alpha rules" not in (stuck / "CLAUDE.md").read_text(encoding="utf-8"),
+           [denied, leftovers, finished])
     failed = [r for r in results if not r["passed"]]
     print(json.dumps({"ok": not failed, "cases": len(results), "failed": failed, "skipped": skipped}, indent=1,
                      ensure_ascii=False))
