@@ -13,7 +13,7 @@ The venv that runs the context scripts is the tools' venv, such as `$DEVTOOLS/Py
 - `{"path": "<new folder>", "create": true}`: setup makes the venv with `python -m venv`, using the Python that runs setup, before it writes anything else. It changes no PATH, writes the project's folder into `.context-management-project` in the venv, and a later run keeps the venv that names this project;
 - `null`: the project uses no Python, and setup writes no interpreter. When the workspace still has `python.defaultInterpreterPath` or the terminal's `PROJECT_PYTHON_VENV` from an earlier venv, setup names each as a `WARNING` and leaves it for the owner to remove.
 
-A path written as `${workspaceFolder:Example}/.venv` stays relative to the workspace.
+A path written as `${workspaceFolder:Example}/.venv` stays relative to the workspace. Any other path is absolute: a bare relative path, such as `.venv`, is refused, since setup would read it against whatever folder it runs from.
 
 ## The two questions
 

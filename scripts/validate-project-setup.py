@@ -551,6 +551,10 @@ def python_venv(contract: dict[str, Any]) -> Any:
         raise ValueError(f'workspace.python_venv must be null, "{VENV_ASK}" or {{"path": ..., "create": true or false}}')
     if not isinstance(mapping["path"], str) or not mapping["path"].strip():
         raise ValueError("workspace.python_venv.path must be the venv's folder")
+    if not os.path.isabs(mapping["path"]) and not WORKSPACE_TOKEN.match(mapping["path"]):
+        raise ValueError("workspace.python_venv.path must be absolute or start with ${workspaceFolder:<name>}; a bare "
+                         f"relative path such as {mapping['path']} would name another folder for each folder setup "
+                         "runs from")
     if not isinstance(mapping["create"], bool):
         raise ValueError("workspace.python_venv.create must be true or false")
     return {"path": mapping["path"], "create": mapping["create"]}
@@ -2259,7 +2263,8 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
             "file_eol": "\n",
             **({"python_interpreter": sys.executable} if mutation == "legacy-python-interpreter" else {
                 "python_venv": None if mutation == "launcher-disabled" else VENV_ASK if mutation == "venv-undecided"
-                else {"path": "${workspaceFolder:Fixture}/../venv" if mutation == "venv-tokenized" else str(fixture_venv),
+                else {"path": "${workspaceFolder:Fixture}/../venv" if mutation == "venv-tokenized"
+                      else ".venv" if mutation == "venv-relative" else str(fixture_venv),
                       "create": False}}),
             "automatic_python_activation": None if mutation == "launcher-disabled" else False,
             "required_search_exclusions": ["**/scratch"],
@@ -2594,6 +2599,7 @@ def run_self_test(work: Path) -> int:
         ("venv-missing", "venv-missing", "python_venv"),
         ("venv-interpreter-mismatch", "venv-interpreter-mismatch", "python_path_resolved"),
         ("venv-undecided", "venv-undecided", "python_venv"),
+        ("venv-relative", "venv-relative", "python_venv"),
         ("legacy-python-interpreter", "legacy-python-interpreter", "python_venv"),
         ("valid-venv-shared", "venv-toolkit", None),
         ("valid-venv-tokenized", "venv-tokenized", None),
@@ -2680,7 +2686,7 @@ def run_self_test(work: Path) -> int:
                 observed_codes = set(result.failed_codes)
                 # Some samples fail with a code another fault shares, so their reason is checked as well.
                 reason = {"legacy-python-interpreter": "replaced by workspace.python_venv",
-                          "venv-undecided": "undecided"}.get(name)
+                          "venv-undecided": "undecided", "venv-relative": "bare relative path"}.get(name)
                 details = " ".join(check.detail for check in failures if check.code == expected_failure)
                 if expected_codes is not None and observed_codes != expected_codes:
                     summary.fail(

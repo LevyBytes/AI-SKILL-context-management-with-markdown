@@ -54,7 +54,7 @@ KINDS = {
     "reopen": ("Paths to reopen", False, False),
 }
 HEADINGS = {heading: kind for kind, (heading, _, _) in KINDS.items()}
-ENTRY = re.compile(r"^- <!-- (\{.*?\}) --> (.*)$")
+ENTRY_HEAD, ENTRY_TAIL = "- <!-- ", " --> "
 WHO = {"harness": list(task_list.HARNESSES), "session": "the session id the hook block states, or null to read it "
        "from the harness's shell"}
 SCHEMA = {
@@ -68,6 +68,20 @@ SCHEMA = {
     "show": {"action": "show", "file": ""},
     "check": {"action": "check", "file": ""},
 }
+
+
+def split_entry(line: str):
+    """(metadata, text) of an entry line, its metadata read as one whole JSON object, so a value that holds ' --> '
+    never ends it; None when the line is no entry."""
+    if not line.startswith(ENTRY_HEAD + "{"):
+        return None
+    try:
+        meta, end = json.JSONDecoder().raw_decode(line, len(ENTRY_HEAD))
+    except ValueError:
+        return None
+    if not isinstance(meta, dict) or not line.startswith(ENTRY_TAIL, end):
+        return None
+    return meta, line[end + len(ENTRY_TAIL):]
 
 
 def entry_id(kind, text, at):
@@ -109,15 +123,12 @@ class Checkpoint:
                 if kind is None:
                     problems.append(f"line {number}: unknown section {line[3:].strip()!r}")
                 continue
-            found = ENTRY.match(line)
-            try:
-                meta = json.loads(found.group(1)) if found else None
-            except ValueError:
-                meta = None
-            if not found or kind is None or not isinstance(meta, dict) or not meta.get("id"):
+            found = split_entry(line)
+            meta = found[0] if found else None
+            if not found or kind is None or not meta.get("id"):
                 problems.append(f"line {number}: not an entry this script wrote")
                 continue
-            entries.append((kind, meta, found.group(2)))
+            entries.append((kind, meta, found[1]))
         return entries, problems
 
     def render(self, entries):
@@ -129,28 +140,25 @@ class Checkpoint:
                 lines += [f"- <!-- {json.dumps(meta, ensure_ascii=False)} --> {text}" for meta, text in mine]
         return "\n".join(lines) + "\n"
 
-    def to_archive(self, moved):
-        """Add entries to the archive, word for word, each with why it left the checkpoint, by writing the whole archive
-        beside it and replacing it, so a failed write never leaves part of a row. An entry still in the checkpoint was
-        never moved out: a row the archive holds for it was left by a call whose checkpoint write then failed, and this
-        call's row replaces it, so the archive names only the move that took effect."""
-        if not moved:
-            return
-        ids = {m[1].get("id") for m in moved}
+    def to_archive(self, moved, live):
+        """Bring the archive in line with the checkpoint this call writes: add the entries moved out, word for word,
+        each with why it left; and drop each row for an entry still in the checkpoint (live) or moved again now, which
+        a call whose checkpoint write then failed left behind, so the archive names only moves that took effect. The
+        whole archive is written beside it and swapped in, so a failed write never leaves part of a row."""
+        drop = {m[1].get("id") for m in moved} | live
         if self.archive.exists():
             whole = self.archive.read_text(encoding="utf-8")
-            if not whole.endswith("\n"):   # a row cut short by an append before this script wrote whole archives
-                whole = whole[:whole.rfind("\n") + 1]
-            kept = []
-            for line in whole.splitlines(keepends=True):
-                found = ENTRY.match(line.rstrip("\n"))
-                try:
-                    earlier = json.loads(found.group(1)).get("id") if found else None
-                except ValueError:
-                    earlier = None
-                if earlier not in ids:
-                    kept.append(line)
+            if whole and not whole.endswith("\n"):
+                # The last line keeps its text: a whole row gets its newline back, and a row cut short, as by an
+                # append before this script wrote whole archives, stays as a line of its own.
+                whole += "\n"
+            kept = [line for line in whole.splitlines(keepends=True)
+                    if (row := split_entry(line.rstrip("\n"))) is None or row[0].get("id") not in drop]
+            if not moved and len(kept) == len(whole.splitlines()):
+                return   # nothing to add and nothing to drop: the archive stays as it is
             whole = "".join(kept)
+        elif not moved:
+            return
         else:
             whole = (f"# Checkpoint archive\n\n<!-- Entries moved out of {self.path.name}, oldest first. A move "
                      "retried after a failed checkpoint write replaces its earlier row. -->\n\n")
@@ -171,7 +179,7 @@ class Checkpoint:
             first = min(old, key=lambda e: e[1].get("at", ""))
             entries.remove(first)
             made_room.append(first + ("made room within the budget",))
-        self.to_archive(moved + made_room)
+        self.to_archive(moved + made_room, {entry[1].get("id") for entry in entries})
         task_list.write_atomic(self.path, self.render(entries))
         return [m[1]["id"] for m in made_room]
 
@@ -408,14 +416,44 @@ def self_test(work: Path) -> int:
                 if old["id"] in line]
     expect("retried_supersede_names_the_replacement_that_took_effect",
            len(archived) == 1 and f"superseded by {took['id']}" in archived[0], archived)
-    # An archive cut short by an older append loses only the partial row; every row written is whole.
+    # The archive's last line keeps its text: a whole row without its final newline, and a row cut short by an
+    # older append, each stay as a line of their own, and the next row follows them.
     archive = root / "work/retry/checkpoint_archive.md"
     whole_rows = archive.read_text(encoding="utf-8")
-    archive.write_text(whole_rows + '- <!-- {"id": "partial', encoding="utf-8", newline="\n")
+    archive.write_text(whole_rows.rstrip("\n"), encoding="utf-8", newline="\n")
+    more = call(True, "add_after_no_newline", action="add", file=retry, kind="observation", text="seen once")
+    call(True, "resolve_after_no_newline", action="resolve", file=retry, id=more["id"], reason="seen")
+    kept_rows = archive.read_text(encoding="utf-8")
+    expect("whole_last_row_kept_without_newline", kept_rows.startswith(whole_rows) and more["id"] in
+           kept_rows.split(whole_rows, 1)[1], kept_rows[-300:])
+    archive.write_text(kept_rows + '- <!-- {"id": "partial', encoding="utf-8", newline="\n")
     call(True, "resolve_after_partial", action="resolve", file=retry, id=took["id"], reason="done")
     repaired = archive.read_text(encoding="utf-8")
-    expect("partial_archive_row_dropped", repaired.startswith(whole_rows) and "partial" not in repaired
-           and repaired.endswith("\n") and took["id"] in repaired.split(whole_rows, 1)[1], repaired[-300:])
+    expect("partial_archive_row_kept", repaired.startswith(kept_rows + '- <!-- {"id": "partial\n')
+           and repaired.endswith("\n") and took["id"] in repaired.split("partial\n", 1)[1], repaired[-300:])
+    # A move whose checkpoint write failed is undone in the archive by the next write, whichever entry it changes,
+    # and a reason holding ' --> ' is read whole, so a retry still leaves one row.
+    stays = call(True, "add_stays", action="add", file=retry, kind="observation", text="stays in the checkpoint")
+    task_list.write_atomic = fail_once
+    try:
+        answer(root, {"action": "resolve", "file": retry, "harness": "claude", "session": "A", "id": stays["id"],
+                      "reason": "marker } --> in reason"})
+    finally:
+        task_list.write_atomic = real_write
+    left = archive.read_text(encoding="utf-8").count(stays["id"])
+    call(True, "add_other_after_failure", action="add", file=retry, kind="observation", text="another sight")
+    reconciled = archive.read_text(encoding="utf-8").count(stays["id"])
+    task_list.write_atomic = fail_once
+    try:
+        answer(root, {"action": "resolve", "file": retry, "harness": "claude", "session": "A", "id": stays["id"],
+                      "reason": "marker } --> in reason"})
+    finally:
+        task_list.write_atomic = real_write
+    call(True, "resolve_marker_retried", action="resolve", file=retry, id=stays["id"], reason="marker } --> in reason")
+    expect("failed_move_reconciled_and_marker_read_whole", left == 1 and reconciled == 0
+           and archive.read_text(encoding="utf-8").count(stays["id"]) == 1
+           and split_entry('- <!-- {"why": "a } --> b"} --> text') == ({"why": "a } --> b"}, "text"),
+           [left, reconciled, archive.read_text(encoding="utf-8").count(stays["id"])])
     # show and check describe one read of the file.
     reads = []
     real_read = Path.read_text

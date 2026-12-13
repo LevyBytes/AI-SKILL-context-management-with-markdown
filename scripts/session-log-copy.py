@@ -264,128 +264,80 @@ def start_over(handle, size: int, previous: Path, target: Path, modes: tuple[str
     return 0
 
 
-def process_alive(pid: int) -> bool:
-    """Whether a process with this id runs now; a lock whose holder runs is never taken as abandoned."""
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        import ctypes
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        handle = kernel.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
-        if not handle:
-            return ctypes.get_last_error() == 5   # access denied: it runs under another account
-        code = ctypes.c_ulong()
-        known = kernel.GetExitCodeProcess(handle, ctypes.byref(code))
-        kernel.CloseHandle(handle)
-        return not known or code.value == 259   # STILL_ACTIVE
+def hold_lock(handle: int) -> bool:
+    """Take the operating system's lock on an open file without waiting; True when this handle now holds it. The
+    system drops the lock when the process ends, so a run that stops never leaves it held."""
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
         return False
-    except PermissionError:
-        return True
     return True
 
 
-@contextlib.contextmanager
-def takeover(lock: Path):
-    """Hold <lock>.takeover with a lock the operating system keeps for this process alone and drops when the process
-    ends, so it never goes stale. Yields whether this call holds it: only that caller may remove a stale lock."""
-    path = lock.with_name(lock.name + ".takeover")
+def lock_named(handle: int, path: Path) -> bool:
+    """Whether the name still leads to the file this handle has open."""
     try:
-        handle = os.open(path, os.O_RDWR | os.O_CREAT)
+        return os.path.samestat(os.fstat(handle), os.stat(path))
     except OSError:
-        yield False
-        return
-    held = False
-    try:
-        try:
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            held = True
-        except OSError:
-            pass
-        yield held
-    finally:
-        if held and os.name == "nt":
-            with contextlib.suppress(OSError):
-                os.lseek(handle, 0, os.SEEK_SET)
-                msvcrt.locking(handle, msvcrt.LK_UNLCK, 1)
+        return False
+
+
+def release_lock(handle: int, lock: Path) -> None:
+    """Drop the lock and remove its name. POSIX removes the name while the lock is still held, so a run that was
+    waiting on the old file finds the name gone and opens it again. Windows cannot remove a file another handle has
+    open, so it drops the lock first and leaves the name to the run that has it open."""
+    if os.name == "nt":
+        import msvcrt
+        with contextlib.suppress(OSError):
+            os.lseek(handle, 0, os.SEEK_SET)
+            msvcrt.locking(handle, msvcrt.LK_UNLCK, 1)
+        os.close(handle)
+        with contextlib.suppress(OSError):
+            lock.unlink()
+    else:
+        with contextlib.suppress(OSError):
+            lock.unlink()
         os.close(handle)
 
 
-def take_stale(lock: Path, stale: float) -> bool:
-    """Remove a lock left by a call that stopped: older than `stale` seconds, and the process id it starts with no
-    longer runs. Only the caller holding the takeover lock checks and removes it, in place: a live call never finds its
-    lock moved, and the name is never empty while a live call could own it. True when this call removed it."""
-    try:   # the age first: reading opens the file, and on Windows an open file cannot be removed by its holder
-        if time.time() - lock.stat().st_mtime <= stale:
-            return False
-        seen = lock.read_bytes()
-    except OSError:
-        return False
-    try:
-        holder = int(seen.split()[0])
-    except (ValueError, IndexError):
-        holder = 0
-    if process_alive(holder):
-        return False
-    with takeover(lock) as held:
-        if not held:   # another caller is taking it over now
-            return False
-        try:
-            # Only a takeover holder removes another call's lock, and a live call never rewrites its own, so a lock
-            # still holding what was read is the stopped call's.
-            if lock.read_bytes() != seen:
-                return False
-            lock.unlink()
-        except OSError:
-            return False
-        return True
-
-
-def write_mark(lock: Path, handle: int, mark: bytes) -> bool:
-    """Write a new lock's mark and close it; a lock whose mark could not be written is removed, so no caller waits on
-    an empty lock. True when the mark is written."""
-    try:
-        written = os.write(handle, mark) == len(mark)
-    except OSError:
-        written = False
-    os.close(handle)
-    if not written:
-        with contextlib.suppress(OSError):
-            lock.unlink()
-    return written
-
-
-LOCK_STALE = 600   # seconds after which a run's lock whose holder no longer runs is taken as left by it
+LOCK_NAME = ".session-log-copy.lock"   # one per copies folder
+LOCK_WAIT = 10.0   # seconds a run waits while another run works in the same copies folder
 
 
 def update(source: Path, first: Path, hours: float, now: float, say: Callable[[str], None]) -> int:
-    """Bring the log's copy up to date, one run at a time: a second run while one holds the copy's lock changes
-    nothing, so two runs never write the same copy or temporary file."""
-    lock = first.with_name(first.name + ".lock")
+    """Bring the log's copy up to date, one run at a time per copies folder: every name there, a numbered copy or a
+    log's own name given with --log, is chosen, reserved and written under one lock, so two runs never write the same
+    file. A run waits up to LOCK_WAIT seconds for another, then changes nothing."""
     first.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        take_stale(lock, LOCK_STALE)
-        handle = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        say(f"PROBLEM: another run is copying this log now ({lock.name}). Nothing changed; run again once it ends.")
-        return 1
-    mark = f"{os.getpid()} {time.time_ns()}".encode()   # this run's own, so it never removes another run's lock
-    if not write_mark(lock, handle, mark):
-        say(f"PROBLEM: the lock {lock.name} could not be written, and was removed. Nothing changed; run again.")
-        return 1
+    lock = first.parent / LOCK_NAME
+    deadline = time.monotonic() + LOCK_WAIT
+    problem = None
+    while True:
+        try:
+            handle = os.open(lock, os.O_RDONLY | os.O_CREAT, 0o666)
+        except OSError as error:   # on Windows, also a name being removed, until it is gone
+            problem, handle = error, None
+        if handle is not None:
+            if hold_lock(handle) and lock_named(handle, lock):
+                break
+            os.close(handle)   # held by another run, or removed by its holder: open the name again
+        if time.monotonic() > deadline:
+            if handle is None and problem is not None:
+                say(f"PROBLEM: the lock {lock} cannot be opened ({problem.strerror or problem}). Nothing changed.")
+            else:
+                say(f"PROBLEM: another run is copying a log in {first.parent} now ({LOCK_NAME}). Nothing changed; "
+                    "run again once it ends.")
+            return 1
+        time.sleep(0.05)
     try:
         return copy_log(source, first, hours, now, say)
     finally:
-        with contextlib.suppress(OSError):
-            if lock.read_bytes() == mark:
-                lock.unlink()
+        release_lock(handle, lock)
 
 
 def copy_log(source: Path, first: Path, hours: float, now: float, say: Callable[[str], None]) -> int:
@@ -402,6 +354,13 @@ def copy_log(source: Path, first: Path, hours: float, now: float, say: Callable[
         say("PROBLEM: the log is no longer on disk; the copy is kept as it is." if exists else "PROBLEM: the log is not on disk, and there is no copy.")
         return 1
     if exists:
+        partial = copy.with_name(copy.name + PARTIAL)
+        if copy.stat().st_size == 0 and partial.is_file() and not os.path.samefile(partial, copy):
+            # An empty name a run without hard links reserved, its complete copy beside it: that run's copy, which
+            # may be another session's when this log was given with --log under the same name, is finished first.
+            os.replace(partial, copy)
+            say(f"Finished {copy.name}, which an interrupted run had reserved but left empty, with its complete copy "
+                f"{partial.name}.")
         drop_leftover(copy, say)
     copied = copy.stat().st_size if exists else 0
     if exists:
@@ -751,46 +710,55 @@ def run_self_test(work: Path) -> int:
             assert target.read_bytes() == paginated and not partial.exists(), (target.read_bytes(), quiet)
             assert any(line.startswith(f"Finished {target.name}") for line in quiet), quiet
             assert first.read_bytes() == legacy and family(halted) == {first.name, target.name}
-            return "a new copy reserved but left empty by a run without hard links is finished by the next run"
+            # A log given with --log under such a reserved name never writes into it: the reserved copy, another
+            # session's, is finished first, and this log, which does not start with its bytes, changes nothing.
+            named = rollouts / "rollout-2026-01-02T03-04-05-0009.format-2.jsonl"
+            named.write_bytes(rollout_bytes("0009", "legacy", ["x"]))
+            other = rollout_bytes("0010", "paginated", ["y"])
+            (dest / f"{named.name}{PARTIAL}").write_bytes(other)
+            age(dest / f"{named.name}{PARTIAL}", 5)   # due: the run compares this log with the finished copy
+            (dest / named.name).write_bytes(b"")
+            assert call_log(named) == 1, quiet
+            assert (dest / named.name).read_bytes() == other and not (dest / f"{named.name}{PARTIAL}").exists(), quiet
+            return ("a new copy reserved but left empty by a run without hard links is finished by the next run, "
+                    "before a log given that name could write into it")
 
         def one_run_at_a_time() -> str:
+            global LOCK_WAIT
             busy = rollouts / "rollout-2026-01-02T03-04-05-0005.jsonl"
+            other = rollouts / "rollout-2026-01-02T03-04-05-0007.jsonl"
             busy.write_bytes(rollout_bytes("0005", "legacy", ["a"]))
-            lock = dest / f"{busy.name}.lock"
+            other.write_bytes(rollout_bytes("0007", "legacy", ["b"]))
             dest.mkdir(parents=True, exist_ok=True)
-            lock.write_text("another run", encoding="utf-8")
-            assert call_log(busy) == 1 and not (dest / busy.name).exists(), quiet
-            assert any("another run is copying this log" in line for line in quiet), quiet
-            assert lock.read_text(encoding="utf-8") == "another run"
-            os.utime(lock, (time.time() - LOCK_STALE - 5,) * 2)   # left by a run that stopped
-            assert call_log(busy) == 0 and (dest / busy.name).read_bytes() == busy.read_bytes() and not lock.exists()
-            # Past its age but held by a process that still runs: the lock is kept and the run changes nothing.
-            lock.write_text(f"{os.getpid()} running", encoding="utf-8")
-            os.utime(lock, (time.time() - LOCK_STALE - 5,) * 2)
-            with busy.open("ab") as handle:
-                handle.write(b'{"later": 1}\n')
-            assert call_log(busy) == 1 and (dest / busy.name).read_bytes() != busy.read_bytes(), quiet
-            assert lock.read_text(encoding="utf-8") == f"{os.getpid()} running"
-            lock.unlink()
-            # Only the run holding the takeover removes a stale lock, in place; a lock whose mark cannot be written goes.
+            lock = dest / LOCK_NAME
+            lock.write_text("left by a run that stopped", encoding="utf-8")   # no one holds it: it never blocks
+            assert call_log(busy) == 0 and (dest / busy.name).read_bytes() == busy.read_bytes(), quiet
+            assert not lock.exists()
             import subprocess
-            ended = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True,
-                                   text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            lock.write_text(f"{ended.stdout.strip()} stopped", encoding="utf-8")
-            os.utime(lock, (time.time() - LOCK_STALE - 5,) * 2)
-            with takeover(lock) as guard:
-                assert guard and not take_stale(lock, LOCK_STALE)
-                assert lock.read_text(encoding="utf-8") == f"{ended.stdout.strip()} stopped"
-            assert take_stale(lock, LOCK_STALE) and not lock.exists()
-            real_write = os.write
-            os.write = lambda handle, data: (_ for _ in ()).throw(OSError("the disk is full"))
+            take = ("import msvcrt, os, sys; h = os.open(sys.argv[1], os.O_RDONLY | os.O_CREAT); "
+                    "msvcrt.locking(h, msvcrt.LK_NBLCK, 1)" if os.name == "nt" else
+                    "import fcntl, os, sys; h = os.open(sys.argv[1], os.O_RDONLY | os.O_CREAT); "
+                    "fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)")
+            hidden = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            holder = subprocess.Popen([sys.executable, "-c", take + "; print('held', flush=True); sys.stdin.read()",
+                                       str(lock)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                      creationflags=hidden)
+            saved_wait, LOCK_WAIT = LOCK_WAIT, 0.3
             try:
-                assert call_log(busy) == 1 and not lock.exists(), quiet
+                assert holder.stdout.readline().strip() == "held"
+                # Another log's run in the same folder waits too: a numbered name and a name given with --log are
+                # never chosen or written by two runs at once.
+                assert call_log(other) == 1 and not (dest / other.name).exists(), quiet
+                assert any("another run is copying a log" in line for line in quiet), quiet
             finally:
-                os.write = real_write
-            assert any("could not be written" in line for line in quiet), quiet
-            return ("a second run while one holds the copy's lock changes nothing, a stale lock is taken over, and "
-                    "an old lock whose holder still runs is kept")
+                LOCK_WAIT = saved_wait
+                holder.stdin.close()
+                holder.wait()
+                holder.stdout.close()
+            assert call_log(other) == 0 and (dest / other.name).read_bytes() == other.read_bytes(), quiet
+            assert not lock.exists()
+            return ("a second run in the copies folder while one holds its lock changes nothing, and a lock file no "
+                    "one holds never blocks")
 
         def publish_without_links() -> str:
             made, taken = dest / "made.partial", dest / "taken.jsonl"

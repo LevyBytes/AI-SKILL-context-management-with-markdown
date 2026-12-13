@@ -9,7 +9,7 @@
   - `target`: the concrete thing the work changes.
   - `allowed` and `excluded`: what the approval covers and what it leaves out.
   - `check`: an optional command, as a list of arguments, that shows the work is done. It may run Git only for a read-only subcommand, such as `git status`, `git diff --quiet` or `git rev-parse`, with `-C <folder>`, `--no-pager` or `--git-dir=` before it. Any other Git command is refused because it could change something. That includes `-c` overrides, a subcommand that can write such as `git stash` or `git branch`, and `--output=`.
-- **The work:** `state`, `claim` (harness, session and start time), `next`, `progress` (dated steps), `pending`, `questions`, `files`, `checkpoint`, `depends_on` and `links`.
+- **The work:** `state`, `claim` (harness, session, start time and a token that tells it from any other claim), `next`, `progress` (dated steps), `pending`, `questions`, `files`, `checkpoint`, `depends_on` and `links`.
 - **The outcome:** `blocked` (kind and reason), `evidence`, `debrief` and `dropped`.
 - **The record:** `history`, every change with its time and the session that made it.
 
@@ -65,7 +65,7 @@ A task's record stays small enough to read whole and to send in the hooks' block
 | `questions` | The first 8 | The questions after them |
 | `files` | Every file | Nothing: the warning before another session's edit checks each one, and the hooks' blocks name the first 30 and count the rest |
 
-What leaves goes, word for word, to `context/TASKS_overflow/<task id>.jsonl`, one JSON object a line with its field and the time it moved. That file only grows, and an entry of a list is written to it once however often the list is sent again. The task's `archived` counts, for steps and history, every entry ever moved; for a list, how many entries of the list as last sent are past the ones kept. The file also holds the entries of earlier lists, so it can hold more of a list's entries than that count. A `step` reply repeats those counts with the file's path, and the hooks' blocks name the count beside each list, so nothing leaves unseen.
+What leaves goes, word for word, to `context/TASKS_overflow/<task id>.jsonl`, one JSON object a line with its field and the time it moved: a step or history entry as `value`, one row each; the rest of a list past the kept entries as `values`, one row holding all of it, written only when that rest changes, so a list's last row is its current rest. The task's `archived` counts, for steps and history, every entry ever moved; for a list, how many entries of the list as last sent are past the ones kept. The task's `overflow_bytes` is the file's length its record committed: the rows are written and synced before the record, and a call whose record could not be written, or that stopped, leaves rows past that length, which the next rows for that task replace. A `step` reply repeats those counts with the file's path, and the hooks' blocks name the count beside each list, so nothing leaves unseen.
 
 Put the pending items and questions that matter most first: a list keeps its first entries. A pending item is not a task. Work that needs its own approval becomes a task only when the owner asks for it.
 

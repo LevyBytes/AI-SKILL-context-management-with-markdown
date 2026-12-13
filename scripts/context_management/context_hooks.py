@@ -139,7 +139,7 @@ class Hooks:
 
     # ---- the session's own state -------------------------------------------------------------------------------
     def update_state(self, change):
-        with task_list.locked(self.lock, wait=5.0, stale=10.0):
+        with task_list.locked(self.lock, wait=5.0):
             try:
                 state = json.loads(self.state_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
@@ -944,7 +944,7 @@ class Hooks:
         # The longest entry any delivery could carry: the whole allowance of an empty call, less what the header and
         # the closing line take. A longer one is named instead; a shorter one that does not fit now waits.
         longest = min(DELIVER_BUDGET, self.call_limit()) - self.call_size(header) - 1 - TOO_LONG_ROOM
-        lines, ids, size, too_long = [], [], 0, []
+        lines, ids, size, too_long, due = [], [], 0, [], []
         for label, meta, text in self.coded_entries():
             base = self.root / str(meta.get("path") or ".")
             hits = [(index, item) for index, item in enumerate(meta["codebase"])
@@ -971,8 +971,12 @@ class Hooks:
                                          for item, digest in changed)
             again = any(observed.get(f"{meta['id']}#{revision}!{os.path.normcase(os.path.normpath(base / item))}")
                         not in (None, digest) for item, digest in changed)
+            # Every hash read is observed, whether this entry goes now, waits for room or is named as too long; a hash
+            # other than the one observed before makes this hash's entry due again, even if sent before, until it goes.
+            seen.update(looked)
+            if again:
+                due.append(key)
             if (key in sent and not again) or key in ids:
-                seen.update(looked)
                 continue
             detail = meta.get("kind") if label == "debrief" else meta.get("status")
             note = "".join(f" {item} has changed since this was recorded; check it against the code."
@@ -987,7 +991,6 @@ class Hooks:
                 break
             lines.append(line)
             ids.append(key)
-            seen.update(looked)
             size += self.call_size(line) + 1
         if too_long:
             lines.append(f"- {', '.join(too_long)}: too long to send here; read them in the context documents.")
@@ -996,6 +999,7 @@ class Hooks:
 
         def change(state):
             delivered = state.setdefault("delivered", [])
+            delivered[:] = [key for key in delivered if key not in due]
             delivered += ids
             del delivered[:-DELIVERED_KEPT]
             kept = state.setdefault("observed", {})
@@ -1162,7 +1166,7 @@ class Hooks:
 def log_run(root: Path, record: dict):
     path = root / "work" / "hooks" / "runs.log"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with task_list.locked(path.with_name("runs.log.lock"), wait=3.0, stale=10.0):
+    with task_list.locked(path.with_name("runs.log.lock"), wait=3.0):
         with path.open("a", encoding="utf-8", newline="\n") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
@@ -1905,6 +1909,40 @@ def self_test(work: Path) -> int:
         seen_reads.append(("de0000000007" in ctx(out), "has changed" in ctx(out)))
     expect("delivery_reports_a_change_back_again", seen_reads == [(True, False), (True, True), (False, False),
                                                                   (True, True), (False, False)], seen_reads)
+    # A hash read while its entry waits for room is still observed: with two entries on one file and room for one
+    # per Codex call, a return to an earlier hash is reported once the waiting entry goes.
+    entries_on_a = [({"id": f"de00000000e{n}", "path": ".", "kind": "root-cause", "status": "current",
+                      "date": "2026-12-12", "codebase": ["src/pair_a.py"],
+                      "hashes": [hashlib.sha256(b"A = 1\n").hexdigest()[:16]]}, f"entry e{n} " + "\u00e9" * 200)
+                    for n in (1, 2)]
+    record("DEBRIEF.md", "debrief", entries_on_a)
+    patch_a = {"command": "*** Begin Patch\n*** Update File: src/pair_a.py\n*** End Patch\n"}
+    waits = []
+    for content in (b"X = 1\n", b"X = 1\n", b"Y = 1\n", b"X = 1\n", b"X = 1\n"):
+        pair_a.write_bytes(content)
+        sent_now = ctx(hook("codex", "PreToolUse", "WAIT", tool_name="apply_patch", tool_input=patch_a)[0])
+        waits.append(tuple(f"de00000000e{n}" in sent_now for n in (1, 2)))
+    expect("delivery_observes_a_hash_while_its_entry_waits",
+           waits == [(True, False), (False, True), (True, False), (True, False), (False, True)], waits)
+    # An entry that fits at its recorded hash but not with the change note is named once for the changed hash: the
+    # same bytes read again send nothing.
+    def fits(length: int, session: str) -> bool:
+        record("DEBRIEF.md", "debrief", [({"id": "de00000000f1", "path": ".", "kind": "root-cause", "status": "current",
+                                           "date": "2026-12-12", "codebase": ["src/pair_a.py"],
+                                           "hashes": [hashlib.sha256(b"A = 1\n").hexdigest()[:16]]}, "n" * length)])
+        sent_now = ctx(hook("claude", "PreToolUse", session, tool_name="Read", tool_input={"file_path": str(pair_a)})[0])
+        return "de00000000f1 (root-cause" in sent_now
+    pair_a.write_bytes(b"A = 1\n")
+    low, high = 100, DELIVER_BUDGET
+    while high - low > 1:   # the longest text sent whole at the recorded hash
+        middle = (low + high) // 2
+        low, high = (middle, high) if fits(middle, f"FIT{middle}") else (low, middle)
+    fits(low, "NOTE")
+    pair_a.write_bytes(b"X = 1\n")
+    named = [ctx(hook("claude", "PreToolUse", "NOTE", tool_name="Read", tool_input={"file_path": str(pair_a)})[0])
+             for _ in range(2)]
+    expect("too_long_notice_once_per_hash", "de00000000f1: too long to send here" in named[0]
+           and "de00000000f1" not in named[1], [low, named[0][-200:], named[1][-200:]])
     pair_a.write_bytes(kept_pair)
     (root / "context" / "DEBRIEF.md").write_bytes(kept_debrief)
     out, _ = hook("codex", "PreToolUse", "E", tool_name="apply_patch",

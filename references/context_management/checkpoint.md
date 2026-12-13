@@ -53,7 +53,7 @@ python context/scripts/checkpoint.py --schema
 
 ## The budget and the archive
 
-Nothing is deleted. An entry that leaves the checkpoint goes, word for word, to `<name>_archive.md` beside it, with its kind, the time it left and why: superseded by another entry, resolved with a reason, or moved to make room. The archive is written whole beside itself and then swapped in, so a failed write never leaves part of a row; it keeps every entry that left, and a move retried after a failed checkpoint write replaces its own earlier row, so the archive names only the move that took effect. The hooks never send it.
+Nothing is deleted. An entry that leaves the checkpoint goes, word for word, to `<name>_archive.md` beside it, with its kind, the time it left and why: superseded by another entry, resolved with a reason, or moved to make room. The archive is written whole beside itself and then swapped in, so a failed write never leaves part of a row; it keeps every entry that left. A move whose checkpoint write failed leaves a row for an entry still in the checkpoint: the next write of that checkpoint removes it, whatever that write changes, and a retried move replaces it, so the archive names only moves that took effect. Its last line is never dropped, even without a final newline. The hooks never send it.
 
 When an add would take the file past its budget, the oldest entries that record what was seen move to the archive until it fits, and the reply lists their ids in `archived_for_room`. Steering entries are never moved to make room. When they alone fill the file the add is refused: supersede one with shorter text, or resolve one that no longer applies.
 

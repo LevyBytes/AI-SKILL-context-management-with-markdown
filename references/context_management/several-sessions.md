@@ -39,7 +39,7 @@ For example:
 
 Calls from Claude Code and Codex can arrive at the same moment. Each change takes the lock file `context/.TASKS.json.lock` and puts the new list in place with an atomic replace.
 
-- A lock older than 30 seconds is treated as abandoned.
+- The operating system holds the lock and drops it when the call ends, so a call that stopped never leaves the list locked.
 - A call that cannot get the lock within 10 seconds is refused as `busy`; send it again.
 
 A session counts as active while its hook state shows an event in the last 2 hours and no session end. Another session can start a task held by an ended or stale session, and the takeover is recorded.

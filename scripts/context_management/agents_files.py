@@ -77,6 +77,11 @@ def sha256(data: bytes) -> str:
 def fenced(lines):
     """For each line, whether it opens, closes or sits inside a code block, by the fence rules demote() uses, so a
     heading shown in an example is never taken for a section."""
+    return fence_state(lines)[0]
+
+
+def fence_state(lines):
+    """fenced()'s mask, and whether the lines end inside a code block that is never closed."""
     mask, fence = [], None
     for line in lines:
         opened = FENCE.match(line)
@@ -88,7 +93,7 @@ def fenced(lines):
         else:
             mask.append(bool(opened))
             fence = opened.group(1) if opened else None
-    return mask
+    return mask, fence is not None
 
 
 def demote(lines):
@@ -160,10 +165,12 @@ class Router:
     def parse(self):
         """The section's items in order: route lines, expanded blocks and other lines, which are kept as written."""
         items, index = [], self.start + 1
+        code = fenced(self.lines)
         while index < self.end:
             line = self.lines[index]
-            route = ROUTE.match(line)
-            begin = BEGIN.match(line)
+            # A line in a code block is text kept as written: a route or marker shown as an example is no entry.
+            route = ROUTE.match(line) if not code[index] else None
+            begin = BEGIN.match(line) if not code[index] else None
             if route:
                 items.append({"kind": "route", "name": route.group(1), "path": route.group(2), "lines": [line]})
             elif begin:
@@ -201,7 +208,7 @@ class Router:
         for number, chunk in enumerate(body):
             section += ([""] if number else []) + chunk
         if self.start is None:
-            code = fenced(self.lines)
+            code, still_open = fence_state(self.lines)
             anchor = next((i for i, l in enumerate(self.lines) if l.strip() == AFTER and not code[i]), None)
             if anchor is not None:
                 after = next((i for i in range(anchor + 1, len(self.lines))
@@ -209,6 +216,10 @@ class Router:
             else:
                 after = next((i for i, l in enumerate(self.lines) if l.startswith("## ") and not code[i]),
                              len(self.lines))
+            if after == len(self.lines) and still_open:
+                # At the end, after a code block that is never closed, the section would be read as code.
+                raise Refusal("open_code_block", f"{self.path.name} ends inside a code block that is never closed, "
+                              f"where the {SECTION} section would go", "close the code block, then send the call again")
             head, tail = self.lines[:after], self.lines[after:]
         else:
             head, tail = self.lines[:self.start], self.lines[self.end:]
@@ -299,6 +310,17 @@ def staged_copy(target: Path, data: bytes) -> Path:
     return Path(name)
 
 
+def replace_with(target: Path, data: bytes) -> None:
+    """Put data in place of target through a staged copy; a copy a failed replacement could not use is removed, so a
+    failed call leaves no temporary file."""
+    staged = staged_copy(target, data)
+    try:
+        os.replace(staged, target)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+
+
 def publish(root: Path, texts: dict) -> None:
     """Replace each router with its new text. Both texts go first into PENDING, so an update interrupted between the
     two replacements is finished by recover() at the next call instead of leaving the routers apart. A router that is
@@ -307,9 +329,8 @@ def publish(root: Path, texts: dict) -> None:
     for path, text in texts.items():
         targets.setdefault(path.resolve(), text)
     journal = root / PENDING
-    staged = staged_copy(journal, json.dumps({str(path): text for path, text in targets.items()},
-                                             ensure_ascii=False).encode("utf-8"))
-    os.replace(staged, journal)
+    replace_with(journal, json.dumps({str(path): text for path, text in targets.items()},
+                                     ensure_ascii=False).encode("utf-8"))
     finish(journal, root)
 
 
@@ -330,7 +351,7 @@ def finish(journal: Path, root: Path) -> list:
         data = text.encode("utf-8")
         if path.is_file() and path.read_bytes() == data:
             continue
-        os.replace(staged_copy(path, data), path)
+        replace_with(path, data)
         replaced.append(path.name)
     journal.unlink()
     return replaced
@@ -488,6 +509,8 @@ def self_test(work: Path) -> int:
         results.append({"case": case, "passed": reply["ok"] == passes, "detail": None if reply["ok"] == passes else reply})
         return reply
 
+    skipped = []   # cases this machine cannot run, each with why
+
     def expect(case, passed, detail=None):
         results.append({"case": case, "passed": bool(passed), "detail": None if passed else detail})
 
@@ -621,15 +644,21 @@ def self_test(work: Path) -> int:
     sibling = pair / "sibling.txt"
     sibling.write_text("keep me", encoding="utf-8")
     planted_names = [pair / (PENDING + ".tmp"), pair / "CLAUDE.md.agents-files.tmp"]
-    for name in planted_names:
-        os.link(sibling, name)
-    original = (pair / "CLAUDE.md").read_bytes()
-    publish(pair, {pair / "CLAUDE.md": original.decode("utf-8") + "<!-- published -->\n"})
-    published = (pair / "CLAUDE.md").read_text(encoding="utf-8")
-    expect("staging_never_follows_a_planted_link", sibling.read_text(encoding="utf-8") == "keep me"
-           and published.endswith("<!-- published -->\n") and not os.path.samefile(pair / "CLAUDE.md", sibling)
-           and not (pair / PENDING).exists(), published[-60:])
-    (pair / "CLAUDE.md").write_bytes(original)
+    try:
+        for name in planted_names:
+            os.link(sibling, name)
+        can_hard_link = True
+    except OSError as error:   # a volume without hard links: only this case is skipped
+        can_hard_link = False
+        skipped.append({"case": "staging_never_follows_a_planted_link", "why": f"no hard links here: {error}"})
+    if can_hard_link:
+        original = (pair / "CLAUDE.md").read_bytes()
+        publish(pair, {pair / "CLAUDE.md": original.decode("utf-8") + "<!-- published -->\n"})
+        published = (pair / "CLAUDE.md").read_text(encoding="utf-8")
+        expect("staging_never_follows_a_planted_link", sibling.read_text(encoding="utf-8") == "keep me"
+               and published.endswith("<!-- published -->\n") and not os.path.samefile(pair / "CLAUDE.md", sibling)
+               and not (pair / PENDING).exists(), published[-60:])
+        (pair / "CLAUDE.md").write_bytes(original)
     for name in planted_names + [sibling]:
         name.unlink(missing_ok=True)
     # Routers whose route lines differ for one entry are refused, not overwritten with one router's line.
@@ -670,8 +699,55 @@ def self_test(work: Path) -> int:
     expect("concurrent_adds_both_land", all(r["ok"] for r in replies) and len(replies) == 2
            and "- alpha rules" in final and "- beta rules" in final
            and final == (both / "AGENTS.md").read_text(encoding="utf-8"), replies)
+    # A fenced route example in the section is text: status lists no entry for it, and remove leaves it.
+    shown = work / "fenced_rules"
+    shown.mkdir()
+    rules = (router + "\n## Repository Rules\n\n- alpha rules (`../repos/alpha/AGENTS.md`): Open when alpha.\n\n"
+             "```md\n- example rules (`../repos/example/AGENTS.md`): Open when example.\n```\n")
+    for name in ROUTERS:
+        (shown / name).write_text(rules, encoding="utf-8", newline="\n")
+    listed = answer(shown, {"action": "status"})
+    removed = answer(shown, {"action": "remove", "name": "example"})
+    expect("fenced_route_example_is_text", listed.get("ok") and [e["name"] for e in listed["entries"]] == ["alpha"]
+           and not removed.get("ok") and all((shown / name).read_text(encoding="utf-8") == rules for name in ROUTERS),
+           [listed, removed])
+    # A router that ends inside a code block never closed gets no section there: refused, both routers unchanged.
+    unclosed = work / "unclosed"
+    unclosed.mkdir()
+    open_block = router.replace("\n\n## Context Documents", "\n\n```md\nan example never closed\n\n## Context Documents")
+    for name in ROUTERS:
+        (unclosed / name).write_text(open_block, encoding="utf-8", newline="\n")
+    refused = answer(unclosed, {"action": "add", "name": "alpha", "source": str(repo / "AGENTS.md"),
+                                "trigger": "Open when alpha."})
+    expect("no_section_in_an_open_code_block", refused.get("error") == "open_code_block"
+           and all((unclosed / name).read_text(encoding="utf-8") == open_block for name in ROUTERS), refused)
+    # A replacement that fails leaves no staged copy: the journal stays for the next call, which finishes the update.
+    stuck = work / "stuck"
+    stuck.mkdir()
+    for name in ROUTERS:
+        (stuck / name).write_text(router, encoding="utf-8", newline="\n")
+    real_replace = os.replace
+
+    def deny_routers(source, target):
+        if Path(target).name in ROUTERS:
+            raise PermissionError(13, "the router is open in another program")
+        return real_replace(source, target)
+    os.replace = deny_routers
+    try:
+        try:
+            denied = answer(stuck, {"action": "add", "name": "alpha", "source": str(repo / "AGENTS.md"),
+                                    "trigger": "Open when alpha."})
+        except OSError as error:
+            denied = {"ok": False, "raised": str(error)}
+    finally:
+        os.replace = real_replace
+    leftovers = sorted(path.name for path in stuck.glob(".agents-files.*.tmp"))
+    finished = answer(stuck, {"action": "status"})
+    expect("failed_replacement_leaves_no_staged_copy", not denied.get("ok") and leftovers == []
+           and finished.get("recovered") and not list(stuck.glob(".agents-files.*.tmp")), [denied, leftovers, finished])
     failed = [r for r in results if not r["passed"]]
-    print(json.dumps({"ok": not failed, "cases": len(results), "failed": failed}, indent=1, ensure_ascii=False))
+    print(json.dumps({"ok": not failed, "cases": len(results), "failed": failed, "skipped": skipped}, indent=1,
+                     ensure_ascii=False))
     return 1 if failed else 0
 
 

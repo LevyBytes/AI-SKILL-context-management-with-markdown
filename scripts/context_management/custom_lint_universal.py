@@ -78,7 +78,7 @@ def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[st
         loaded[path.name] = (path, doc, chain)
         if len(doc.lines) > tool.MAX_LINES:
             fail("lines", path, len(doc.lines), f"{len(doc.lines)} lines; a document stays under 100")
-        size = sum(len(line) + 1 for line in doc.lines)
+        size = len(doc.text)   # the file's own characters: a missing final newline is not counted
         if size > tool.MAX_CHARS:
             fail("chars", path, 0, f"{size} characters; a document stays within {tool.MAX_CHARS}")
         if len(str(path)) > tool.PATH_LIMIT:
@@ -336,6 +336,17 @@ def self_test(work: Path) -> int:
             status, lines = run_lint(home, docs, verify)
             if status != 1 or not any(line.startswith(f"FAILED   {code}: ") for line in lines):
                 raise AssertionError(f"{code} not reported:\n" + "\n".join(lines))
+        # The size is the file's own: a document of exactly the limit without a final newline fits, and one more
+        # character does not.
+        for extra, reported in ((0, False), (1, True)):
+            shutil.rmtree(docs)
+            shutil.copytree(clean, docs)
+            text = (docs / alpha).read_text(encoding="utf-8")
+            (docs / alpha).write_bytes((text + "x" * (tool.MAX_CHARS + extra - len(text))).encode("utf-8"))
+            status, lines = run_lint(home, docs)
+            if any(line.startswith("FAILED   chars: ") for line in lines) != reported:
+                raise AssertionError(f"a document of {tool.MAX_CHARS + extra} characters without a final newline:\n"
+                                     + "\n".join(lines))
         shutil.rmtree(docs)
         shutil.copytree(clean, docs)
         typed(docs / f"Notes_{tool.KIND}_other.md", "other")

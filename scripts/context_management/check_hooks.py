@@ -582,8 +582,11 @@ def run_self_test(work: Path) -> int:
         expect("install_no_leftovers", not list(root.rglob("*.writing")), "no partly written file is left behind")
         # A failed step is warned about whether the call ran or a guard denied it.
         (root / "work" / "hooks").mkdir(parents=True, exist_ok=True)
+        # Stamped after the install, as check() compares it with the hook file's own time, which is finer than a
+        # millisecond: a run in the install's millisecond would otherwise count as before it.
+        after = datetime.fromtimestamp(claude_file.stat().st_mtime + 1).astimezone().isoformat(timespec="milliseconds")
         (root / "work" / "hooks" / "runs.log").write_text("".join(json.dumps(
-            {"at": task_list.now(), "harness": "claude", "event": "PreToolUse", "result": result}) + "\n" for result in (
+            {"at": after, "harness": "claude", "event": "PreToolUse", "result": result}) + "\n" for result in (
             "sent, let through after delivery: OSError", "deny, step failed: gate: ZeroDivisionError")), encoding="utf-8")
         steps = [r for r in check(root) if r[1] == "claude hook steps failed"]
         expect("failed_steps_counted_for_denied_calls", steps and steps[0][2].startswith("2 since install; last: gate: "

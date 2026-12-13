@@ -68,7 +68,7 @@ Hand edits follow [the features manual's rules](features-hand-edits.md#by-hand),
 - It also reports the `edited`, `count` and `unrecorded` findings that [the features manual](features-hand-edits.md#lint) describes.
 - Each finding is one `FAILED` line, followed by a `SUMMARY`, and the lint exits with status 1 when it finds anything.
 
-`--verify-sources` also checks every source against what it cites, the session log or the defaults file, and reports a `source` finding for each one that does not match. When a log was rewritten after a rule cited it, so the cited line no longer holds what the source says, a copy in the project's session log copies folder, `work/codex_sessions`, may hold it instead: the one of the same name, or one started after a Codex history format change, `<log name without .jsonl>.format-<n>.jsonl`. A call that adds or updates a rule still checks only the live log.
+`--verify-sources` also checks every source against what it cites, the session log or the defaults file, and reports a `source` finding for each one that does not match. When a log was rewritten after a rule cited it, so the cited line no longer holds what the source says, a copy in the project's session log copies folder, `work/codex_sessions`, may hold it instead: the one of the same name, or one started after a Codex history format change, `<log name without .jsonl>.format-<n>.jsonl`. A numbered copy counts only when it opens the same Codex session as the copy of the log's own name or the live log, by session id and opening time, so another session's log given that name never stands in. A call that adds or updates a rule still checks only the live log.
 
 ```sh
 python context/scripts/custom_lint_universal.py --project-root . --verify-sources

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import importlib.util
 import hashlib
 import json
 import os
@@ -735,17 +736,38 @@ def parse_not_carried(text: str, name: str = "not-carried-over") -> tuple[list[S
     return entries, problems
 
 
+COPIER = None   # session-log-copy.py, loaded when a numbered copy is first weighed
+
+
+def log_copier() -> Any:
+    """session-log-copy.py from beside this script, loaded once: the copier decides which files open one session."""
+    global COPIER
+    if COPIER is None:
+        path = Path(__file__).resolve().with_name("session-log-copy.py")
+        if not path.is_file():
+            raise RuntimeError(f"session-log-copy.py is not beside {Path(__file__).name}; restore it from the skill")
+        spec = importlib.util.spec_from_file_location("session_log_copy", path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        COPIER = module
+    return COPIER
+
+
 def copies_of(log: Path, copies: Path | None) -> list[Path]:
-    """A log's copies in the session log copies folder: the file of the same name, then the copies session-log-copy.py
-    starts after a Codex history format change, <stem>.format-<n><suffix>, by number."""
+    """A log's copies in the session log copies folder: the files of the same name, then the copies session-log-copy.py
+    starts after a Codex history format change, <stem>.format-<n><suffix>, by number. A numbered copy counts only when
+    it opens the same Codex session as a copy of the same name or the live log, by session id and opening time, as the
+    copier decides it: another session's log can carry such a name when given to the copier with --log."""
     if copies is None or not copies.is_dir():
         return []
     same = sorted(path for path in copies.rglob(glob.escape(log.name)) if path.is_file())   # [ ] * ? as written
+    family = same + ([log] if log.is_file() else [])
     pattern = re.compile(re.escape(log.stem) + r"\.format-([2-9]|[1-9][0-9]+)" + re.escape(log.suffix))
     later = []
     for path in copies.rglob(f"{glob.escape(log.stem)}.format-*{glob.escape(log.suffix)}"):
         match = pattern.fullmatch(path.name)
-        if match and path.is_file():
+        if match and path.is_file() and any(log_copier().same_session(member, path) for member in family):
             later.append((int(match.group(1)), str(path), path))
     return same + [path for _, _, path in sorted(later)]
 
@@ -769,6 +791,8 @@ def check_against_logs(sources: list[Source], tz: tzinfo | None, cache: dict[str
                 continue
             log = others.pop(0)
         found = message_problems(item, log, where, kind, tz, cache)
+        if not found and log != item.log:
+            item.matched = log   # the copy read in place of a log no longer on disk
         if found and log == item.log:
             others = copies_of(log, copies)
         for copy in others:
@@ -776,8 +800,7 @@ def check_against_logs(sources: list[Source], tz: tzinfo | None, cache: dict[str
                 break
             if canonical(copy) != canonical(log) and not message_problems(item, copy, where, kind, tz, cache):
                 found = []
-                if log == item.log:   # the live log has another message at this line, which this source does not cover
-                    item.matched = copy
+                item.matched = copy   # the copy holds the cited message; the live log may hold another at this line
         problems.extend(found)
     return problems
 
@@ -841,14 +864,30 @@ def check_files(
     }
     if index is not None:
         indexed = json.loads(index.read_text(encoding="utf-8")).get("messages") or []
-        in_record = {(canonical(item.matched or item.log), item.anchor) for item in record_sources if item.log is not None}
-        in_other = {(canonical(item.matched or item.log), item.anchor) for item in entries if item.log is not None}
+
+        def covered(sources: list[Source]) -> dict[tuple[str, int], set[str | None]]:
+            """For each log and line cited, the texts of the messages the citations verified: found there in the live
+            log, or in the copy that held it. None, for a message no log was read for, stands for any text."""
+            texts: dict[tuple[str, int], set[str | None]] = {}
+            for item in sources:
+                if item.log is not None:
+                    message = cache.get(canonical(item.matched or item.log), {}).get(item.anchor)
+                    texts.setdefault((canonical(item.log), item.anchor), set()).add(message.text if message else None)
+            return texts
+
+        def holds(texts: dict[tuple[str, int], set[str | None]], key: tuple[str, int], text: Any) -> bool:
+            found = texts.get(key)
+            return found is not None and (text is None or None in found or text in found)
+
+        in_record, in_other = covered(record_sources), covered(entries)
         for entry in indexed:
-            key = (canonical(entry["log"]), int(entry["line"]))
+            # An index row names its message by log, line and text, so a row saved before a log was rewritten is
+            # covered by the citation that verified that message in a copy, and the message now at that line is not.
+            key, text = (canonical(entry["log"]), int(entry["line"])), entry.get("text")
             where = f"{Path(entry['log']).name}:{entry['line']}"
-            if key in in_record and key in in_other:
+            if holds(in_record, key, text) and holds(in_other, key, text):
                 problems.append(Problem("coverage_duplicate", where, "an indexed message is in both files"))
-            elif key not in in_record and key not in in_other:
+            elif not holds(in_record, key, text) and not holds(in_other, key, text):
                 problems.append(Problem("coverage_missing", where, "an indexed message is in neither file"))
         counts["indexed"] = len(indexed)
     return problems, counts
@@ -1363,15 +1402,22 @@ def run_self_test(work: Path) -> int:
             live.write_bytes(b"\n".join(lines))
             record = record_text(logs, tail=f"- Tabs in all Makefiles.\n{meta(live, 3, 'Use tabs in Makefiles please,', 'fffffffffff7')}")
             assert problem_codes(record, copies=copies) == set()
-            observed = problem_codes(record, copies=copies, extra=[{"log": str(live), "line": 3}])
+            said = {message.line: message.text for message in messages_in(copies / "sub" / live.name)}[3]
+            now_there = {message.line: message.text for message in messages_in(live)}[3]
+            observed = problem_codes(record, copies=copies, extra=[{"log": str(live), "line": 3, "text": now_there}])
             assert observed == {"coverage_missing"}, f"observed {sorted(observed)}"
-            return "a rule held through a copy does not cover the other message now at its line in the live log"
+            # An index saved before the rewrite names the cited message: the rule covers it.
+            observed = problem_codes(record, copies=copies, extra=[{"log": str(live), "line": 3, "text": said}])
+            assert observed == set(), f"observed {sorted(observed)}"
+            return ("a rule held through a copy covers the message an index saved before the rewrite names, and not "
+                    "the other message now at its line in the live log")
 
         def copies_named_literally() -> str:
             folder = temporary / "bracket_copies"
             (folder / "sub").mkdir(parents=True)
+            opening = json.dumps({"type": "session_meta", "payload": {"id": "run", "timestamp": "2026-11-24T18:00:00Z"}})
             for name in ("rollout-run[1].jsonl", "rollout-run[1].format-2.jsonl", "rollout-run1.jsonl"):
-                (folder / "sub" / name).write_bytes(b"")
+                (folder / "sub" / name).write_bytes(opening.encode("utf-8") + b"\n")   # one session's copies
             found = [path.name for path in copies_of(temporary / "rollout-run[1].jsonl", folder)]
             assert found == ["rollout-run[1].jsonl", "rollout-run[1].format-2.jsonl"], found
             return "a log name with brackets finds its copies, matched as written"
@@ -1381,13 +1427,14 @@ def run_self_test(work: Path) -> int:
             gone = temporary / "gone-unreadable" / "66666666-unreadable.jsonl"   # never on disk
             (copies / "sub").mkdir(parents=True)
             (copies / "sub" / gone.name).write_bytes(logs["session"].read_bytes())
-            later = copies / "sub" / f"{gone.stem}.format-2.jsonl"
+            later = copies / "sub2" / gone.name   # a second copy of the same name, in another folder
+            later.parent.mkdir()
             later.write_bytes(logs["session"].read_bytes())
             record = record_text(logs, tail=f"- Tabs in Makefiles.\n{meta(gone, 3, 'Use tabs in Makefiles please,', 'fffffffffff8')}")
             real = globals()["messages_in"]
 
             def failing(path: Path) -> list[Message]:
-                if path.name == gone.name:
+                if canonical(path) == canonical(copies / "sub" / gone.name):
                     raise PermissionError(13, "Permission denied")
                 return real(path)
             globals()["messages_in"] = failing
@@ -1422,10 +1469,22 @@ def run_self_test(work: Path) -> int:
             assert earlier == {"origin_words_mismatch"}, f"observed {sorted(earlier)}"
             observed = problem_codes(record, copies=both)
             assert observed == set(), f"observed {sorted(observed)}"
+            # A numbered copy of another session, as a log given to the copier with --log can be named, never
+            # clears the citation, nor does a numbered copy with no copy of the log's own name to show its session.
+            other_session, alone = temporary / "format_copies_other", temporary / "format_copies_alone"
+            jsonl(other_session / gone.name, legacy)
+            jsonl(other_session / f"{gone.stem}.format-2.jsonl",
+                  [{**paginated[0], "payload": {**paginated[0]["payload"], "id": "another"}}, *paginated[1:]])
+            jsonl(alone / "sub" / f"{gone.stem}.format-2.jsonl", paginated)
+            observed = problem_codes(record, copies=other_session)
+            assert observed == {"origin_words_mismatch"}, f"observed {sorted(observed)}"
+            observed = problem_codes(record, copies=alone)
+            assert observed == {"origin_log_missing"}, f"observed {sorted(observed)}"
             unsaid = record_text(logs, tail=f"- Keep the changelog current.\n{meta(gone, 4, 'Keep the release notes', 'a1a1a1a1a1a1')}")
             observed = problem_codes(unsaid, copies=both)
             assert observed == {"origin_words_mismatch"}, f"observed {sorted(observed)}"
-            return "a message cited after a Codex history format change is read from the copy started then; other names and unsaid words are still reported"
+            return ("a message cited after a Codex history format change is read from the copy started then, of the same "
+                    "session only; other names, other sessions and unsaid words are still reported")
 
         def quotation() -> str:
             return expect(record_text(logs, extra="\n> Use tabs in Makefiles please, i keep fixing this\n"), {"record_quotation"})

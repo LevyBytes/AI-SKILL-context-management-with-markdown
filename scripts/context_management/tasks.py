@@ -68,8 +68,7 @@ KEPT = {"progress": 20, "history": 40, "pending": 12, "questions": 8}
 # this many and count the rest.
 FILES_SHOWN = 30
 LOG_FIELDS = ("progress", "history")
-# A debrief entry's metadata keys in their order, as debrief.py writes and reads them.
-DEBRIEF_KEYS = ("id", "path", "kind", "status", "date", "source", "task", "topic", "subtopic", "codebase", "hashes")
+DEBRIEF_TOOL = None   # debrief.py, loaded when a verify first reads the debrief documents
 
 SCHEMA = {
     "add": {"action": "add", "text": "the work in a few words, one line", "origin": [
@@ -127,6 +126,18 @@ def now() -> str:
     return datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
+def new_claim(who) -> dict:
+    """A session's claim on a task: its harness, session, start time and a token of its own, so a claim made again in
+    the same millisecond is still another claim."""
+    return {"harness": who["harness"], "session": who["session"], "at": now(), "token": secrets.token_hex(8)}
+
+
+def claim_identity(item):
+    """What tells a task's claim from any other: its token, or for a claim made before tokens, its start time."""
+    claim = item.get("claim") or {}
+    return claim.get("token") or claim.get("at")
+
+
 def when(text):
     try:
         return datetime.fromisoformat(text) if text else None
@@ -173,131 +184,86 @@ def session_status(root: Path, harness: str, session: str, fallback=None) -> str
     return "unknown"
 
 
-def process_alive(pid: int) -> bool:
-    """Whether a process with this id runs now; a lock whose holder runs is never taken as abandoned."""
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        import ctypes
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        handle = kernel.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
-        if not handle:
-            return ctypes.get_last_error() == 5   # access denied: it runs under another account
-        code = ctypes.c_ulong()
-        known = kernel.GetExitCodeProcess(handle, ctypes.byref(code))
-        kernel.CloseHandle(handle)
-        return not known or code.value == 259   # STILL_ACTIVE
+def hold_lock(handle: int) -> bool:
+    """Take the operating system's lock on an open file without waiting; True when this handle now holds it. The
+    system drops the lock when the process ends, so a call that stops never leaves it held."""
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
         return False
-    except PermissionError:
-        return True
     return True
 
 
-@contextlib.contextmanager
-def takeover(lock: Path):
-    """Hold <lock>.takeover with a lock the operating system keeps for this process alone and drops when the process
-    ends, so it never goes stale. Yields whether this call holds it: only that caller may remove a stale lock."""
-    path = lock.with_name(lock.name + ".takeover")
+def lock_named(handle: int, path: Path) -> bool:
+    """Whether the name still leads to the file this handle has open."""
     try:
-        handle = os.open(path, os.O_RDWR | os.O_CREAT)
+        return os.path.samestat(os.fstat(handle), os.stat(path))
     except OSError:
-        yield False
-        return
-    held = False
-    try:
-        try:
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            held = True
-        except OSError:
-            pass
-        yield held
-    finally:
-        if held and os.name == "nt":
-            with contextlib.suppress(OSError):
-                os.lseek(handle, 0, os.SEEK_SET)
-                msvcrt.locking(handle, msvcrt.LK_UNLCK, 1)
+        return False
+
+
+def release_lock(handle: int, lock: Path) -> None:
+    """Drop the lock and remove its name. POSIX removes the name while the lock is still held, so a caller that was
+    waiting on the old file finds the name gone and opens it again. Windows cannot remove a file another handle has
+    open, so it drops the lock first and leaves the name to the caller that has it open."""
+    if os.name == "nt":
+        import msvcrt
+        with contextlib.suppress(OSError):
+            os.lseek(handle, 0, os.SEEK_SET)
+            msvcrt.locking(handle, msvcrt.LK_UNLCK, 1)
+        os.close(handle)
+        with contextlib.suppress(OSError):
+            lock.unlink()
+    else:
+        with contextlib.suppress(OSError):
+            lock.unlink()
         os.close(handle)
 
 
-def take_stale(lock: Path, stale: float) -> bool:
-    """Remove a lock left by a call that stopped: older than `stale` seconds, and the process id it starts with no
-    longer runs. Only the caller holding the takeover lock checks and removes it, in place: a live call never finds its
-    lock moved, and the name is never empty while a live call could own it. True when this call removed it."""
-    try:   # the age first: reading opens the file, and on Windows an open file cannot be removed by its holder
-        if time.time() - lock.stat().st_mtime <= stale:
-            return False
-        seen = lock.read_bytes()
-    except OSError:
-        return False
-    try:
-        holder = int(seen.split()[0])
-    except (ValueError, IndexError):
-        holder = 0
-    if process_alive(holder):
-        return False
-    with takeover(lock) as held:
-        if not held:   # another caller is taking it over now
-            return False
-        try:
-            # Only a takeover holder removes another call's lock, and a live call never rewrites its own, so a lock
-            # still holding what was read is the stopped call's.
-            if lock.read_bytes() != seen:
-                return False
-            lock.unlink()
-        except OSError:
-            return False
-        return True
-
-
-def write_mark(lock: Path, handle: int, mark: bytes) -> bool:
-    """Write a new lock's mark and close it; a lock whose mark could not be written is removed, so no caller waits on
-    an empty lock. True when the mark is written."""
-    try:
-        written = os.write(handle, mark) == len(mark)
-    except OSError:
-        written = False
-    os.close(handle)
-    if not written:
-        with contextlib.suppress(OSError):
-            lock.unlink()
-    return written
-
-
 @contextlib.contextmanager
-def locked(path: Path, wait=10.0, stale=30.0):
-    """Hold <path> as a lock file, created exclusively; a lock older than `stale` seconds whose holder no longer runs
-    is taken as abandoned."""
+def locked(path: Path, wait=10.0):
+    """Hold <path> as a lock: the operating system's, for the whole critical section, dropped when the process ends,
+    so it never goes stale and no caller removes another's. The file exists only while a call holds or waits for it."""
     path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + wait
+    problem = None
     while True:
         try:
-            handle = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            mark = f"{os.getpid()} {now()} {time.time_ns()}".encode()   # this call's own
-            if not write_mark(path, handle, mark):
-                raise Refusal("busy", f"{path.name} could not be written, and was removed", None, "send the call again")
-            break
-        except (FileExistsError, PermissionError):
-            # On Windows, creating the lock while another process is deleting it fails with PermissionError
-            # (delete pending), not FileExistsError; both mean another process holds or is releasing it.
-            if take_stale(path, stale):
-                continue
-            if time.monotonic() > deadline:
-                raise Refusal("busy", f"{path.name} is held by another update", None, "send the call again")
-            time.sleep(0.02)
+            handle = os.open(path, os.O_RDONLY | os.O_CREAT, 0o666)
+        except OSError as error:   # on Windows, also a name being removed, until it is gone
+            problem, handle = error, None
+        if handle is not None:
+            if hold_lock(handle) and lock_named(handle, path):
+                break
+            os.close(handle)   # held by another call, or removed by its holder: open the name again
+        if time.monotonic() > deadline:
+            if handle is None and problem is not None:
+                raise Refusal("busy", f"the lock {path.name} cannot be opened ({problem.strerror or problem})", None,
+                              "make its folder writable, then send the call again")
+            raise Refusal("busy", f"{path.name} is held by another update", None, "send the call again")
+        time.sleep(0.02)
     try:
         yield
     finally:
-        with contextlib.suppress(OSError):
-            if path.read_bytes() == mark:   # never another call's lock, taken over after this one stopped
-                path.unlink()
+        release_lock(handle, path)
+
+
+def debrief_tool():
+    """debrief.py from beside this script, loaded once: the reader of the debrief documents."""
+    global DEBRIEF_TOOL
+    if DEBRIEF_TOOL is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("context_debrief", Path(__file__).resolve().with_name("debrief.py"))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        DEBRIEF_TOOL = module
+    return DEBRIEF_TOOL
 
 
 def write_atomic(path: Path, text: str) -> None:
@@ -465,6 +431,7 @@ class TaskList:
         self.path = root / "context" / LIST_FILE
         self.archive = root / "context" / ARCHIVE_FILE
         self.lock = root / "context" / f".{LIST_FILE}.lock"
+        self.overflow: dict[str, list] = {}   # task id -> overflow rows this call's changes wrote, not yet committed
 
     def find(self, items, task_id):
         for item in items:
@@ -506,11 +473,12 @@ class TaskList:
 
     def trim(self, item):
         """Keep a task's growing fields within KEPT, so the list stays small enough to read and to send. Steps and
-        history are logs: the oldest leave. Pending items, questions and files are lists the session orders: the
-        first stay. What leaves goes word for word to the task's overflow file, which only grows, and the task's
-        `archived` counts it: for the logs every entry ever moved, for the lists the entries of the current list."""
+        history are logs: the oldest leave, one row each. Pending items and questions are lists the session orders:
+        the first stay, and one row holds the rest of the current list, written when it differs from the field's last
+        row, so that row is the current list. The task's `archived` counts, for the logs, every entry ever moved, for
+        the lists, the entries past the kept ones. The rows wait in self.overflow until the record is written."""
         counts = item.setdefault("archived", {})
-        moved = []
+        rows, stamp = [], now()
         for field, kept in KEPT.items():
             values = item.get(field) or []
             if len(values) <= kept:
@@ -518,28 +486,62 @@ class TaskList:
             if field in LOG_FIELDS:
                 out, item[field] = values[:-kept], values[-kept:]
                 counts[field] = counts.get(field, 0) + len(out)
+                rows += [{"field": field, "moved": stamp, "value": value} for value in out]
             else:
                 out, item[field] = values[kept:], values[:kept]
                 counts[field] = len(out)
-            moved += [(field, value) for value in out]
-        if not moved:
-            return
-        path = self.overflow_file(item["id"])
-        path.parent.mkdir(parents=True, exist_ok=True)
-        have = set()
-        if path.exists() and any(field not in LOG_FIELDS for field, _ in moved):
-            for line in path.read_text(encoding="utf-8").splitlines():
-                with contextlib.suppress(ValueError):
-                    entry = json.loads(line)
-                    have.add((entry.get("field"), json.dumps(entry.get("value"), sort_keys=True)))
-        stamp = now()
-        with path.open("a", encoding="utf-8", newline="\n") as handle:
-            for field, value in moved:
-                key = (field, json.dumps(value, sort_keys=True))
-                if field in LOG_FIELDS or key not in have:
-                    handle.write(json.dumps({"field": field, "moved": stamp, "value": value}, ensure_ascii=False) + "\n")
-                    if field not in LOG_FIELDS:
-                        have.add(key)   # a list may hold the same item twice; its overflow holds it once
+                if self.last_list(item, field) != out:
+                    rows.append({"field": field, "moved": stamp, "values": out})
+        if rows:
+            self.overflow.setdefault(item["id"], []).extend(rows)
+
+    def committed_overflow(self, item) -> bytes:
+        """The part of a task's overflow file its record committed: the length the record names, or for a record
+        written before it named one, the whole file."""
+        try:
+            data = self.overflow_file(item["id"]).read_bytes()
+        except OSError:
+            return b""
+        length = item.get("overflow_bytes")
+        return data[:length] if isinstance(length, int) and 0 <= length <= len(data) else data
+
+    def last_list(self, item, field):
+        """The rest of a list field as its last overflow row holds it, this call's rows first; None without one."""
+        for row in reversed(self.overflow.get(item["id"], [])):
+            if row["field"] == field and "values" in row:
+                return row["values"]
+        for line in reversed(self.committed_overflow(item).decode("utf-8", errors="replace").splitlines()):
+            with contextlib.suppress(ValueError, AttributeError):
+                row = json.loads(line)
+                if row.get("field") == field and isinstance(row.get("values"), list):
+                    return row["values"]
+        return None
+
+    def write_overflow(self, items) -> list:
+        """Write this call's overflow rows, each task's file first cut back to the length its record committed, so the
+        rows of a call that failed go; synced, with each record naming its file's new length. Returns (file, length
+        before) for each file written, so a failed record write can cut them back."""
+        written = []
+        for task_id, rows in self.overflow.items():
+            item = next((i for i in items if i.get("id") == task_id), None)
+            if item is None:
+                continue   # the task left the list in this call: no record commits its rows
+            path = self.overflow_file(task_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode("utf-8")
+            with open(os.open(path, os.O_RDWR | os.O_CREAT, 0o666), "r+b") as handle:
+                size = os.fstat(handle.fileno()).st_size
+                length = item.get("overflow_bytes")
+                start = length if isinstance(length, int) and 0 <= length <= size else size
+                handle.truncate(start)
+                handle.seek(start)
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            item["overflow_bytes"] = start + len(data)
+            written.append((path, start))
+        self.overflow = {}
+        return written
 
     def claim_status(self, item):
         claim = item.get("claim") or {}
@@ -572,12 +574,22 @@ class TaskList:
             call = {**call, "_debrief": self.debrief_of(call["debrief"], call.get("id"))}
             before = read_list(self.path)
             # The claim this check is for: a restart of the task while the check runs makes a new one.
-            call["_claim_at"] = (self.find(before, call["id"]).get("claim") or {}).get("at")
+            call["_claim"] = claim_identity(self.find(before, call["id"]))
             call["_evidence"] = self.gather_evidence(before, call)
         with locked(self.lock):
             items = read_list(self.path)
+            self.overflow = {}
             reply = getattr(self, "do_" + name)(items, call)
-            write_atomic(self.path, dump(items))
+            # The record commits its overflow rows: they are written and synced first, and the record, written last,
+            # names the length they end at. A failed write of the record cuts the files back.
+            written = self.write_overflow(items)
+            try:
+                write_atomic(self.path, dump(items))
+            except BaseException:
+                for path, length in written:
+                    with contextlib.suppress(OSError), open(path, "r+b") as handle:
+                        handle.truncate(length)
+                raise
         return reply
 
     def do_add(self, items, call):
@@ -662,7 +674,7 @@ class TaskList:
             other["progress"].append({"at": now(), "text": "paused: " + one_line(call["switch"], "switch")})
             other["claim"] = None
             self.mark(other, "queued", who, "paused")
-        item["claim"] = {"harness": who["harness"], "session": who["session"], "at": now()}
+        item["claim"] = new_claim(who)
         item["next"] = nxt
         if call["checkpoint"] is not None:
             item["checkpoint"] = one_line(call["checkpoint"], "checkpoint")
@@ -736,7 +748,7 @@ class TaskList:
         if item.get("checkpoint"):   # another task may have taken the checkpoint while this one was blocked
             self.checkpoint_free(items, item, item["checkpoint"])
         item["blocked"] = None
-        item["claim"] = {"harness": who["harness"], "session": who["session"], "at": now()}
+        item["claim"] = new_claim(who)
         item["next"] = one_line(call["next"], "next")
         item["progress"].append({"at": now(), "text": note})
         self.mark(item, "in progress", who, note)
@@ -748,7 +760,7 @@ class TaskList:
         if item.get("state") != "in progress":
             raise Refusal("state", f"task {item['id']} is {item.get('state')}", "id", "verify a started task")
         self.holds(item, who)
-        if (item.get("claim") or {}).get("at") != call.get("_claim_at"):
+        if claim_identity(item) != call.get("_claim"):
             raise Refusal("claim_changed", f"task {item['id']} was started again while its evidence was checked, so "
                           "that evidence and debrief belong to the earlier claim", "id",
                           "send verify again for the claim the task holds now")
@@ -760,34 +772,27 @@ class TaskList:
         return {"id": item["id"], "state": "verified", "evidence": item["evidence"]}
 
     def debrief_ids(self):
-        """{id: task} for every entry in the context folder's debrief documents, read as debrief.py reads them: the
-        entry lines under ## Entries whose metadata holds its keys in order, after the hash that may open it."""
-        found = {}
-        for path in sorted((self.root / "context").glob("*.md")):
-            if not path.is_file():
-                continue   # a folder named like a document is not one
+        """{id: task} for every entry in the context folder's debrief documents, read with debrief.py's own reader:
+        its document names, its entry lines under ## Entries and its metadata keys. A line it cannot read as an entry
+        is no entry."""
+        tool = debrief_tool()
+        docs, found = self.root / "context", {}
+        for path in sorted(docs.glob("*.md")) if docs.is_dir() else []:
+            if tool.parse_name(path.name) is None or not path.is_file():
+                continue   # another kind's document, or a folder named like a document
             try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError as error:
-                raise Refusal("debrief", f"context/{path.name} cannot be read: {error.strerror or error}", "debrief",
-                              f"make context/{path.name} readable, or move it out of the context folder") from error
-            if not re.search(r'^Document Type: "debrief"$', text.split("\n---", 1)[0], re.M):
-                continue
-            lines = text.split("\n")
-            start = next((i for i, line in enumerate(lines) if line == "## Entries"), None)
-            if start is None:
-                continue
-            for line in lines[start + 1:]:
-                if line.startswith("## "):
-                    break
-                hashed = re.match(r'- <!-- \{"hash": "[0-9a-f]{8}", ', line)
-                if hashed:
-                    line = "- <!-- {" + line[hashed.end():]
-                if line.startswith("- <!-- ") and " --> " in line:
-                    with contextlib.suppress(ValueError):
-                        meta = json.loads(line[len("- <!-- "):line.index(" --> ")])
-                        if isinstance(meta, dict) and tuple(meta) == DEBRIEF_KEYS and isinstance(meta["id"], str):
-                            found[meta["id"]] = meta["task"]
+                doc = tool.read_doc(path)
+            except (tool.Refusal, OSError, UnicodeDecodeError) as error:
+                why = getattr(error, "message", None) or getattr(error, "strerror", None) or error
+                raise Refusal("debrief", f"context/{path.name} cannot be read: {why}", "debrief",
+                              f"make context/{path.name} readable, or move it out of the context folder") from None
+            for index in tool.section_items(doc, "## Entries"):
+                if not tool.is_entry(doc.lines[index]):
+                    continue
+                with contextlib.suppress(tool.Refusal):
+                    meta, _ = tool.parse_entry(doc.lines[index], f"{path.name} line {index + 1}")
+                    if isinstance(meta["id"], str):
+                        found[meta["id"]] = meta["task"]
         return found
 
     def debrief_of(self, value, task=None):
@@ -1098,13 +1103,14 @@ def self_test(work: Path) -> int:
                           "pending": many if n in (42, 43) else None, "questions": None})
     held_task = side.run({"action": "show", "id": trimmed})["task"]
     overflow = [json.loads(line) for line in side.overflow_file(trimmed).read_text(encoding="utf-8").splitlines()]
+    pending_rows = [e["values"] for e in overflow if e["field"] == "pending"]
     old_steps = [e["value"]["text"] for e in overflow if e["field"] == "progress"]
     results.append({"case": "steps_trimmed_oldest_to_overflow", "passed":
                     [s["text"] for s in held_task["progress"]] == [f"step {n}" for n in range(25, 45)]
                     and old_steps == [f"step {n}" for n in range(25)] and reply["steps"] == 45
                     and held_task["archived"]["progress"] == 25, "reply": reply})
     results.append({"case": "pending_trimmed_first_kept_no_duplicates", "passed": held_task["pending"] == many[:12]
-                    and [e["value"] for e in overflow if e["field"] == "pending"] == many[12:]
+                    and pending_rows == [many[12:]]
                     and reply["archived"]["pending"] == 3 and reply["overflow"].endswith(f"{trimmed}.jsonl"),
                     "reply": reply})
     results.append({"case": "history_trimmed", "passed": len(held_task["history"]) == KEPT["history"]
@@ -1115,11 +1121,43 @@ def self_test(work: Path) -> int:
                     and side.run({"action": "show", "id": trimmed})["task"]["pending"] == ["one"], "reply": reply})
     results.append({"case": "trimmed_list_still_valid", "passed": not side.run({"action": "check"})["problems"],
                     "reply": side.run({"action": "check"})})
-    side.run({"action": "step", "id": trimmed, **t, "text": "twice", "next": "n", "files": None,
-              "pending": many[:12] + ["twice", "twice"], "questions": None})
-    rows = side.overflow_file(trimmed).read_text(encoding="utf-8").splitlines()
-    results.append({"case": "overflow_holds_a_repeated_item_once", "passed":
-                    sum(json.loads(line)["value"] == "twice" for line in rows) == 1, "reply": len(rows)})
+    # A list's last overflow row is the current list: sent as A, B, then A again, the last row is A.
+    for rest in (["A"], ["B"], ["A"], ["A"]):
+        side.run({"action": "step", "id": trimmed, **t, "text": "list " + rest[0], "next": "n", "files": None,
+                  "pending": many[:12] + rest, "questions": None})
+    rows = [json.loads(line) for line in side.overflow_file(trimmed).read_text(encoding="utf-8").splitlines()]
+    lists = [row["values"] for row in rows if row["field"] == "pending"]
+    results.append({"case": "overflow_last_row_is_the_current_list", "passed": lists[-3:] == [["A"], ["B"], ["A"]],
+                    "reply": lists})
+    # The record commits its overflow rows: a call whose record cannot be written leaves none behind, and a row left
+    # past the committed length, as by a call that stopped, is cut before the next rows.
+    held = side.run({"action": "show", "id": trimmed})["task"]
+    committed = side.overflow_file(trimmed).read_bytes()
+    real_atomic = write_atomic
+
+    def failing_atomic(path: Path, text: str) -> None:
+        raise Refusal("busy", "the list could not be written", None, "send the call again")
+    globals()["write_atomic"] = failing_atomic
+    try:
+        failed = side.run({"action": "step", "id": trimmed, **t, "text": "list C", "next": "n", "files": None,
+                           "pending": many[:12] + ["C"], "questions": None})
+    except Refusal as refusal:
+        failed = {"error": refusal.code}
+    finally:
+        globals()["write_atomic"] = real_atomic
+    after_failure = side.overflow_file(trimmed).read_bytes()
+    with side.overflow_file(trimmed).open("ab") as handle:
+        handle.write(b'{"field": "pending", "moved": "x", "values": ["left by a call that stopped' + b"!" * 400
+                     + b'"]}\n')   # longer than the next rows: only a cut leaves none of it
+    side.run({"action": "step", "id": trimmed, **t, "text": "list D", "next": "n", "files": None,
+              "pending": many[:12] + ["D"], "questions": None})
+    final = side.run({"action": "show", "id": trimmed})["task"]
+    tail = side.overflow_file(trimmed).read_bytes()[len(committed):].decode("utf-8")
+    results.append({"case": "overflow_committed_with_the_record", "passed": failed.get("error") == "busy"
+                    and after_failure == committed and held["overflow_bytes"] == len(committed)
+                    and "left by a call that stopped" not in tail and '"D"' in tail
+                    and final["overflow_bytes"] == len(side.overflow_file(trimmed).read_bytes()),
+                    "reply": {"failed": failed, "tail": tail}})
     wide = [f"docs/file_{k}.md" for k in range(FILES_SHOWN + 5)]
     reply = side.run({"action": "step", "id": trimmed, **t, "text": "many files", "next": "n", "files": wide,
                       "pending": None, "questions": None})
@@ -1160,10 +1198,25 @@ def self_test(work: Path) -> int:
         '- <!-- {"id": "cafecafecafe", "task": null} --> Not every key, so not an entry.\n\n## Later\n\n'
         '- <!-- {"id": "badbadbadbad", "path": ".", "kind": "x", "status": "x", "date": "x", "source": "x", '
         '"task": null, "topic": null, "subtopic": null, "codebase": null, "hashes": {}} --> Past the entries.\n',
-        encoding="utf-8")
+        encoding="utf-8", newline="\n")
     (root / "context" / "notes.md").mkdir()   # a folder named like a document does not stop the scan
     (root / "context" / "OTHER.md").write_text(
         '---\nDocument Type: "gotcha"\n---\n\n- <!-- {"id": "fedcbafedcba"} --> Not a debrief.\n', encoding="utf-8")
+    # Debrief documents are what debrief.py reads: its names, its frontmatter and its entries, quoted or not.
+    entry_keys = ('"path": ".", "kind": "x", "status": "x", "date": "x", "source": "x", "task": null, "topic": null, '
+                  '"subtopic": null, "codebase": null, "hashes": {}')
+    (root / "context" / "SCRATCH.md").write_text(
+        'Document Type: "debrief"\n\n## Entries\n\n- <!-- {"id": "0123456789ab", ' + entry_keys + '} --> No debrief '
+        'name.\n', encoding="utf-8", newline="\n")
+    (root / "context" / "Ledger_DEBRIEF.md").write_text(
+        '---\nDocument Type: debrief\n---\n\n# Ledger debrief\n\n## Entries\n\n- <!-- {"id": "9876543210ab", '
+        + entry_keys + '} --> Read as debrief.py reads it.\n', encoding="utf-8", newline="\n")
+    known = tasks.debrief_ids()
+    results.append({"case": "debrief_documents_as_debrief_reads_them", "passed": known.get("9876543210ab", 0) is None
+                    and not {"0123456789ab", "fedcbafedcba", "badbadbadbad", "cafecafecafe"} & set(known)
+                    and "abcdefabcdef" in known, "reply": sorted(known)})
+    (root / "context" / "SCRATCH.md").unlink()
+    (root / "context" / "Ledger_DEBRIEF.md").unlink()
     (root / "docs" / "result.txt").write_text("passed\n", encoding="utf-8")
     # Linux stamps files from a coarse clock that can read a few milliseconds behind the start time just recorded,
     # so the evidence is dated a second later to test "written after the start" without depending on that tick.
@@ -1193,7 +1246,8 @@ def self_test(work: Path) -> int:
         evidence = real_gather(self, items, call)
         with locked(self.lock):
             now_items = read_list(self.path)
-            next(i for i in now_items if i["id"] == call["id"])["claim"]["at"] = "2000-01-01T00:00:00.000+00:00"
+            # Started again in the same millisecond: the start time is the same, the claim is not.
+            next(i for i in now_items if i["id"] == call["id"])["claim"]["token"] = secrets.token_hex(8)
             write_atomic(self.path, dump(now_items))
         return evidence
     TaskList.gather_evidence = restarted_meanwhile
@@ -1213,7 +1267,8 @@ def self_test(work: Path) -> int:
 
     def removed_meanwhile(self, items, call):
         evidence = real_gather(self, items, call)
-        debrief_doc.write_text(kept_debrief.replace('"id": "abcdefabcdef"', '"id": "abcdef000000"'), encoding="utf-8")
+        debrief_doc.write_text(kept_debrief.replace('"id": "abcdefabcdef"', '"id": "abcdef000000"'), encoding="utf-8",
+                               newline="\n")
         return evidence
     TaskList.gather_evidence = removed_meanwhile
     try:
@@ -1221,7 +1276,7 @@ def self_test(work: Path) -> int:
                                                         "debrief": ["abcdefabcdef"]}, False, "debrief")
     finally:
         TaskList.gather_evidence = real_gather
-        debrief_doc.write_text(kept_debrief, encoding="utf-8")
+        debrief_doc.write_text(kept_debrief, encoding="utf-8", newline="\n")
     expect("verify_debrief_back", {"action": "verify", "id": gone, **b, "evidence": None, "debrief": ["abcdefabcdef"]})
     third = expect("add_failing_check", {"action": "add", "text": "Fourth", "origin": {"parent": first},
                                          **{**base, "check": [sys.executable, "-c", "raise SystemExit(3)"]}})["id"]
@@ -1285,48 +1340,37 @@ def self_test(work: Path) -> int:
                     texts == sorted(["Parent"] + [f"Parallel {n}" for n in range(24)]),
                     "reply": {"codes": codes, "tasks": len(kept)}})
     results.append({"case": "no_lock_left", "passed": not tasks.lock.exists(), "reply": {}})
-    # A lock past its age is taken over only when its holder no longer runs, by one caller, and a call removes only
-    # its own lock.
+    # The lock is the operating system's: a file left by a call that stopped, or by a process that ended holding it,
+    # never blocks; a process that runs and holds it makes a call wait, then refuse as busy.
     probe = root / "context" / ".probe.lock"
-    probe.write_text(f"{os.getpid()} held", encoding="utf-8")
-    os.utime(probe, (time.time() - 120,) * 2)
-    try:
-        with locked(probe, wait=0.2, stale=30.0):
-            live_taken = True
-    except Refusal:
-        live_taken = False
-    ended = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    probe.write_text(f"{ended.stdout.strip()} held", encoding="utf-8")
-    os.utime(probe, (time.time() - 120,) * 2)
-    first, second = take_stale(probe, 30.0), take_stale(probe, 30.0)
+    probe.write_text("12345 held", encoding="utf-8")
     with locked(probe, wait=0.2):
-        probe.write_text("another call's lock", encoding="utf-8")   # taken over while this call held it
-    kept = probe.is_file() and probe.read_text(encoding="utf-8") == "another call's lock"
-    probe.unlink(missing_ok=True)
-    # Only the caller holding the takeover removes a stale lock, in place; a lock whose mark cannot be written goes.
-    probe.write_text(f"{ended.stdout.strip()} held", encoding="utf-8")
-    os.utime(probe, (time.time() - 120,) * 2)
-    with takeover(probe) as guard:
-        during = take_stale(probe, 30.0)
-        untouched = probe.read_text(encoding="utf-8") == f"{ended.stdout.strip()} held"
-    after = take_stale(probe, 30.0)
-    real_write = os.write
-    os.write = lambda handle, data: (_ for _ in ()).throw(OSError("the disk is full"))
+        left_taken = True
+    take = ("import msvcrt, os, sys; h = os.open(sys.argv[1], os.O_RDONLY | os.O_CREAT); "
+            "msvcrt.locking(h, msvcrt.LK_NBLCK, 1)" if os.name == "nt" else
+            "import fcntl, os, sys; h = os.open(sys.argv[1], os.O_RDONLY | os.O_CREAT); "
+            "fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)")
+    subprocess.run([sys.executable, "-c", take + "; os._exit(0)", str(probe)], check=True, creationflags=flags)
+    with locked(probe, wait=0.2):
+        ended_taken = True
+    holder = subprocess.Popen([sys.executable, "-c", take + "; print('held', flush=True); sys.stdin.read()",
+                               str(probe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, creationflags=flags)
     try:
-        with locked(probe, wait=0.2):
-            unwritten = "entered"
-    except Refusal:
-        unwritten = "refused"
+        ready = holder.stdout.readline().strip() == "held"
+        try:
+            with locked(probe, wait=0.3):
+                live_taken = True
+        except Refusal:
+            live_taken = False
     finally:
-        os.write = real_write
-    results.append({"case": "stale_lock_taken_only_under_the_takeover",
-                    "passed": guard and not during and untouched and after and unwritten == "refused"
-                    and not probe.exists(),
-                    "reply": {"guard": guard, "during": during, "after": after, "unwritten": unwritten}})
-    results.append({"case": "lock_taken_only_from_a_stopped_holder",
-                    "passed": not live_taken and first and not second and kept,
-                    "reply": {"live_taken": live_taken, "first": first, "second": second, "kept": kept}})
+        holder.stdin.close()
+        holder.wait()
+        holder.stdout.close()
+    with locked(probe, wait=0.2):   # the holder ended: the next call takes the lock and removes the file
+        pass
+    results.append({"case": "lock_held_only_by_a_running_holder",
+                    "passed": left_taken and ended_taken and ready and not live_taken and not probe.exists(),
+                    "reply": {"ready": ready, "live_taken": live_taken, "left": probe.exists()}})
     (root / "context" / "READY.json").write_text(json.dumps([{"id": "3a5598bd0505", "action": "Old item",
         "state": "verified", "links": ["docs/feature.md"], "depends_on": [], "checkpoint": "docs/feature.md"}]),
         encoding="utf-8")

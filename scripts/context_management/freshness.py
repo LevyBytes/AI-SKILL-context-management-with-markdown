@@ -215,7 +215,7 @@ def ignored_folders(root: Path) -> set:
     """The fixed skipped folder names and the plain folder lines of the root's .gitignore."""
     names = set(SKIPPED_FOLDERS)
     try:
-        lines = (root / ".gitignore").read_text(encoding="utf-8").splitlines()
+        lines = (root / ".gitignore").read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return names
     for line in lines:
@@ -472,7 +472,7 @@ def self_test(work: Path) -> int:
     # A repository inside a scanned folder keeps its own exclusions, and a linked source file is not read.
     programs = work / "nested" / "programs"
     (programs / "repo" / ".git").mkdir(parents=True)
-    (programs / "repo" / ".gitignore").write_text("generated/\n", encoding="utf-8")
+    (programs / "repo" / ".gitignore").write_bytes(b"# caf\xe9, a Latin-1 comment\ngenerated/\n")   # not UTF-8
     (programs / "repo" / "generated").mkdir()
     (programs / "repo" / "generated" / "stale.py").write_text("def gen_only():\n    pass\n", encoding="utf-8")
     (programs / "repo" / "src").mkdir()
