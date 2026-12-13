@@ -44,7 +44,7 @@ A new video's `<name>` comes from its title: the words before its first ` | `, s
 
 The channel folder is the slug of the channel's name. A channel name with no ASCII letters or digits stops the script; give `--channel-name`, lowercase ASCII words joined by `-`, and use the same value for each of that channel's videos.
 
-Keep anything later built from one video, such as frames, screenshots or notes, inside that video's folder.
+Keep anything later built from one video, such as frames, screenshots or notes, inside that video's folder, and text read from its picture with [the video text script](text-from-video.md) in a `text_from_video/` folder there.
 
 Each JSON file holds `video_id`, `video_url`, `title`, `channel`, `channel_id`, `source`, `is_generated`, `language`, `language_code`, `snippet_count` and `snippets`, a list of `text`, `start` and `duration` values in seconds. Cite an idea by the video's ID and the `start` time it comes from.
 

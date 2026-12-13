@@ -30,7 +30,7 @@ python context/scripts/definitions.py --schema
 - `create` takes no other field and writes `DEFINITIONS.md`, once.
 - `add` records one definition from the owner or from a skill's defaults file: `term`, the definition alone as `text`, `date`, `source`, `topic` and `subtopic`. A term that another entry already defines is refused with `duplicate_term`.
 - `update` takes `id` and `set`, which holds one or more of `term`, `subtopic` and `text`, and `source` together with `date`. Read the document first to get the definition's id. The other fields stay as recorded, and a new `subtopic` moves the definition to the deepest document of its topics. When the owner changes a definition, give the new wording as `text` and the message that changed it as `source`, with that message's `date`. The id stays, so whatever cites the definition keeps finding it.
-- `adopt` records a line added by hand, as [the features manual](features.md#by-hand) describes. Its `text` is the line after its leading dash and space: the term in bold, a colon and the definition, so the call gives no `term`.
+- `adopt` records a line added by hand, as [the features manual](features-hand-edits.md#by-hand) describes. Its `text` is the line after its leading dash and space: the term in bold, a colon and the definition, so the call gives no `term`.
 - `frontmatter` sets a document's description, named by `topic` and `subtopic`, or `topic: null` for `DEFINITIONS.md`, and rewrites the route to it with the same sentence.
 
 ```json
@@ -57,22 +57,31 @@ Definitions are added at the end in the order they arrive. Prose the owner keeps
 
 ## Breakouts
 
-No document reaches 100 lines: the script moves definitions into topic and subtopic documents, and refuses with `document_full` or `path_limit`, as [the features manual](features.md#breakouts) describes. A new route says `Open when the meaning of any <topic> <subtopic> term matters.`
+No document reaches 100 lines or passes 48,000 characters: the script moves definitions into topic and subtopic documents, and refuses with `document_full` or `path_limit`, as [the features manual](features.md#breakouts) describes. A new route says `Open when the meaning of any <topic> <subtopic> term matters.`
 
 ## Lint
 
-Hand edits follow [the features manual's rules](features.md#by-hand), without the `project` and `path` fields, and this lint checks them. Each document's count is `definitions`, and a definition changed by hand keeps its id.
+Hand edits follow [the features manual's rules](features-hand-edits.md#by-hand), without the `project` and `path` fields, and this lint checks them. Each document's count is `definitions`, and a definition changed by hand keeps its id.
 
 [`custom_lint_definitions.py`](../../scripts/context_management/custom_lint_definitions.py) checks every Markdown file in the docs folder whose frontmatter says `Document Type: "definitions"`, whatever the file is called, and leaves files of other types to their own lints. It reads the documents with the script's own parser and checks.
 
 - It reports `name` findings (a project name in a file name among them), `lines`, `path_limit`, `text`, `frontmatter` (a `path` field among them), `entry` (prose that does not read `**<term>**: <definition>` among them), `placement`, `subtopic` for a shared topic without a subtopic, `duplicate_id`, `duplicate_term` for a term defined twice in any letter case, `route` (a `## Projects` section among them) and `route_trigger` findings.
-- It also reports the `edited`, `count` and `unrecorded` findings that [the features manual](features.md#lint) describes.
+- It also reports the `edited`, `count` and `unrecorded` findings that [the features manual](features-hand-edits.md#lint) describes.
 - Each finding is one `FAILED` line, followed by a `SUMMARY`, and the lint exits with status 1 when it finds anything.
 
-`--verify-sources` also checks every source against what it cites, the session log or the defaults file, and reports a `source` finding for each one that does not match. When a log was rewritten after a definition cited it, so the cited line no longer holds what the source says, the copy of the same name in the project's session log copies folder, `work/codex_sessions`, may hold it instead. A call that adds or updates a definition still checks only the live log.
+`--verify-sources` also checks every source against what it cites, the session log or the defaults file, and reports a `source` finding for each one that does not match. When a log was rewritten after a definition cited it, so the cited line no longer holds what the source says, a copy in the project's session log copies folder, `work/codex_sessions`, may hold it instead: the one of the same name, or one started after a Codex history format change, `<log name without .jsonl>.format-<n>.jsonl`. A call that adds or updates a definition still checks only the live log.
 
 ```sh
 python context/scripts/custom_lint_definitions.py --project-root . --verify-sources
 ```
 
 Each script has `--self-test --work <approved folder>`, which builds its samples in a temporary folder there.
+
+## Related studies
+
+These studies informed this feature's development:
+
+- Junyu Guo, Yuchen Fang, Shangding Gu, Costas Spanos, James Demmel, and Javad Lavaei. 2026. When Context Changes: Understanding Update Failures in LLMs. *arXiv preprint* arXiv:2609.38866. [https://arxiv.org/abs/2609.38866](https://arxiv.org/abs/2609.38866). With an old value mentioned again near the question, models returned it 75.5% to 94.5% of the time, while a snapshot of the resolved state was answered correctly 40 of 40 times. Constructed dialogues and logs. This is why a term defined twice is refused, so one current definition is in view.
+- Thibaud Gloaguen, Niels Mündler-Sasahara, Mark Niklas Müller, Veselin Raychev, and Martin Vechev. 2026. Evaluating AGENTS.md: Are Repository-Level Context Files Helpful for Coding Agents? *arXiv preprint* arXiv:2602.11988. [https://arxiv.org/abs/2602.11988](https://arxiv.org/abs/2602.11988). Context files raised cost about 20% with no gain in success, and codebase overviews did not help. Python repositories, one run per task. This is why each definition is one short line that states the term's meaning.
+
+No study tests a glossary directly; these bear on keeping one current definition and keeping records specific.

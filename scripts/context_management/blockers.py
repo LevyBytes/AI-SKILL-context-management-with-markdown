@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import glob
 import hashlib
 import io
 import json
@@ -63,10 +64,10 @@ DOCUMENT_TYPE = "blockers"
 TYPE_FIELD = "Document Type"
 COUNT = "blockers"
 MAX_LINES = 99
+MAX_CHARS = 48000   # characters: a document that passes either limit breaks out by topic, so it can be read whole
 PATH_LIMIT = 259
 NAME_LIMIT = 255
 LOCK_WAIT = 10.0
-LOCK_STALE = 120.0
 EXCERPT_LIMIT = 200
 STATUSES = ("open", "solved", "deferred")
 PRIORITIES = ("low", "medium", "high", "critical")
@@ -81,7 +82,9 @@ ENTRY_TAIL = " --> "
 SECTIONS = ("## Projects", "## Topics", "## Entries")
 ROUTE = re.compile(r"^- \[(?P<label>[^\]]+)\]\((?P<target>[^)\s]+)\): (?P<trigger>.+)$")
 EM_DASH = chr(0x2014)
-ESCAPES = {"<": "\\u003c", ">": "\\u003e", EM_DASH: "\\u2014"}
+# < and > keep the comment closed; the line separators json.dumps leaves as they are keep the entry on one line.
+ESCAPES = {"<": "\\u003c", ">": "\\u003e", EM_DASH: "\\u2014", "\x85": "\\u0085", "\u2028": "\\u2028",
+           "\u2029": "\\u2029"}
 HASH = re.compile(r"[0-9a-f]{8}")
 HASH_HEAD = ENTRY_HEAD + '{"hash": "'
 MANUAL_EDIT = {"manual edit": {"time stamp": "research to discover"}}
@@ -210,11 +213,12 @@ def expand_text(value: str, field: str) -> Path:
     return Path(os.path.expanduser(text))
 
 
-def expand(value: Any, home: Path, field: str = "path") -> Path:
-    """A path value as an existing folder: variables expanded, relative paths read against home, links resolved."""
-    if not isinstance(value, str) or not value.strip() or "\n" in value:
-        raise Refusal("invalid_value", f"{field} must be a folder path on one line", field)
-    path = expand_text(value, field)
+def expand(value: Any, home: Path, field: str = "path", literal: bool = False) -> Path:
+    """A path value as an existing folder: variables expanded, relative paths read against home, links resolved.
+    literal reads a saved path, which holds the real folder's name, as written, with no variables."""
+    if not isinstance(value, str) or not value.strip() or "\n" in value or "\0" in value:
+        raise Refusal("invalid_value", f"{field} must be a folder path on one line, without NUL", field)
+    path = Path(value) if literal else expand_text(value, field)
     if not path.is_absolute():
         path = home / path
     real = Path(os.path.realpath(path))
@@ -424,7 +428,7 @@ def recorded_count(doc: Doc) -> int | None:
     for line in doc.lines[1:end] if end else []:
         if line.startswith(COUNT + ": "):
             value = line[len(COUNT) + 2:]
-            return int(value) if value.isdigit() else None
+            return int(value) if value.isascii() and value.isdigit() else None   # not "²", which int() refuses
     return None
 
 
@@ -474,6 +478,24 @@ def parse_entry(line: str, where: str) -> tuple[dict[str, Any], str]:
         raise Refusal("malformed_entry", f"{where} metadata must hold {', '.join(META_KEYS)} in that order",
                       fix="repair the line by hand; see the manual")
     return meta, text
+
+
+def entry_ids(doc: Doc) -> set[str]:
+    """The ids of a document's entries; a line that does not parse has none."""
+    ids = set()
+    for index in section_items(doc, "## Entries"):
+        if is_entry(doc.lines[index]):
+            with contextlib.suppress(Refusal):
+                ids.add(parse_entry(doc.lines[index], doc.name)[0]["id"])
+    return ids
+
+
+def swap_tier(before: set[str], after: set[str]) -> int:
+    """Where a document's swap goes in a write: 0 when it only gains entries, 1 when it both gains and loses or
+    neither, 2 when it only loses. A move's destination goes before its source, also when the destination passes
+    entries on to another document in the same call."""
+    gains, losses = bool(after - before), bool(before - after)
+    return 0 if gains and not losses else 2 if losses and not gains else 1
 
 
 def entries(doc: Doc) -> Iterator[tuple[int, dict[str, Any], str]]:
@@ -541,6 +563,13 @@ def home_words(home: Path) -> str:
     return " ".join(folder_nouns(home.name)) or home.name
 
 
+def new_file_mode() -> int:
+    """The mode a new file gets under the caller's umask, such as 0o600 under umask 077."""
+    umask = os.umask(0)
+    os.umask(umask)
+    return 0o666 & ~umask
+
+
 class Workspace:
     def __init__(self, home: Path, docs: Path) -> None:
         self.home, self.docs = home, docs
@@ -583,7 +612,7 @@ class Workspace:
             if not value:
                 raise Refusal("malformed_document", f"{path.name} has no path in its frontmatter",
                               fix="restore the path field by hand; see the manual")
-            real = expand(value, self.home, f"{path.name} path")
+            real = expand(value, self.home, f"{path.name} path", literal=True)
             found.append(Project(parsed[0], real, value, parsed[0].replace("_", " ")))
         return found
 
@@ -608,10 +637,16 @@ class Workspace:
         return tree
 
     def write(self) -> list[str]:
-        """Stage every changed document beside its target, then swap them all in, so a failure while staging leaves
-        every document as it was."""
+        """Stage every changed document beside its target, then swap them all in. No document is written past its
+        limit. A failure while staging leaves every document as it was, and a failed swap puts back the documents
+        already swapped, from their bytes as this call read them. A process stopped between two swaps can leave a
+        move with its entry in both documents, which the lint reports as duplicate_id."""
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         changed = [doc for doc in self.cache.values() if doc.changed]
+        for doc in changed:
+            if full(doc.lines):
+                raise Refusal("document_full", f"{doc.name} would pass its line or size limit, so this call writes "
+                              "nothing", fix="move entries out of it by hand, then send the call again")
         staged = []
         try:
             for doc in changed:
@@ -619,16 +654,41 @@ class Workspace:
                 if "\r" in text or EM_DASH in text:
                     raise Refusal("document_text", f"{doc.name} would hold a carriage return or an em dash",
                                   fix="repair the document by hand; see the manual")
-                temporary = doc.path.with_name(doc.path.name + ".writing")
-                temporary.write_bytes(text.encode("utf-8"))
-                staged.append((temporary, doc.path))
+                original = doc.path.read_bytes() if doc.path.exists() else None
+                before = entry_ids(Doc(doc.path, original.decode("utf-8").splitlines())) if original else set()
+                # A short name of its own, so a long document name never makes the temporary name too long.
+                handle, name = tempfile.mkstemp(prefix=".w", suffix=".tmp", dir=doc.path.parent)
+                staged.append((Path(name), doc.path, original, swap_tier(before, entry_ids(doc))))
+                with os.fdopen(handle, "wb") as out:
+                    out.write(text.encode("utf-8"))
+                    out.flush()
+                    os.fsync(out.fileno())
+                # An existing document keeps its mode; a new one gets the mode the caller's umask gives a new file.
+                os.chmod(name, doc.path.stat().st_mode & 0o7777 if original is not None else new_file_mode())
         except BaseException:
-            for temporary, _ in staged:
+            for temporary, *_ in staged:
                 with contextlib.suppress(OSError):
                     temporary.unlink()
             raise
-        for temporary, target in staged:
-            os.replace(temporary, target)
+        # The documents that gain entries go first, those that only lose them last (swap_tier): a process stopped
+        # during a move leaves the entry in both documents, which the lint reports as duplicate_id, never in neither.
+        staged.sort(key=lambda item: item[3])
+        swapped = []
+        try:
+            for temporary, target, original, _ in staged:
+                os.replace(temporary, target)
+                swapped.append((target, original))
+        except BaseException:
+            for temporary, *_ in staged:
+                with contextlib.suppress(OSError):
+                    temporary.unlink()
+            for target, original in reversed(swapped):
+                with contextlib.suppress(OSError):
+                    if original is None:
+                        target.unlink()
+                    else:
+                        target.write_bytes(original)
+            raise
         return [doc.name for doc in changed]
 
     def relative_path(self, path: Path) -> str:
@@ -697,11 +757,26 @@ def require(call: dict[str, Any], required: tuple[str, ...], optional: tuple[str
         raise Refusal("missing_field", f"missing field {missing[0]}", missing[0], f"give every one of {', '.join(required)}")
 
 
+def full(lines: list[str]) -> bool:
+    """Whether a document of these lines passes its line limit or its size limit as finish_document writes it: a copy
+    is finished, with its hash, last_modified and refreshed count, and measured. A document of exactly the limit fits."""
+    probe = Doc(Path(PROBE_NAME), list(lines))   # without frontmatter, finish_document adds it
+    finish_document(probe, PROBE_STAMP)
+    lines = probe.lines
+    return len(lines) > MAX_LINES or sum(len(line) + 1 for line in lines) > MAX_CHARS
+
+
+PROBE_NAME = "probe.md"                  # the copy full() finishes is never written
+PROBE_STAMP = "2000-01-01T00:00:00Z"     # the width of every last_modified finish_document writes
+
+
 def one_line(value: Any, field: str) -> str:
     if not isinstance(value, str) or not value.strip() or value != value.strip():
         raise Refusal("invalid_value", f"{field} must be nonempty text without surrounding spaces", field)
-    if "\n" in value or "\r" in value:
+    if len(f"x{value}x".splitlines()) > 1:   # every separator read_doc's line split would split at
         raise Refusal("invalid_value", f"{field} must be one line", field)
+    if "\0" in value:   # no file system holds it in a path, and realpath raises on it
+        raise Refusal("invalid_value", f"{field} must not hold a NUL character", field)
     if EM_DASH in value:
         raise Refusal("invalid_value", f"{field} has an em dash, which the project's text rules forbid", field,
                       "use a comma, colon, semicolon or parentheses instead")
@@ -770,7 +845,7 @@ def source_shape(value: Any, field: str = "source") -> str:
             or len(words) > EXCERPT_LIMIT:
         raise Refusal("invalid_value", f"{field}.words must be an exact excerpt of one line of the record, without "
                       f"surrounding spaces, of at most {EXCERPT_LIMIT} characters", f"{field}.words")
-    if not isinstance(value[place], str) or not value[place].strip() or "\n" in value[place]:
+    if not isinstance(value[place], str) or not value[place].strip() or "\n" in value[place] or "\0" in value[place]:
         what = "the session log's path" if place == "log" else "the defaults file's path"
         raise Refusal("invalid_value", f"{field}.{place} must be {what}", f"{field}.{place}")
     return "session" if place == "log" else "default"
@@ -818,7 +893,14 @@ def live_problems(meta: dict[str, Any], project: Path) -> list[str]:
     files = meta.get("codebase")
     if not isinstance(files, list) or not all(isinstance(item, str) for item in files):
         return []
-    return [problem for _, problem in missing_files(files, project)]
+    valid = []
+    for item in files:   # a path that fails its shape check is reported by meta_problems, never looked up
+        try:
+            codebase_shape([item])
+        except Refusal:
+            continue
+        valid.append(item)
+    return [problem for _, problem in missing_files(valid, project)]
 
 
 VALIDATORS: dict[str, Callable[[Any, str], Any]] = {
@@ -874,8 +956,10 @@ def opening(text: str, words: int = 6) -> str:
     return first[: runs[min(words, len(runs)) - 1].end()] if runs else ""
 
 
-def check_default(source: dict[str, Any]) -> dict[str, Any]:
-    path = expand_text(source["path"], "source.path")
+def check_default(source: dict[str, Any], by_hand: bool = False) -> dict[str, Any]:
+    """A skill default's citation, checked against the defaults file. A saved one (by_hand) holds when an update of the
+    skill moved the default: its words open exactly one line of the file, which it then cites."""
+    path = Path(source["path"]) if by_hand else expand_text(source["path"], "source.path")
     if not path.is_absolute():
         raise Refusal("invalid_value", "source.path must be an absolute path to the defaults file", "source.path")
     if not path.is_file():
@@ -883,6 +967,9 @@ def check_default(source: dict[str, Any]) -> dict[str, Any]:
                       "cite the skill's defaults file on disk")
     lines = path.read_text(encoding="utf-8").split("\n")
     line = source["line"]
+    if by_hand and (line > len(lines) or opening(lines[line - 1]) != source["words"]):
+        moved = [number for number, text in enumerate(lines, 1) if text.strip() and opening(text) == source["words"]]
+        line = moved[0] if len(moved) == 1 else line
     if line > len(lines) or not lines[line - 1].strip():
         raise Refusal("source_line", f"line {line} of {path.name} holds no default", "source.line",
                       "cite the line the default is written on")
@@ -901,7 +988,7 @@ def check_shared(source: Any, kind: str, by_hand: bool) -> dict[str, Any] | None
                           "given in a call", "source", "give the session record or the skill default it comes from")
         return json.loads(json.dumps(MANUAL_EDIT))
     if kind == "default":
-        return check_default(source)
+        return check_default(source, by_hand)
     return None
 
 
@@ -909,13 +996,21 @@ def check_shared(source: Any, kind: str, by_hand: bool) -> dict[str, Any] | None
 # text or an owner's message: its log, its line and an exact excerpt of its text, which finds the record again if the
 # line number ever changes.
 
-def log_path(value: str) -> Path:
-    path = expand_text(value, "source.log")
+def log_path(value: str, expand: bool = True) -> Path:
+    path = expand_text(value, "source.log") if expand else Path(value)
     if not path.is_absolute() or path.suffix.lower() != ".jsonl":
         raise Refusal("invalid_value", "source.log must be an absolute path to a .jsonl session log", "source.log")
-    if not path.is_file():
+    try:
+        present = path.is_file()
+    except OSError:   # a folder that cannot be searched hides the log as surely as its removal: its copies are tried
+        present = False
+    if not present:
         raise Refusal("source_missing", f"{value} does not exist", "source.log", "cite a session log on disk")
-    return Path(os.path.realpath(path))
+    real = Path(os.path.realpath(path))
+    if real.suffix.lower() != ".jsonl":   # the path saved is the real one, which the lint checks again on reading
+        raise Refusal("invalid_value", f"{value} leads to {real.name}, not a .jsonl session log", "source.log",
+                      "cite the session log itself")
+    return real
 
 
 def record_texts(record: Any) -> list[str]:
@@ -954,7 +1049,7 @@ def excerpt_lines(path: Path, words: str, limit: int = 3) -> list[int]:
     found = []
     with path.open("rb") as handle:
         for number, raw in enumerate(handle, 1):
-            if len(probe) >= 4 and probe not in raw:
+            if len(probe) >= 4 and probe not in raw and b"\\u" not in raw:   # an escape can hide the probe's characters
                 continue
             try:
                 record = json.loads(raw)
@@ -970,33 +1065,70 @@ def excerpt_lines(path: Path, words: str, limit: int = 3) -> list[int]:
 def check_source(source: Any, date: str, by_hand: bool = False, copies: Path | None = None) -> dict[str, Any]:
     """The source as it is recorded, once checked against what it cites; by_hand accepts a manual edit, for the lint.
     copies, for the lint, is the session log copies folder: when the live log no longer holds the cited record at its
-    line, because the log was rewritten after the source cited it, the copy of the same name there may hold it."""
+    line, because the log was rewritten after the source cited it, a copy there may hold it: the one of the same name, or
+    one started after a Codex history format change."""
     shared = check_shared(source, source_shape(source), by_hand)
     if shared is not None:
         return shared
     log, line, words = source["log"], source["line"], source["words"]
-    path = log_path(log)
+    # A saved citation holds the real path, read as written; a new one may use variables and ~, expanded once.
+    literal = Path(log) if by_hand and isinstance(log, str) else None
     try:
-        check_record(path, line, words, date)
-    except Refusal:
-        copy = log_copy(path, copies)
-        if copy is None or Path(os.path.realpath(copy)) == path or not copy_holds(copy, line, words, date):
+        path = log_path(log) if literal is None else log_path(str(literal), expand=False)
+    except Refusal as refusal:
+        # The live log is gone: a copy kept for the lint may still hold the record.
+        if refusal.error != "source_missing" or copies is None:
             raise
+        path = Path(os.path.realpath(literal if literal is not None else expand_text(log, "source.log")))
+        unreadable: list[str] = []
+        if any(copy_holds(copy, line, words, date, unreadable) for copy in log_copies(path, copies)):
+            return {"log": path.as_posix(), "line": line, "words": words}
+        raise unread(refusal, unreadable)
+    try:
+        try:
+            check_record(path, line, words, date)
+        except OSError as error:   # a live log that cannot be read: a copy may still hold the citation
+            raise Refusal("source_unreadable", f"{path.name} cannot be read ({error.strerror or error})", "source.log",
+                          "make the session log readable, then send the call again") from None
+    except Refusal as refusal:
+        unreadable = []
+        if not any(Path(os.path.realpath(copy)) != path and copy_holds(copy, line, words, date, unreadable)
+                   for copy in log_copies(path, copies)):
+            raise unread(refusal, unreadable)
     return {"log": path.as_posix(), "line": line, "words": words}
 
 
-def log_copy(path: Path, copies: Path | None) -> Path | None:
-    """The copy of a session log in the copies folder: the first file of the same name under it, or None."""
+def log_copies(path: Path, copies: Path | None) -> list[Path]:
+    """A session log's copies in the copies folder: the files of the same name under it, then the copies
+    session-log-copy.py starts after a Codex history format change, <stem>.format-<n><suffix>, by number."""
     if copies is None or not copies.is_dir():
-        return None
-    return next(iter(sorted(found for found in copies.rglob(path.name) if found.is_file())), None)
+        return []
+    same = sorted(found for found in copies.rglob(glob.escape(path.name)) if found.is_file())   # [ ] * ? as written
+    pattern = re.compile(re.escape(path.stem) + r"\.format-([2-9]|[1-9][0-9]+)" + re.escape(path.suffix))
+    later = []
+    for found in copies.rglob(f"{glob.escape(path.stem)}.format-*{glob.escape(path.suffix)}"):
+        match = pattern.fullmatch(found.name)
+        if match and found.is_file():
+            later.append((int(match.group(1)), str(found), found))
+    return same + [found for _, _, found in sorted(later)]
 
 
-def copy_holds(copy: Path, line: int, words: str, date: str) -> bool:
+def unread(refusal: Refusal, unreadable: list[str]) -> Refusal:
+    """The refusal, naming the session log copies that could not be read, when there were any."""
+    if unreadable:
+        refusal.message += "; copies that could not be read: " + ", ".join(unreadable)
+    return refusal
+
+
+def copy_holds(copy: Path, line: int, words: str, date: str, unreadable: list[str] | None = None) -> bool:
     """Whether a session log copy holds the cited record where the source says."""
     try:
         check_record(copy, line, words, date)
     except Refusal:
+        return False
+    except OSError as error:   # one copy that cannot be read never hides a later one that holds the citation
+        if unreadable is not None:
+            unreadable.append(f"{copy.name} ({error.strerror or error})")
         return False
     return True
 
@@ -1051,7 +1183,7 @@ def rebalance(workspace: Workspace, project: Project, tree: dict[str, Doc], star
     queue, created, moved = [start], [], 0
     while queue:
         doc = queue.pop(0)
-        if len(doc.lines) <= MAX_LINES:
+        if not full(doc.lines):
             continue
         chain = parse_name(doc.name)[1]
         depth = len(chain)
@@ -1061,7 +1193,7 @@ def rebalance(workspace: Workspace, project: Project, tree: dict[str, Doc], star
             if len(path) > depth and path[:depth] == chain:
                 groups.setdefault(path[depth], []).append(index)
         if not groups:
-            raise Refusal("document_full", f"{doc.name} would reach 100 lines and its entries go no deeper", "subtopic",
+            raise Refusal("document_full", f"{doc.name} would pass 100 lines or its size limit and its entries go no deeper", "subtopic",
                           "give this entry a deeper subtopic, or work out a new structure with the owner; see the manual")
         lines_by_group = {key: [doc.lines[index] for index in indexes] for key, indexes in groups.items()}
         for index in sorted((index for indexes in groups.values() for index in indexes), reverse=True):
@@ -1079,8 +1211,8 @@ def rebalance(workspace: Workspace, project: Project, tree: dict[str, Doc], star
             queue.append(child)
         drop_empty_section(doc, "## Entries")
         doc.changed = True
-        if len(doc.lines) > MAX_LINES:
-            raise Refusal("document_full", f"{doc.name} would still reach 100 lines with its topics broken out",
+        if full(doc.lines):
+            raise Refusal("document_full", f"{doc.name} would still pass 100 lines or its size limit with its topics broken out",
                           "topic", "work out a new structure with the owner; see the manual")
     return created, moved
 
@@ -1091,35 +1223,46 @@ def tool_documents(workspace: Workspace) -> list[Doc]:
     return [doc for name in names if parse_name(name) is not None and (doc := workspace.doc(name)) is not None]
 
 
+def record_doc(doc: Doc, recorded: str | None, today: str, report: dict[str, Any]) -> None:
+    """Record one document's hand edits in its lines: when the document had a hash, each entry whose hash no longer
+    matches takes the manual edit as its source and today as its date; every edited entry gets its hash again. The
+    report gets the ids recorded, the lines added by hand and the malformed lines."""
+    report["edited"], report["added"], report["malformed"] = [], [], []
+    for index in section_items(doc, "## Entries"):
+        line = doc.lines[index]
+        if not is_entry(line):
+            report["added"].append({"line": index + 1, "text": line[2:]})
+            continue
+        if not entry_edited(line):
+            continue
+        try:
+            meta, text = parse_entry(line, f"{doc.name} line {index + 1}")
+        except Refusal:
+            report["malformed"].append(index + 1)
+            continue
+        if recorded is not None:
+            meta["source"], meta["date"] = json.loads(json.dumps(MANUAL_EDIT)), today
+            report["edited"].append(meta["id"])
+        doc.lines[index] = entry_line(meta, text)
+
+
 def record_hand_edits(workspace: Workspace) -> list[dict[str, Any]]:
     """Record what was edited by hand since a script last wrote, before a call does anything else. In a document whose
     hash no longer matches, each entry whose hash no longer matches takes the manual edit as its source and the day it
     was found as its date; a line added by hand waits for an adopt call; and the report gives the count of entries the
     document recorded beside the count it holds. A document without a hash was last written before hashes: it gets its
-    hashes and count, and no edit is recorded."""
+    hashes and count, and no edit is recorded. A document whose hand edits would pass its limit once recorded refuses
+    the call, and nothing is written."""
     found, today = [], dt.date.today().isoformat()
     for doc in tool_documents(workspace):
         recorded = get_field(doc, "hash")
         if recorded is not None and recorded == doc_hash(doc.text):
             continue
-        report: dict[str, Any] = {"document": workspace.relative(doc), "count": [recorded_count(doc), entry_count(doc)],
-                                  "edited": [], "added": [], "malformed": []}
-        for index in section_items(doc, "## Entries"):
-            line = doc.lines[index]
-            if not is_entry(line):
-                report["added"].append({"line": index + 1, "text": line[2:]})
-                continue
-            if not entry_edited(line):
-                continue
-            try:
-                meta, text = parse_entry(line, f"{doc.name} line {index + 1}")
-            except Refusal:
-                report["malformed"].append(index + 1)
-                continue
-            if recorded is not None:
-                meta["source"], meta["date"] = json.loads(json.dumps(MANUAL_EDIT)), today
-                report["edited"].append(meta["id"])
-            doc.lines[index] = entry_line(meta, text)
+        report: dict[str, Any] = {"document": workspace.relative(doc), "count": [recorded_count(doc), entry_count(doc)]}
+        record_doc(doc, recorded, today, report)
+        if full(doc.lines):
+            raise Refusal("document_full", f"{doc.name} was edited by hand past its line or size limit, so this call "
+                          "writes nothing", fix="move entries out of it by hand, then send the call again")
         doc.changed = True
         if recorded is not None:
             found.append(report)
@@ -1138,7 +1281,8 @@ def do_adopt(workspace: Workspace, call: dict[str, Any]) -> dict[str, Any]:
     if "text" not in call:
         raise Refusal("missing_field", "missing field text", "text", "give the text of the line added by hand")
     text = one_line(call["text"], "text")
-    found = [(doc, index) for doc in tool_documents(workspace) for index in section_items(doc, "## Entries")
+    found = [(doc, index) for doc in workspace.tree(workspace.resolve(call.get("path"))).values()   # the call's project only
+             for index in section_items(doc, "## Entries")
              if doc.lines[index] == "- " + text]
     if len(found) != 1:
         raise Refusal("unknown_line", f"{len(found)} lines added by hand read '- {text}'", "text",
@@ -1199,6 +1343,9 @@ def do_create(workspace: Workspace, call: dict[str, Any]) -> dict[str, Any]:
                                                                            for item in given):
             raise Refusal("invalid_value", "nouns must be 1 to 3 words of letters and digits", "nouns")
         nouns = [item[0].upper() + item[1:] for item in given]
+        if KIND in nouns:   # the name's own separator: a document named with it could not be read back
+            raise Refusal("invalid_value", f"{KIND} is the document kind and cannot be a noun", "nouns",
+                          "choose other nouns")
         if "_".join(nouns).casefold() in taken:
             raise Refusal("name_taken", f"{'_'.join(nouns)} already names another project", "nouns", "choose other nouns")
     elif reason == "no_nouns":
@@ -1212,8 +1359,8 @@ def do_create(workspace: Workspace, call: dict[str, Any]) -> dict[str, Any]:
     doc = new_document(workspace, project, [])
     home_doc = workspace.doc(home_doc_name)
     append_item(home_doc, "## Projects", f"- [{project.words}]({doc.name}): {trigger(project, [])}")
-    if len(home_doc.lines) > MAX_LINES:
-        raise Refusal("document_full", f"{workspace.home_name()} would reach 100 lines with this project's route", "path",
+    if full(home_doc.lines):
+        raise Refusal("document_full", f"{workspace.home_name()} would pass 100 lines or its size limit with this project's route", "path",
                       "work out a new structure with the owner; see the manual")
     workspace.write()
     return {"ok": True, "action": "create", "document": workspace.relative(doc), "path": project.portable,
@@ -1251,6 +1398,7 @@ def add_entry(workspace: Workspace, project: Project, meta: dict[str, Any], text
     created, moved = rebalance(workspace, project, tree, target)
     doc, index, _, _ = find_entry(tree, meta["id"])
     workspace.write()
+    doc, index, _, _ = find_entry(tree, meta["id"])   # after the write: finishing a new document adds frontmatter lines
     return {"ok": True, "action": "add", "id": meta["id"], "path": project.portable, "document": workspace.relative(doc),
             "line": index + 1, "lines": len(doc.lines), "created": created, "moved": moved}
 
@@ -1316,6 +1464,9 @@ def do_update(workspace: Workspace, call: dict[str, Any]) -> dict[str, Any]:
     doc.changed = True
     if target is doc:
         doc.lines[index] = line
+        if full(doc.lines):   # longer text: break out, or refuse with nothing written
+            rebalance(workspace, project, tree, doc)
+            doc, index, _, _ = find_entry(tree, identifier)
     else:
         del doc.lines[index]
         drop_empty_section(doc, "## Entries")
@@ -1323,6 +1474,7 @@ def do_update(workspace: Workspace, call: dict[str, Any]) -> dict[str, Any]:
         rebalance(workspace, project, tree, target)
         doc, index, _, _ = find_entry(tree, identifier)
     workspace.write()
+    doc, index, _, _ = find_entry(tree, identifier)   # after the write: finishing a new document adds frontmatter lines
     return {"ok": True, "action": "update", "id": identifier, "document": workspace.relative(doc), "line": index + 1}
 
 
@@ -1358,6 +1510,10 @@ def do_frontmatter(workspace: Workspace, call: dict[str, Any]) -> dict[str, Any]
         parent.lines[routes[0]] = f"- [{match['label']}]({name}): {description}"
         parent.changed = True
     set_field(doc, "description", description)
+    for changed in (doc, parent):
+        if changed is not None and full(changed.lines):
+            raise Refusal("document_full", f"{changed.name} would pass 100 lines or its size limit with this "
+                          "description", "description", "shorten the description")
     workspace.write()
     return {"ok": True, "action": "frontmatter", "document": workspace.relative(doc),
             "route": parent.name if parent is not None else None}
@@ -1370,30 +1526,74 @@ SCHEMA["adopt"] = {"action": "adopt", **{key: value for key, value in SCHEMA["ad
                    "text": "the text of a line added by hand under ## Entries, without its leading '- '"}
 
 
-@contextlib.contextmanager
-def locked(docs: Path) -> Iterator[None]:
-    """One call at a time per docs folder, so Claude Code and Codex never write the same documents at once."""
-    lock = docs / f".{LABEL}.lock"
-    deadline = time.monotonic() + LOCK_WAIT
-    while True:
-        try:
-            handle = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except FileExistsError:
-            with contextlib.suppress(OSError):
-                if time.time() - lock.stat().st_mtime > LOCK_STALE:
-                    lock.unlink()
-                    continue
-            if time.monotonic() > deadline:
-                raise Refusal("busy", f"another call is writing these {LABEL} documents", fix="send the call again") from None
-            time.sleep(0.1)
+def hold_lock(handle: int) -> bool:
+    """Take the operating system's lock on an open file without waiting; True when this handle now holds it. The
+    system drops the lock when the process ends, so a call that stops never leaves it held."""
     try:
-        os.write(handle, str(os.getpid()).encode())
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def lock_named(handle: int, path: Path) -> bool:
+    """Whether the name still leads to the file this handle has open."""
+    try:
+        return os.path.samestat(os.fstat(handle), os.stat(path))
+    except OSError:
+        return False
+
+
+def release_lock(handle: int, lock: Path) -> None:
+    """Drop the lock and remove its name. POSIX removes the name while the lock is still held, so a caller that was
+    waiting on the old file finds the name gone and opens it again. Windows cannot remove a file another handle has
+    open, so it drops the lock first and leaves the name to the caller that has it open."""
+    if os.name == "nt":
+        import msvcrt
+        with contextlib.suppress(OSError):
+            os.lseek(handle, 0, os.SEEK_SET)
+            msvcrt.locking(handle, msvcrt.LK_UNLCK, 1)
         os.close(handle)
-        yield
-    finally:
         with contextlib.suppress(OSError):
             lock.unlink()
+    else:
+        with contextlib.suppress(OSError):
+            lock.unlink()
+        os.close(handle)
+
+
+@contextlib.contextmanager
+def locked(docs: Path) -> Iterator[None]:
+    """One call at a time per docs folder, so Claude Code and Codex never write the same documents at once. The lock
+    on .<label>.lock is the operating system's, held for the whole call; the file exists only while a call holds or
+    waits for it."""
+    lock = docs / f".{LABEL}.lock"
+    deadline = time.monotonic() + LOCK_WAIT
+    problem = None
+    while True:
+        try:
+            handle = os.open(lock, os.O_RDONLY | os.O_CREAT, 0o666)
+        except OSError as error:   # on Windows, also a name being removed, until it is gone
+            problem, handle = error, None
+        if handle is not None:
+            if hold_lock(handle) and lock_named(handle, lock):
+                break
+            os.close(handle)   # held by another call, or removed by its holder: open the name again
+        if time.monotonic() > deadline:
+            if handle is None and problem is not None:
+                raise Refusal("busy", f"the lock {lock.name} cannot be opened ({problem.strerror or problem})",
+                              fix="make the documents' folder writable, then send the call again") from None
+            raise Refusal("busy", f"another call is writing these {LABEL} documents", fix="send the call again") from None
+        time.sleep(0.05)
+    try:
+        yield
+    finally:
+        release_lock(handle, lock)
 
 
 def run(call: Any, home: Path, docs: Path) -> dict[str, Any]:
@@ -1560,7 +1760,24 @@ def self_test(work: Path) -> int:
             ledger = base / "the-of"
             ledger.mkdir()
             refused(call(action="create", path=str(ledger)), "no_nouns")
+            # The document kind is never a project noun: a name made with it could not be read back.
+            refused(call(action="create", path=str(ledger), nouns=[KIND]), "invalid_value")
             checks.assertTrue(call(action="create", path=str(ledger), nouns=["Ledger"])["ok"])
+            # A project reached through a link is saved by its real folder's name, read back as written: a $ in it is
+            # no variable, and later calls, which read every project's path, still work.
+            dollar_real = base / "real$nosuchvariable"
+            dollar_real.mkdir()
+            (dollar_real / "a.py").write_text("A = 1\n", encoding="utf-8")
+            dollar_link = base / "dollar-link"
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(dollar_real), str(dollar_link))
+            else:
+                dollar_link.symlink_to(dollar_real, target_is_directory=True)
+            dollar_reply = call(action="create", path=str(dollar_link))
+            checks.assertTrue(dollar_reply["ok"], dollar_reply)
+            checks.assertTrue(dollar_reply["path"].endswith("real$nosuchvariable"), dollar_reply)
+            refused(call(action="create", path=str(ledger), nouns=["Ledger"]), "exists")
             results.append("create, project roots and names")
 
             first = entry(str(inventory / "scripts" / "deep"), 10, "store", ["keys"], ["src/store.py", "tests/test_store.py"])
@@ -1591,6 +1808,7 @@ def self_test(work: Path) -> int:
                                   ({"codebase": ["src/store.py", "src/store.py"]}, "invalid_value"),
                                   ({"codebase": ["src/missing.py"]}, "codebase_missing"),
                                   ({"codebase": ["src"]}, "codebase_missing"),
+                                  ({"codebase": ["src/nul\u0000.py"]}, "invalid_value"),
                                   ({"source": {**bad["source"], "words": "E43"}}, "source_words"),
                                   ({"source": {**bad["source"], "words": "x" * (EXCERPT_LIMIT + 1)}}, "invalid_value"),
                                   ({"source": {**bad["source"], "words": " error E42"}}, "invalid_value"),
@@ -1605,6 +1823,9 @@ def self_test(work: Path) -> int:
             moved = run({**bad, "source": {**bad["source"], "line": 7}}, home, docs)
             refused(moved, "source_words")
             checks.assertTrue(moved["fix"].startswith("the excerpt is at line 2;"), moved)
+            # A hand-edited related path with a NUL is skipped by the live check, which still reports the others.
+            checks.assertEqual(live_problems({"codebase": ["src/nul\u0000.py", "src/gone.py"]}, base),
+                               ["src/gone.py is not a file in the project folder"])
             missing = dict(bad)
             del missing["codebase"]
             refused(run(missing, home, docs), "missing_field")
@@ -1643,6 +1864,7 @@ def self_test(work: Path) -> int:
             for n in range(10, 100):
                 reply = entry(str(ledger), n, ["alpha", "beta", "gamma"][n % 3], ["one"])
                 checks.assertTrue(reply["ok"], reply)
+                checks.assertIn(f'"id": "{reply["id"]}"', (docs / Path(reply["document"]).name).read_text(encoding="utf-8").split("\n")[reply["line"] - 1], reply)   # the line after finishing
             checks.assertEqual(sorted(path.name for path in docs.glob("Ledger_BLOCKERS*.md")),
                                ["Ledger_BLOCKERS.md", "Ledger_BLOCKERS_alpha.md", "Ledger_BLOCKERS_beta.md",
                                 "Ledger_BLOCKERS_gamma.md"])
@@ -1655,6 +1877,7 @@ def self_test(work: Path) -> int:
             for n in range(100, 400):
                 reply = entry(str(other), n, "core", [f"s{n % 4}"] + (["deep"] if n % 2 else []))
                 checks.assertTrue(reply["ok"], reply)
+                checks.assertIn(f'"id": "{reply["id"]}"', (docs / Path(reply["document"]).name).read_text(encoding="utf-8").split("\n")[reply["line"] - 1], reply)   # the line after finishing
             release_docs = sorted(path.name for path in docs.glob("Release_BLOCKERS*.md"))
             checks.assertIn("Release_BLOCKERS_core.md", release_docs)
             checks.assertIn("Release_BLOCKERS_core_s0.md", release_docs)
@@ -1662,6 +1885,149 @@ def self_test(work: Path) -> int:
                 checks.assertLessEqual(len(path.read_text(encoding="utf-8").splitlines()), MAX_LINES, path.name)
                 checks.assertNotIn(b"\r", path.read_bytes())
             results.append("breakout in two steps")
+            # A write that fails while swapping documents in puts back the ones it swapped: the tree stays as it was.
+            names = sorted(path.name for path in docs.glob("*.md"))[:2]
+            before = {name: (docs / name).read_bytes() for name in names}
+            failing = Workspace(home, docs)
+            for name in names:
+                failing.doc(name).changed = True
+            real_replace, swaps = os.replace, []
+
+            def second_swap_fails(source, target):   # only swaps of a staged text in; putting back still works
+                if Path(source).name.startswith(".w") and swaps:
+                    raise OSError("the disk is full")
+                real_replace(source, target)
+                if Path(source).name.startswith(".w"):
+                    swaps.append(target)
+            os.replace = second_swap_fails
+            try:
+                failing.write()
+                checks.fail("a failed swap was reported as written")
+            except OSError:
+                pass
+            finally:
+                os.replace = real_replace
+            checks.assertEqual({name: (docs / name).read_bytes() for name in names}, before)
+            checks.assertEqual(sorted(path.name for path in docs.glob(".[wb]*.tmp")), [])
+            results.append("a failed swap puts back what it swapped")
+            # A move swaps in the document that gains the entry first, so a stop between the two swaps leaves the
+            # entry in both documents, never in neither.
+            moving = Workspace(home, docs)
+            source = next(doc for doc in tool_documents(moving)
+                          if any(is_entry(doc.lines[i]) for i in section_items(doc, "## Entries")))
+            gaining = next(doc for doc in tool_documents(moving) if doc.name > source.name)   # swapped later by name
+            moved_line = source.lines.pop(next(i for i in section_items(source, "## Entries") if is_entry(source.lines[i])))
+            append_item(gaining, "## Entries", moved_line)
+            source.changed = gaining.changed = True
+            order = []
+
+            def first_swap_stops(source_path, target):
+                order.append(Path(target).name)
+                raise OSError("stopped")
+            os.replace = first_swap_stops
+            try:
+                with checks.assertRaises(OSError):
+                    moving.write()
+            finally:
+                os.replace = real_replace
+            checks.assertEqual(order, [gaining.name])
+            # A destination that passes more entries on than it gained, as a move followed by a breakout does, still
+            # goes before the source: tiers order by the entries moved, not by net counts.
+            chain = [("source", {"a"}, set()), ("middle", {"b", "c"}, {"a"}), ("end", set(), {"b", "c"})]
+            checks.assertEqual([name for name, *_ in sorted(chain, key=lambda item: swap_tier(item[1], item[2]))],
+                               ["end", "middle", "source"])
+            checks.assertEqual(sorted(path.name for path in docs.glob(".w*.tmp")), [])
+            results.append("a move swaps in the document that gains the entry first")
+            # The temporary name is short whatever the document's, and a new document honors the caller's umask.
+            created = []
+            real_mkstemp = tempfile.mkstemp
+
+            def recording_mkstemp(*args, **kwargs):
+                handle, made = real_mkstemp(*args, **kwargs)
+                created.append(Path(made).name)
+                return handle, made
+            tempfile.mkstemp = recording_mkstemp
+            try:
+                failing = Workspace(home, docs)
+                failing.doc(names[0]).changed = True
+                failing.write()
+            finally:
+                tempfile.mkstemp = real_mkstemp
+            checks.assertTrue(created and all(len(made) < 24 and names[0] not in made for made in created), created)
+            if os.name != "nt":
+                saved_umask = os.umask(0o077)
+                try:
+                    checks.assertEqual(new_file_mode(), 0o600)
+                finally:
+                    os.umask(saved_umask)
+            results.append("short temporary names and the umask's mode")
+            # The lock is the operating system's: a file left by a call that stopped, or by a process that ended while
+            # it held the lock, never blocks the next call, and a call leaves no lock file behind.
+            held = docs / f".{LABEL}.lock"
+            held.write_bytes(b"12345 left by a call that stopped")
+            with locked(docs):
+                pass
+            checks.assertFalse(held.exists())
+            import subprocess
+            import threading
+            take = ("import msvcrt, os, sys; h = os.open(sys.argv[1], os.O_RDONLY | os.O_CREAT); "
+                    "msvcrt.locking(h, msvcrt.LK_NBLCK, 1)" if os.name == "nt" else
+                    "import fcntl, os, sys; h = os.open(sys.argv[1], os.O_RDONLY | os.O_CREAT); "
+                    "fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)")
+            hidden = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.run([sys.executable, "-c", take + "; os._exit(0)", str(held)], check=True, creationflags=hidden)
+            with locked(docs):
+                pass
+            checks.assertFalse(held.exists())
+            # Held by a process that runs, the lock makes a call wait, then refuse as busy, and stays with its holder.
+            holder = subprocess.Popen([sys.executable, "-c", take + "; print('held', flush=True); sys.stdin.read()",
+                                       str(held)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                      creationflags=hidden)
+            try:
+                checks.assertEqual(holder.stdout.readline().strip(), "held")
+                saved_wait, LOCK_WAIT = LOCK_WAIT, 0.3
+                try:
+                    with checks.assertRaises(Refusal):
+                        with locked(docs):
+                            pass
+                finally:
+                    LOCK_WAIT = saved_wait
+                checks.assertTrue(held.exists())
+            finally:
+                holder.stdin.close()
+                holder.wait()
+                holder.stdout.close()
+            with locked(docs):
+                pass
+            # Callers that arrive together run one at a time, each with its own handle, and leave no lock file.
+            inside, overlaps, entered = [], [], []
+
+            def enter() -> None:
+                for _ in range(15):
+                    with locked(docs):
+                        inside.append(1)
+                        entered.append(1)
+                        if len(inside) > 1:
+                            overlaps.append(len(inside))
+                        time.sleep(0.002)
+                        inside.pop()
+            workers = [threading.Thread(target=enter) for _ in range(4)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join()
+            checks.assertEqual((overlaps, len(entered)), ([], 60))   # every worker finished all 15 of its calls
+            checks.assertFalse(held.exists())
+            results.append("an operating-system lock: never stale, one holder at a time, no file left")
+            # The path saved for a log is its real one, so a .jsonl name leading to another file is refused.
+            real_realpath = os.path.realpath
+            os.path.realpath = lambda value, *args, **kwargs: str(Path(str(value)).with_suffix(".txt"))
+            try:
+                with checks.assertRaises(Refusal):
+                    log_path(str(log))
+            finally:
+                os.path.realpath = real_realpath
+            results.append("own lock only, and real log paths")
 
             MAX_LINES = 30
             full = None
@@ -1675,7 +2041,29 @@ def self_test(work: Path) -> int:
             checks.assertIn("Open when working on flat and an agent finds any structural",
                             (docs / "BLOCKERS.md").read_text(encoding="utf-8"))
             MAX_LINES = saved[0]
+            # A document without frontmatter is measured as written, frontmatter added.
+            checks.assertTrue(globals()["full"](["# Title"] * (MAX_LINES - 2)))   # `full` here is a reply
+            checks.assertFalse(globals()["full"](["# Title"] * 10))
             results.append("full document refusal")
+
+            # The size limit counts characters, so a document of long lines is full well under the line limit.
+            long_line, over_limit = "x" * 999, globals()["full"]   # this test has a local named full
+            checks.assertFalse(over_limit([long_line] * (MAX_CHARS // 1000 - 1)))   # room for the frontmatter
+            checks.assertTrue(over_limit([long_line] * (MAX_CHARS // 1000 + 1)))
+            checks.assertLess(MAX_CHARS // 1000 + 1, MAX_LINES)
+            # The size is measured as the document is written: a finished document of exactly MAX_CHARS fits, and one
+            # more character does not, with the hash, last_modified and count finish_document adds counted at their width.
+            head = ["---", 'description: "Open when testing sizes."', "---", "", "# Sizes", ""]
+
+            def finished_size(lines):
+                probe = Doc(Path(PROBE_NAME), list(lines))
+                finish_document(probe, PROBE_STAMP)
+                return sum(len(line) + 1 for line in probe.lines)
+            filler = MAX_CHARS - finished_size(head + [""])
+            checks.assertEqual(finished_size(head + ["y" * filler]), MAX_CHARS)
+            checks.assertFalse(over_limit(head + ["y" * filler]))
+            checks.assertTrue(over_limit(head + ["y" * (filler + 1)]))
+            results.append("full by size under the line limit")
 
             identifier = first["id"]
             updated = call(action="update", path=str(inventory), id=identifier,
@@ -1711,12 +2099,15 @@ def self_test(work: Path) -> int:
             MAX_LINES = 20
             refused(entry(str(ledger), 399, "alpha", ["longword"]), "path_limit")
             MAX_LINES, PATH_LIMIT = saved[0], saved[1]
+            for literal in (True, False):   # NUL names no file: refused, never an error from the file system
+                with checks.assertRaises(Refusal) as nul:
+                    expand("missing\0name", base, literal=literal)
+                checks.assertEqual(nul.exception.error, "invalid_value")
             results.append("path limit")
 
             LOCK_WAIT = 0.3
-            (docs / f".{LABEL}.lock").write_text("1", encoding="utf-8")
-            refused(entry(str(inventory), 12, "store", ["keys"]), "busy")
-            (docs / f".{LABEL}.lock").unlink()
+            with locked(docs):   # another call holds the lock
+                refused(entry(str(inventory), 12, "store", ["keys"]), "busy")
             checks.assertTrue(entry(str(inventory), 12, "store", ["keys"])["ok"])
             saved_update = ACTIONS["update"]
             ACTIONS["update"] = lambda workspace, call: 1 / 0
@@ -1756,6 +2147,24 @@ def self_test(work: Path) -> int:
 
             rewrite(" --> An entry to edit by hand.", " --> An entry edited by hand.")
             checks.assertEqual(codes(), ["edited", "edited"])
+            # Recording the edit would pass the size limit: the call is refused and writes nothing; a finished
+            # document of exactly the limit is written.
+            as_found = hand_doc.read_bytes()
+            touch()
+            finished = sum(len(line) + 1 for line in read_doc(hand_doc).lines)
+            hand_doc.write_bytes(as_found)
+            saved_chars = globals()["MAX_CHARS"]
+            try:
+                globals()["MAX_CHARS"] = finished - 1
+                over = touch()
+                checks.assertEqual((over.get("error"), hand_doc.read_bytes()), ("document_full", as_found), over)
+                checks.assertIn(hand_doc.name, over["message"])
+                globals()["MAX_CHARS"] = finished
+                checks.assertEqual(touch()["hand_edits"][0]["edited"], [hand["id"]])
+                checks.assertNotEqual(hand_doc.read_bytes(), as_found)
+            finally:
+                globals()["MAX_CHARS"] = saved_chars
+            hand_doc.write_bytes(as_found)
             noted = touch()
             refused(noted, "missing_field")
             checks.assertEqual(noted["hand_edits"], [{"document": hand["document"], "count": [held, held],
@@ -1815,6 +2224,21 @@ def self_test(work: Path) -> int:
             refused(run({**bad, "source": {"manual edit": {"time stamp": "2026-11-28T12:00:00Z"}}, "text": "A manual entry."},
                         home, docs), "invalid_value")
             checks.assertEqual(check_source(MANUAL_EDIT, day, by_hand=True), MANUAL_EDIT)
+            # An update of the skill that moves a cited default keeps a saved citation, whose words open one line.
+            default_lines = defaults.read_text(encoding="utf-8").split("\n")
+            moved_defaults = base / "moved-defaults.md"
+            moved_defaults.write_text("\n".join(default_lines[:default["line"] - 1] + ["- A rule added above."]
+                                                + default_lines[default["line"] - 1:]), encoding="utf-8", newline="\n")
+            moved_cite = {**default, "path": Path(os.path.realpath(moved_defaults)).as_posix()}
+            checks.assertEqual(check_source(moved_cite, day, by_hand=True)["line"], default["line"] + 1)
+            with checks.assertRaises(Refusal) as caught:
+                check_source(moved_cite, day)   # a new call names the line
+            checks.assertEqual(caught.exception.error, "source_words")
+            with moved_defaults.open("a", encoding="utf-8", newline="\n") as handle:
+                handle.write("\n" + default_lines[default["line"] - 1] + "\n")
+            with checks.assertRaises(Refusal) as caught:
+                check_source(moved_cite, day, by_hand=True)   # words that open two lines name no one default
+            checks.assertEqual(caught.exception.error, "source_words")
             moved = base / "moved.jsonl"
             cited = {"log": moved.as_posix(), "line": 2, "words": "error E42 in store.py"}
             copies = base / "log_copies"
@@ -1828,10 +2252,98 @@ def self_test(work: Path) -> int:
                     check_source(cited, day, by_hand=True, copies=where)
                 checks.assertEqual(caught.exception.error, "source_words")
             checks.assertEqual(check_source(cited, day, by_hand=True, copies=copies)["line"], 2)
+            # A live log that cannot be read is no stop: its copy still verifies the citation, and without copies the
+            # refusal names the log.
+            real_check = check_record
+
+            def unreadable_live(path: Path, *args: Any) -> None:
+                if os.path.realpath(path) == os.path.realpath(moved):
+                    raise PermissionError(13, "Permission denied")
+                real_check(path, *args)
+            globals()["check_record"] = unreadable_live
+            try:
+                checks.assertEqual(check_source(cited, day, by_hand=True, copies=copies)["line"], 2)
+                with checks.assertRaises(Refusal) as caught:
+                    check_source(cited, day, by_hand=True)
+                checks.assertEqual(caught.exception.error, "source_unreadable")
+            finally:
+                globals()["check_record"] = real_check
+            # A live log whose folder cannot be searched counts as not on disk: its copy is still tried.
+            real_is_file = Path.is_file
+
+            def unsearchable(self: Path, *args: Any, **kwargs: Any) -> bool:
+                if os.path.realpath(self) == os.path.realpath(moved):
+                    raise PermissionError(13, "Permission denied")
+                return real_is_file(self, *args, **kwargs)
+            Path.is_file = unsearchable
+            try:
+                checks.assertEqual(check_source(cited, day, by_hand=True, copies=copies)["line"], 2)
+                with checks.assertRaises(Refusal) as caught:
+                    check_source(cited, day, by_hand=True)
+                checks.assertEqual(caught.exception.error, "source_missing")
+            finally:
+                Path.is_file = real_is_file
             (copies / "claude" / moved.name).write_bytes(moved.read_bytes())
             with checks.assertRaises(Refusal) as caught:
                 check_source(cited, day, by_hand=True, copies=copies)
             checks.assertEqual(caught.exception.error, "source_words")
+            (copies / "claude" / f"{moved.stem}.format-02.jsonl").write_bytes(log.read_bytes())  # not a name the copier gives
+            with checks.assertRaises(Refusal) as caught:
+                check_source(cited, day, by_hand=True, copies=copies)
+            checks.assertEqual(caught.exception.error, "source_words")
+            (copies / "claude" / moved.name).write_bytes(log.read_bytes())
+            # The live log gone, a copy still verifies the citation for the lint; without copies it is missing.
+            moved.unlink()
+            checks.assertEqual(check_source(cited, day, by_hand=True, copies=copies)["line"], 2)
+            with checks.assertRaises(Refusal) as caught:
+                check_source(cited, day, by_hand=True)
+            checks.assertEqual(caught.exception.error, "source_missing")
+            # A saved path is read as written: a $ in a file name is no variable.
+            dollar = base / "run$nosuchvariable.jsonl"
+            dollar.write_bytes(log.read_bytes())
+            checks.assertEqual(check_source({**cited, "log": dollar.as_posix()}, day, by_hand=True)["line"], 2)
+            # It is read as written once the live log is gone too, so its copy is found.
+            (copies / "claude" / dollar.name).write_bytes(dollar.read_bytes())
+            dollar.unlink()
+            checks.assertEqual(check_source({**cited, "log": dollar.as_posix()}, day, by_hand=True, copies=copies)["line"], 2)
+            # A log name with brackets finds its copies: the name is matched as written, not as a pattern.
+            bracket_copies = base / "bracket_copies"
+            (bracket_copies / "claude").mkdir(parents=True)
+            opening = json.dumps({"type": "session_meta", "payload": {"id": "run", "timestamp": "2026-12-12T00:00:00Z"}})
+            for name in ("run[1].jsonl", "run[1].format-2.jsonl", "run1.jsonl"):
+                (bracket_copies / "claude" / name).write_bytes(opening.encode("utf-8") + b"\n")   # one session's copies
+            checks.assertEqual([found.name for found in log_copies(base / "run[1].jsonl", bracket_copies)],
+                               ["run[1].jsonl", "run[1].format-2.jsonl"])
+            # A copy that cannot be read is skipped for a later one that holds the record, and named when none does.
+            unreadable_copy, real_record_at = copies / "claude" / dollar.name, record_at
+
+            def failing_record_at(path: Path, line: int) -> dict[str, Any] | None:
+                if Path(path) == unreadable_copy:
+                    raise PermissionError(13, "Permission denied")
+                return real_record_at(path, line)
+            globals()["record_at"] = failing_record_at
+            try:
+                later_copy = copies / "later" / dollar.name   # a second copy of the same name, in another folder
+                later_copy.parent.mkdir(exist_ok=True)
+                later_copy.write_bytes(unreadable_copy.read_bytes())
+                checks.assertEqual(check_source({**cited, "log": dollar.as_posix()}, day, by_hand=True, copies=copies)["line"], 2)
+                later_copy.unlink()
+                with checks.assertRaises(Refusal) as caught:
+                    check_source({**cited, "log": dollar.as_posix()}, day, by_hand=True, copies=copies)
+                checks.assertIn(f"copies that could not be read: {dollar.name} (Permission denied)", caught.exception.message)
+            finally:
+                globals()["record_at"] = real_record_at
+            # A moved record whose serializer escaped the excerpt's letters is still found by the relocation search.
+            lines = log.read_bytes().split(b"\n")
+            checks.assertIn(b"error E42", lines[1])
+            escaped = base / "escaped.jsonl"
+            escaped.write_bytes(b"\n".join([lines[0], inserted, lines[1].replace(b"error E42", b"\\u0065rror E42"), *lines[2:]]))
+            checks.assertEqual(excerpt_lines(escaped, cited["words"]), [3])
+            # Line separators in metadata are escaped, so an entry stays on one line; a count int() refuses is no count.
+            one = entry_line({"id": "0" * 12, "words": "first\u2028second\u2029third\x85fourth"}, "A prose line.")
+            checks.assertEqual(len(one.splitlines()), 1)
+            checks.assertIn("\\u2028", one)
+            checks.assertIsNone(recorded_count(Doc(Path("count.md"), ["---", f"{COUNT}: \u00b2", "---"])))
             results.append("hashes, hand edits, adopt and skill defaults")
 
             with contextlib.redirect_stdout(io.StringIO()) as output:

@@ -16,7 +16,7 @@ The manifest templates name the context folder `context`, in `context.docs_folde
 
 A project folder's name can start with text the owner puts on every project, such as `Kaizen_` in `Kaizen_Planner`. Pass it to setup as `--name-prefix`, which puts it in front of the project folder's name and records it in `project.name_prefix`, as [Initialization](initialization.md#a-prefix-on-the-project-folder) describes. The templates leave it empty.
 
-The prefix applies to the project folder only. The main documents keep their own names: `FEATURES.md` and its `FEATURES_<topic>.md` breakouts, `<Noun1>_<Noun2>_<Noun3>_FEATURES.md` with its own breakouts for each other repository, the same pattern for blockers, gotchas and vulnerabilities, and `DEFINITIONS.md` and `UNIVERSAL.md` with their `DEFINITIONS_<topic>.md` and `UNIVERSAL_<topic>.md` breakouts and no project name, as [Context management](context-management.md#main-documents) describes.
+The prefix applies to the project folder only. The main documents keep their own names: `FEATURES.md` and its `FEATURES_<topic>.md` breakouts, `<Noun1>_<Noun2>_<Noun3>_FEATURES.md` with its own breakouts for each other repository, the same pattern for blockers, gotchas, debrief entries and vulnerabilities, and `DEFINITIONS.md` and `UNIVERSAL.md` with their `DEFINITIONS_<topic>.md` and `UNIVERSAL_<topic>.md` breakouts and no project name, as [Context management](context-management.md#main-documents) describes.
 
 ## Single-root and split-root projects
 

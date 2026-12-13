@@ -14,7 +14,9 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-_spec = importlib.util.spec_from_file_location("tool_map", HERE / "tool_map.py")
+# tool_map.py sits one folder up in the skill and beside this lint in a project's flat copy of the tools.
+_spec = importlib.util.spec_from_file_location("tool_map", next(
+    (folder / "tool_map.py" for folder in (HERE, HERE.parent) if (folder / "tool_map.py").is_file()), HERE / "tool_map.py"))
 tool_map = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(tool_map)
 

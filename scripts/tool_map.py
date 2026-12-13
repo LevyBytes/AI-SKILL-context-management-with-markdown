@@ -177,6 +177,12 @@ def scalar(text: str) -> str:
     return text if PLAIN.match(text) else json.dumps(text, ensure_ascii=False)
 
 
+def shell_word(text: str) -> str:
+    """A path as one command-line word that bash, PowerShell and cmd read the same: as it is when plain, else in
+    double quotes."""
+    return text if PLAIN.match(text) else f'"{text}"'
+
+
 def build(items: list[tuple[Path, str]], in_skill: bool) -> tuple[str, list[str]]:
     """Build the map from (script to read, path shown in the map) pairs; return the YAML text and the problems."""
     problems: list[str] = []
@@ -227,11 +233,26 @@ def folder_items(root: Path, scripts: Path) -> list[tuple[Path, str]]:
     return [(path, path.relative_to(root).as_posix()) for path in tool_files(scripts)]
 
 
+def child_header(text: str) -> str:
+    """A child map's text: rerunning tool_map.py writes the main map, which writes this file too."""
+    return text.replace("--out <this file>", "--out <the main map, which lists this file under maps:>", 1)
+
+
+def declared_lint(path: Path) -> str | None:
+    """The lint a tool's TOOL_MAP names, or None when it names none or cannot be read; build() reports why."""
+    try:
+        lint = (declaration(path)[0] or {}).get("lint")
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return None
+    return lint if isinstance(lint, str) else None
+
+
 def build_maps(root: Path, items: list[tuple[Path, str]], scripts_rel: str, map_path: Path, in_skill: bool) -> tuple[dict[Path, str], list[str]]:
     """Split the map by context: the tools directly in the tool folder go in the map itself, and each subfolder's tools in
     <map folder>/<map stem>/<subfolder>.yaml, which the map lists under maps:, so no file grows past a reference's line limit.
-    A subfolder whose map would pass LINE_LIMIT lines keeps its custom_lint_ scripts in <subfolder>_lints.yaml beside it.
-    In a skill the main map is a reference too, so it is reported when it passes LINE_LIMIT lines; a project's map,
+    A subfolder whose map would pass LINE_LIMIT lines keeps its custom_lint_ scripts in <subfolder>_lints.yaml beside it,
+    and when the rest would still pass it, the tools whose TOOL_MAP names one of those lints, the tools that keep a
+    record of their own, go in <subfolder>_records.yaml. In a skill the main map is a reference too, so it is reported when it passes LINE_LIMIT lines; a project's map,
     whose copied tools share one folder, is not held to it."""
     prefix = scripts_rel.rstrip("/") + "/"
     groups: dict[str, list[tuple[Path, str]]] = {}
@@ -247,10 +268,20 @@ def build_maps(root: Path, items: list[tuple[Path, str]], scripts_rel: str, map_
         lints = [item for item in groups[name] if Path(item[1]).stem.startswith("custom_lint_")]
         parts = {name: groups[name]}
         if text.count("\n") > LINE_LIMIT and lints and len(lints) < len(groups[name]):
-            parts = {name: [item for item in groups[name] if item not in lints], f"{name}_lints": lints}
+            rest = [item for item in groups[name] if item not in lints]
+            parts = {name: rest, f"{name}_lints": lints}
+            if build(rest, in_skill)[0].count("\n") > LINE_LIMIT:
+                linted = {Path(rel).stem for _, rel in lints}
+                records = [item for item in rest if declared_lint(item[0]) in linted]
+                if records and len(records) < len(rest):
+                    parts = {name: [item for item in rest if item not in records], f"{name}_records": records,
+                             f"{name}_lints": lints}
         for part, members in parts.items():
             child = map_path.parent / map_path.stem / f"{part}.yaml"
-            maps[child] = text if len(parts) == 1 else build(members, in_skill)[0]
+            if child in maps:
+                problems.append(f"{child.relative_to(root).as_posix()}: two tool folders map to the same file; rename one")
+                continue
+            maps[child] = child_header(text if len(parts) == 1 else build(members, in_skill)[0])
             if maps[child].count("\n") > LINE_LIMIT:
                 problems.append(f"{child.relative_to(root).as_posix()}: passes {LINE_LIMIT} lines; split its tool folder")
             children.append(child.relative_to(root).as_posix())
@@ -284,7 +315,8 @@ def build_folders(root: Path, folders: list[Path], map_path: Path, in_skill: boo
         if child in maps:
             problems.append(f"{child.relative_to(root).as_posix()}: two tool folders map to the same file; rename one")
             continue
-        maps[child], found = build(listed(folder), in_skill)
+        text, found = build(listed(folder), in_skill)
+        maps[child] = child_header(text)
         problems += found
         added.append(child.relative_to(root).as_posix())
     if added:
@@ -297,6 +329,17 @@ def build_folders(root: Path, folders: list[Path], map_path: Path, in_skill: boo
         else:
             lines[2:2] = ["maps:", *(f"  - {scalar(child)}" for child in added)]
         maps[map_path] = "\n".join(lines)
+    if others:   # regenerating needs every folder the map was built from, or the others' maps are reported as leftovers
+        more = ""
+        for folder in others:
+            rel = folder.relative_to(root).as_posix()
+            if set(rel) & set('"$`%!'):
+                # Double quotes keep these from bash, PowerShell or cmd only in some of the three.
+                problems.append(f"{rel}: the tool folder's name holds one of \" $ ` % !, which no quoting passes the "
+                                "same way in bash, PowerShell and cmd; rename the folder")
+            more += f" --scripts {shell_word(rel)}"
+        maps = {path: text.replace("--scripts <tool folder>", "--scripts <tool folder>" + more, 1)
+                for path, text in maps.items()}
     return maps, problems
 
 
@@ -452,6 +495,42 @@ def run_self_test(work: Path) -> int:
         and "maps:\n  - references/tools/many.yaml\n  - references/tools/many_lints.yaml\n" in maps[big_map],
         f"a subfolder whose map would pass {LINE_LIMIT} lines keeps its lints in a map of their own, each under the limit",
     )
+    # Still too long without its lints: the tools that name one of those lints, which keep records, get a map too.
+    (big_scripts / "kept").mkdir()
+    for index in range(8):
+        (big_scripts / "kept" / f"rec_{index}.py").write_bytes(
+            FIXTURE_TOOL.replace('"lint": "none"', f'"lint": "custom_lint_rec_{index}"').encode("utf-8"))
+        (big_scripts / "kept" / f"custom_lint_rec_{index}.py").write_bytes(FIXTURE_TOOL.encode("utf-8"))
+    for index in range(4):
+        (big_scripts / "kept" / f"run_{index}.py").write_bytes(FIXTURE_TOOL.encode("utf-8"))
+    maps, problems = build_maps(big, folder_items(big, big_scripts), "scripts", big_map, True)
+    kept = {part: big / "references" / "tools" / f"{part}.yaml" for part in ("kept", "kept_records", "kept_lints")}
+    expect(
+        "map_split_records",
+        not problems and set(kept.values()) <= set(maps)
+        and all(text.count("\n") <= LINE_LIMIT for text in maps.values())
+        and "  - name: rec_" not in maps[kept["kept"]] and "  - name: run_" in maps[kept["kept"]]
+        and "  - name: run_" not in maps[kept["kept_records"]] and maps[kept["kept_records"]].count("  - name: rec_") == 8
+        and "  - references/tools/kept.yaml\n  - references/tools/kept_records.yaml\n  - references/tools/kept_lints.yaml\n"
+        in maps[big_map],
+        f"a subfolder still past {LINE_LIMIT} lines without its lints keeps the tools that name those lints in a records map",
+    )
+    # A file that does not parse, and a lint given as a list, stay reported problems while the records map is chosen.
+    (big_scripts / "kept" / "broken.py").write_text("def broken(:\n", encoding="utf-8")
+    (big_scripts / "kept" / "listed.py").write_bytes(FIXTURE_TOOL.replace('"lint": "none"', '"lint": []').encode("utf-8"))
+    try:
+        maps, problems = build_maps(big, folder_items(big, big_scripts), "scripts", big_map, True)
+        stopped = None
+    except Exception as error:   # noqa: BLE001  what the case checks is that nothing escapes
+        maps, problems, stopped = {}, [], error
+    (big_scripts / "kept" / "broken.py").unlink()
+    (big_scripts / "kept" / "listed.py").unlink()
+    expect(
+        "map_split_records_keeps_problems",
+        stopped is None and any("kept/broken.py" in problem for problem in problems)
+        and any("kept/listed.py" in problem for problem in problems),
+        f"a file that does not parse and a lint given as a list are reported, not raised ({stopped!r}, {problems})",
+    )
     # Too many tools directly in the tool folder: a skill's main map is reported, and a project's is not held to the limit.
     outcomes = {}
     for name, skill_root in (("skill", True), ("project", False)):
@@ -488,9 +567,27 @@ def run_self_test(work: Path) -> int:
         "map_two_folders",
         not problems and set(maps) == {two_map, copied_map} and "maps:\n  - context/TOOLS/context_scripts.yaml\ntools:\n" in maps[two_map]
         and "path: context/scripts/copied_tool.py" in maps[copied_map] and "copied_tool" not in maps[two_map]
-        and not clean and any("context_scripts.yaml maps no current tool folder" in item for item in one_folder),
+        and not clean and any("context_scripts.yaml maps no current tool folder" in item for item in one_folder)
+        and all("--scripts <tool folder> --scripts context/scripts --out" in text for text in maps.values()),
         f"a second tool folder gets a map of its own, listed in the main map; checking both folders is clean, and "
         f"checking the first alone reports the second's map ({problems}, {clean}, {one_folder})",
+    )
+    # A second tool folder whose name holds a space is one quoted word in the rerun command; a $ is reported.
+    spaced = two / "context" / "my scripts"
+    spaced.mkdir(parents=True)
+    (spaced / "spaced_tool.py").write_bytes(FIXTURE_TOOL.encode("utf-8"))
+    spaced_maps, spaced_problems = build_folders(two, [own, spaced], two_map, False)
+    dollar = two / "context" / "$scripts"
+    dollar.mkdir(parents=True)
+    (dollar / "dollar_tool.py").write_bytes(FIXTURE_TOOL.encode("utf-8"))
+    _, dollar_problems = build_folders(two, [own, dollar], two_map, False)
+    expect(
+        "map_folder_path_quoted",
+        not spaced_problems and all('--scripts <tool folder> --scripts "context/my scripts" --out' in text
+                                    for text in spaced_maps.values())
+        and any("$scripts: the tool folder's name holds" in item for item in dollar_problems),
+        f"a folder name with a space is quoted in the rerun command, one with $ is reported "
+        f"({spaced_problems}, {dollar_problems})",
     )
     for code, condition, detail in results:
         print(f"{'PASSED' if condition else 'FAILED':8} {code}: {detail}")

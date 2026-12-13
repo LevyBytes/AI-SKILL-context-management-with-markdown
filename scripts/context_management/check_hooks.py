@@ -84,9 +84,11 @@ def expected(harness: str, root: Path) -> dict:
             return hook
         edits = "Edit|Write|MultiEdit|NotebookEdit"
         return {"hooks": {
-            "SessionStart": [{"hooks": [handler("state"), handler("rules"), handler("rules2")]}],
+            "SessionStart": [{"hooks": [handler("state"), handler("state2"), handler("checkpoint"), handler("rules"),
+                                        handler("rules2")]}],
             "UserPromptSubmit": [{"hooks": [handler()]}],
-            "PreToolUse": [{"matcher": edits + "|Bash|PowerShell", "hooks": [handler(block=True)]}],
+            # Every tool, MCP tools included: the call held after a compaction and the reminder count need them all.
+            "PreToolUse": [{"matcher": "*", "hooks": [handler(block=True)]}],
             "PostToolUse": [{"matcher": edits, "hooks": [handler()]}],
             "Stop": [{"hooks": [handler()]}],
             "PreCompact": [{"hooks": [handler()]}],
@@ -104,10 +106,15 @@ def expected(harness: str, root: Path) -> dict:
     return {"description": "Project context hooks: context/scripts/context_hooks.py answers every event from the "
                            "project records; see context/manuals/hooks.md.",
             "hooks": {
-                "SessionStart": [{"hooks": [command("state", message="Loading owner rules and tasks", limit=3000),
+                "SessionStart": [{"hooks": [command("state", message="Loading the task and owner rules", limit=3000),
+                                            command("state2", message="Loading more of the task and owner rules",
+                                                    limit=3000),
+                                            command("checkpoint", message="Loading the checkpoint", limit=3000),
                                             command("rules", message="Loading universal rules", limit=3000),
                                             command("rules2", message="Loading more universal rules", limit=3000)]}],
-                "UserPromptSubmit": [{"hooks": [command(limit=1000)]}],
+                # 3000, as for SessionStart: the safety rules go with every prompt. PreToolUse gets 1000, which
+                # context_hooks.py keeps everything it adds to one call under, counted in UTF-8 bytes.
+                "UserPromptSubmit": [{"hooks": [command(limit=3000)]}],
                 "PreToolUse": [{"matcher": "apply_patch|Bash", "hooks": [command(limit=1000)]}],
                 "PostToolUse": [{"matcher": "apply_patch", "hooks": [command()]}],
                 "Stop": [{"hooks": [command()]}],
@@ -360,6 +367,12 @@ def check(root: Path):
         if errors:
             row("FAIL", f"{harness} hook errors", f"{len(errors)} since install; last: {errors[-1]['result'][:120]}",
                 "read work/hooks/runs.log and fix the script")
+        step = re.compile(r", (?:let through after|step failed:) ")   # whether the call ran or a guard denied it
+        let_through = [r for r in mine if step.search(str(r.get("result", "")))]
+        if let_through:   # a gate, delivery or reminder failure: the decision stood, but that step did not run
+            row("WARN", f"{harness} hook steps failed", f"{len(let_through)} since install; last: "
+                f"{step.split(let_through[-1]['result'], 1)[1][:120]}",
+                "read work/hooks/runs.log and fix the script")
         missing_turn = [e for e in EVERY_TURN if e not in fired]
         if not fired:
             hint = ("accept the folder's workspace trust and start a new session" if harness == "claude"
@@ -502,6 +515,17 @@ def run_self_test(work: Path) -> int:
         wanted = {harness: expected(harness, root) for harness in HOOK_FILES}
         written = {harness: file_bytes(value) for harness, value in wanted.items()}
 
+        def parts(harness):
+            start = wanted[harness]["hooks"]["SessionStart"][0]["hooks"]
+            texts = [" ".join(h.get("args", [])) if "args" in h else h["command"] for h in start]
+            return [text.rsplit("--part ", 1)[1] for text in texts if "--part " in text]
+        order = ["state", "state2", "checkpoint", "rules", "rules2"]
+        expect("expected_session_start_parts", parts("claude") == order and parts("codex") == order,
+               f"both harnesses send the parts {order} at session start (claude {parts('claude')}, codex "
+               f"{parts('codex')})")
+        expect("expected_claude_matcher_every_tool", wanted["claude"]["hooks"]["PreToolUse"][0]["matcher"] == "*",
+               "Claude Code's PreToolUse hook sees every tool, so the held call and the reminder count cover MCP tools")
+
         status = install("claude", root, False, False, quiet)
         expect("install_dry_run", status == 0 and not claude_file.exists(), "without --apply nothing is written")
         statuses = [install(harness, root, False, True, quiet) for harness in HOOK_FILES]
@@ -556,6 +580,17 @@ def run_self_test(work: Path) -> int:
         expect("install_codex_replace", refused == 1 and replaced == 0 and codex_file.read_bytes() == written["codex"],
                f"a different Codex file is refused, then replaced with --replace (exits {refused} and {replaced})")
         expect("install_no_leftovers", not list(root.rglob("*.writing")), "no partly written file is left behind")
+        # A failed step is warned about whether the call ran or a guard denied it.
+        (root / "work" / "hooks").mkdir(parents=True, exist_ok=True)
+        # Stamped after the install, as check() compares it with the hook file's own time, which is finer than a
+        # millisecond: a run in the install's millisecond would otherwise count as before it.
+        after = datetime.fromtimestamp(claude_file.stat().st_mtime + 1).astimezone().isoformat(timespec="milliseconds")
+        (root / "work" / "hooks" / "runs.log").write_text("".join(json.dumps(
+            {"at": after, "harness": "claude", "event": "PreToolUse", "result": result}) + "\n" for result in (
+            "sent, let through after delivery: OSError", "deny, step failed: gate: ZeroDivisionError")), encoding="utf-8")
+        steps = [r for r in check(root) if r[1] == "claude hook steps failed"]
+        expect("failed_steps_counted_for_denied_calls", steps and steps[0][2].startswith("2 since install; last: gate: "
+               "ZeroDivisionError"), f"a failed step is counted whether the call ran or was denied ({steps})")
 
         report_path = temporary / "report.txt"
         with contextlib.redirect_stdout(io.StringIO()):

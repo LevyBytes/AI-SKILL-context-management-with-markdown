@@ -47,31 +47,39 @@ Each rule is one line under `## Entries`, in the form [the features manual](feat
 - `date`: the local date of the source message, which the script checks against the log; for a skill default, the day it is written; for a manual edit, the day the script found it.
 - `source`: where the rule came from, in one of three forms; a call gives one of the first two. When the rule changes, its source moves to whatever changed it.
   - The owner's message: `log`, `line` and `words`, which are the session log's absolute path, the line the message starts on, and its first six words exactly as typed, or all of a shorter first line. Find the line and words with [`owner-decisions.py find`](../owner-decisions.md).
-  - A skill default: `path`, `line` and `words`, which are the defaults file's absolute path, the line the default is written on, and that line's first six words exactly as written, or all of a shorter line. The script checks them against the file.
-  - A manual edit: `{"manual edit": {"time stamp": "research to discover"}}`, which only the script writes, when the next call finds a rule edited by hand or an `adopt` call records a line added by hand, as [the features manual](features.md#by-hand) describes. When the edit happened is left to research: a session log that holds an agent's edit of that document shows the agent made it.
+  - A skill default: `path`, `line` and `words`, which are the defaults file's absolute path, the line the default is written on, and that line's first six words exactly as written, or all of a shorter line. The script checks them against the file. A recorded one still holds after an update of the skill moves its default, when its words open exactly one line of the file.
+  - A manual edit: `{"manual edit": {"time stamp": "research to discover"}}`, which only the script writes, when the next call finds a rule edited by hand or an `adopt` call records a line added by hand, as [the features manual](features-hand-edits.md#by-hand) describes. When the edit happened is left to research: a session log that holds an agent's edit of that document shows the agent made it.
 - `topic` and `subtopic`: the levels the rule breaks out by, each chosen by meaning. `topic` is one word, and every rule has one. `subtopic` is a list of words, one per level: `[]` while no other rule has the same topic; once two or more share a topic, each names a subtopic. An add that would leave one of them without a subtopic is refused with `subtopic_required`: give the earlier rule its subtopic with `update`, then send the add again.
 - `lint`: the `custom_lint_<subject>` lint that checks the rule, or `none` when no program can check it, as [rule metadata](../rule-metadata.md#lint) describes.
 
-Rules are added at the end in the order they arrive.
+Rules are added at the end in the order they arrive. The topic `safety` holds the rules that protect the host machine and its environment, and they outrank every other rule, as the first default rule says. Project setup writes them first, and [the hooks](hooks.md) send them first at session start and again with every prompt.
 
 ## Breakouts
 
-No document reaches 100 lines: the script moves rules into topic and subtopic documents, and refuses with `document_full` or `path_limit`, as [the features manual](features.md#breakouts) describes. A new route says `Open before any <topic> <subtopic> work.`
+No document reaches 100 lines or passes 48,000 characters: the script moves rules into topic and subtopic documents, and refuses with `document_full` or `path_limit`, as [the features manual](features.md#breakouts) describes. A new route says `Open before any <topic> <subtopic> work.`
 
 ## Lint
 
-Hand edits follow [the features manual's rules](features.md#by-hand), without the `project` and `path` fields, and this lint checks them. Each document's count is `rules`, and a rule changed by hand keeps its id.
+Hand edits follow [the features manual's rules](features-hand-edits.md#by-hand), without the `project` and `path` fields, and this lint checks them. Each document's count is `rules`, and a rule changed by hand keeps its id.
 
 [`custom_lint_universal.py`](../../scripts/context_management/custom_lint_universal.py) checks every Markdown file in the docs folder whose frontmatter says `Document Type: "universal"`, whatever the file is called, and leaves files of other types to their own lints. It reads the documents with the script's own parser and checks.
 
 - It reports `name` findings (a project name in a file name among them), `lines`, `path_limit`, `text`, `frontmatter` (a `path` field among them), `entry`, `placement`, `subtopic` for a shared topic without a subtopic, `type` for a rule without a type, `duplicate_id`, `route` (a `## Projects` section among them) and `route_trigger` findings.
-- It also reports the `edited`, `count` and `unrecorded` findings that [the features manual](features.md#lint) describes.
+- It also reports the `edited`, `count` and `unrecorded` findings that [the features manual](features-hand-edits.md#lint) describes.
 - Each finding is one `FAILED` line, followed by a `SUMMARY`, and the lint exits with status 1 when it finds anything.
 
-`--verify-sources` also checks every source against what it cites, the session log or the defaults file, and reports a `source` finding for each one that does not match. When a log was rewritten after a rule cited it, so the cited line no longer holds what the source says, the copy of the same name in the project's session log copies folder, `work/codex_sessions`, may hold it instead. A call that adds or updates a rule still checks only the live log.
+`--verify-sources` also checks every source against what it cites, the session log or the defaults file, and reports a `source` finding for each one that does not match. When a log was rewritten after a rule cited it, so the cited line no longer holds what the source says, a copy in the project's session log copies folder, `work/codex_sessions`, may hold it instead: the one of the same name, or one started after a Codex history format change, `<log name without .jsonl>.format-<n>.jsonl`. A call that adds or updates a rule still checks only the live log.
 
 ```sh
 python context/scripts/custom_lint_universal.py --project-root . --verify-sources
 ```
 
 Each script has `--self-test --work <approved folder>`, which builds its samples in a temporary folder there.
+
+## Related studies
+
+These studies informed this feature's development:
+
+- Shiyang Chen. 2026. Governance Decay: How Context Compaction Silently Erases Safety Constraints in Long-Horizon LLM Agents. *arXiv preprint* arXiv:2606.22528. [https://arxiv.org/abs/2606.22528](https://arxiv.org/abs/2606.22528). Rules sent again word for word after every compaction brought violations to 0% for all seven models, and soft organizational policies decayed 50 points without that against 6 for hard safety norms. Simulated tools. This is why the `runtime` tag marks the rules the hooks send at every session start and after every compaction.
+- Daniel Jaroslawicz, Brendan Whiting, Parth Shah, and Karime Maamari. 2025. How Many Instructions Can LLMs Follow at Once? *arXiv preprint* arXiv:2507.11538. [https://arxiv.org/abs/2507.11538](https://arxiv.org/abs/2507.11538). The best of 20 models followed 68% of 500 simultaneous instructions, and later instructions were broken more often up to about 150 to 200. One task with one-keyword instructions. This is why only runtime rules are always sent, and the starting rules come in order of the harm a breach does.
+- Reshabh K Sharma. 2026. ContextCov: Deriving and Enforcing Executable Constraints from Agent Instruction Files. *arXiv preprint* arXiv:2603.00822. [https://arxiv.org/abs/2603.00822](https://arxiv.org/abs/2603.00822). Rules compiled into checks gave 88.3% compliant patches, against 67.0% with the instruction file in context. One model, 300 Python tasks. This is why each rule names the lint that checks it.

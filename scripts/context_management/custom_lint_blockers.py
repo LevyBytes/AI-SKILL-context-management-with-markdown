@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lint blocker documents for what hand edits can break and blockers.py never writes: names, the line limit, frontmatter, entry metadata and placement, related files, ids and routes.
 
-blockers.py refuses any call it cannot carry out correctly, so its own writes pass this lint. An agent may still edit a document by hand, and this lint finds what such an edit broke. It reads the documents with blockers.py's own parser and checks their values with its own validators, so the two never disagree about the format. It also reports a related file that has moved or gone from the project folder since the entry named it. With --verify-sources it also checks every entry's source against its session log, which reads every cited log; when a log was rewritten after the source cited it, so the cited line no longer holds the message, the copy of the same name under the project's work/codex_sessions may hold it instead.
+blockers.py refuses any call it cannot carry out correctly, so its own writes pass this lint. An agent may still edit a document by hand, and this lint finds what such an edit broke. It reads the documents with blockers.py's own parser and checks their values with its own validators, so the two never disagree about the format. It also reports a related file that has moved or gone from the project folder since the entry named it. With --verify-sources it also checks every entry's source against its session log, which reads every cited log; when a log was rewritten after the source cited it, so the cited line no longer holds the message, the copy of the same name under the project's work/codex_sessions may hold it instead, or under the folder --log-copies names when the manifest's context.session_log_copies is another.
 """
 
 from __future__ import annotations
@@ -41,7 +41,8 @@ TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 
 def documents(docs: Path) -> list[Path]:
     """Every Markdown file in the docs folder whose frontmatter names this tool's Document Type, valid name or not."""
-    return sorted(path for path in docs.glob("*.md") if document_type(path) == tool.DOCUMENT_TYPE)
+    home = tool.doc_name("", [])   # the home document is read whatever type it claims, so a wrong type is reported
+    return sorted(path for path in docs.glob("*.md") if document_type(path) == tool.DOCUMENT_TYPE or path.name == home)
 
 
 def document_type(path: Path) -> str | None:
@@ -53,7 +54,8 @@ def document_type(path: Path) -> str | None:
     return tool.get_field(tool.Doc(path, lines), tool.TYPE_FIELD)
 
 
-def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[str], None] = print) -> int:
+def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[str], None] = print,
+         log_copies: Path | None = None) -> int:
     problems: list[tuple[str, str, int, str]] = []
     counts = {"documents": 0, "entries": 0}
 
@@ -70,12 +72,15 @@ def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[st
             continue
         try:
             doc = tool.read_doc(path)
-        except (tool.Refusal, UnicodeDecodeError) as exc:
+        except (tool.Refusal, UnicodeDecodeError, OSError) as exc:   # OSError: a folder with the name, or no access
             fail("text", path, 0, getattr(exc, "message", str(exc)))
             continue
         loaded[path.name] = (path, doc, *parsed)
         if len(doc.lines) > tool.MAX_LINES:
             fail("lines", path, len(doc.lines), f"{len(doc.lines)} lines; a document stays under 100")
+        size = len(doc.text)   # the file's own characters: a missing final newline is not counted
+        if size > tool.MAX_CHARS:
+            fail("chars", path, 0, f"{size} characters; a document stays within {tool.MAX_CHARS}")
         if len(str(path)) > tool.PATH_LIMIT:
             fail("path_limit", path, 0, f"its path passes {tool.PATH_LIMIT} characters")
         for number, line in enumerate(doc.lines, 1):
@@ -102,7 +107,7 @@ def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[st
         if not prefix and value != ".":
             fail("frontmatter", path, 1, f"the home project's path is '.', found {value!r}")
         try:
-            tool.expand(value, home, "path")
+            tool.expand(value, home, "path", literal=True)
         except tool.Refusal as refusal:
             fail("frontmatter", path, 1, refusal.message)
         if not chain:
@@ -110,7 +115,7 @@ def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[st
     seen_paths: dict[str, str] = {}
     for prefix, value in sorted(roots.items()):
         try:
-            key = os.path.normcase(str(tool.expand(value, home, "path")))
+            key = os.path.normcase(str(tool.expand(value, home, "path", literal=True)))
         except tool.Refusal:
             continue
         if key in seen_paths:
@@ -148,7 +153,7 @@ def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[st
             topics = [meta["topic"], *meta["subtopic"]] if isinstance(meta["subtopic"], list) else [meta["topic"]]
             if topics[:len(chain)] != chain or len(topics) < len(chain):
                 fail("placement", path, index + 1, f"topics {' '.join(map(str, topics))} do not belong in this document")
-            elif len(topics) > len(chain) and tool.doc_name(prefix, topics[:len(chain) + 1]) in loaded:
+            elif len(topics) > len(chain) and all(isinstance(t, str) for t in topics) and tool.doc_name(prefix, topics[:len(chain) + 1]) in loaded:
                 fail("placement", path, index + 1, f"belongs in {tool.doc_name(prefix, topics[:len(chain) + 1])}")
             if isinstance(meta["id"], str):
                 earlier = ids.get((prefix, meta["id"]))
@@ -158,11 +163,11 @@ def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[st
                 ids.setdefault((prefix, meta["id"]), (path, index + 1))
             if value:
                 with contextlib.suppress(tool.Refusal):
-                    for detail in tool.live_problems(meta, tool.expand(value, home, "path")):
+                    for detail in tool.live_problems(meta, tool.expand(value, home, "path", literal=True)):
                         fail("codebase", path, index + 1, detail)
             if verify_sources:
                 try:
-                    tool.check_source(meta["source"], meta["date"], by_hand=True, copies=home / tool.LOG_COPIES)
+                    tool.check_source(meta["source"], meta["date"], by_hand=True, copies=log_copies or home / tool.LOG_COPIES)
                 except tool.Refusal as refusal:
                     fail("source", path, index + 1, refusal.message + (f"; {refusal.fix}" if refusal.fix else ""))
     for topic_key, held in by_topic.items():
@@ -272,6 +277,36 @@ def self_test(work: Path) -> int:
         status, lines = run_lint(home, docs, verify=True)
         if status != 0:
             raise AssertionError("sources written by the tool must verify:\n" + "\n".join(lines))
+        # A log rewritten since it was cited verifies from the project's copies folder, wherever the manifest puts it.
+        live = base / "session.jsonl"
+        kept = live.read_bytes()
+        custom = home / "logs" / "copies"
+        custom.mkdir(parents=True)
+        (custom / live.name).write_bytes(kept)
+        live.write_bytes(b'{"type": "summary"}\n' + kept)   # every cited line moves down one
+        try:
+            lines = []
+            moved_status = lint(home, docs, True, lines.append)
+            copied_status = lint(home, docs, True, lines.append, log_copies=custom)
+            if moved_status != 1 or copied_status != 0:
+                raise AssertionError(f"--log-copies must verify a rewritten log's citations ({moved_status}, "
+                                     f"{copied_status}):\n" + "\n".join(lines[-5:]))
+        finally:
+            live.write_bytes(kept)
+        # A folder with the home document's name is reported, and the other documents are still checked.
+        home_doc = docs / tool.doc_name("", [])
+        aside = base / "home-document-aside"
+        home_doc.rename(aside)
+        home_doc.mkdir()
+        try:
+            lines = []
+            status = lint(home, docs, False, lines.append)
+        finally:
+            home_doc.rmdir()
+            aside.rename(home_doc)
+        if status != 1 or not any(line.startswith(f"FAILED   text: ") and home_doc.name in line for line in lines) \
+                or not lines[-1].startswith("SUMMARY"):
+            raise AssertionError("a home document that cannot be read must be reported:\n" + "\n".join(lines[-5:]))
         clean = base / "clean"
         shutil.copytree(docs, clean)
         project_doc = f"Inventory_Tracking_Sqlite_{tool.KIND}.md"
@@ -298,11 +333,15 @@ def self_test(work: Path) -> int:
             ("name", lambda: typed(docs / "notes.md"), False),
             ("lines", lambda: (docs / alpha).write_bytes(((docs / alpha).read_text(encoding="utf-8")
                                                           + "\n" * 100).encode("utf-8")), False),
+            ("chars", lambda: (docs / alpha).write_bytes(((docs / alpha).read_text(encoding="utf-8")
+                                                          + "x" * (tool.MAX_CHARS + 1) + "\n")
+                                                         .encode("utf-8")), False),
             ("text", lambda: edit(docs / alpha, " works.", " works " + tool.EM_DASH + " well."), False),
             ("frontmatter", lambda: edit(docs / alpha, 'topic: "alpha"', 'topic: "notes"'), False),
             ("frontmatter", lambda: edit(docs / alpha, 'project: "inventory tracking sqlite"', 'project: "ledger"'), False),
             ("frontmatter", lambda: edit(docs / project_doc, "---\n", '---\ntopic: "alpha"\n'), False),
             ("frontmatter", lambda: edit(docs / project_doc, "path: ", "where: "), False),
+            ("frontmatter", lambda: edit(docs / project_doc, 'path: "', 'path: "\\u0000'), False),
             ("frontmatter", lambda: edit(docs / tool.doc_name("", []), 'path: "."', 'path: "elsewhere"'), False),
             ("entry", lambda: edit(docs / alpha, "\"status\": \"open\"", "\"status\": \"maybe\""), False),
             ("entry", lambda: meta_edit(alpha, lambda meta: meta.update(codebase=["../store.py"])), False),
@@ -331,12 +370,31 @@ def self_test(work: Path) -> int:
             status, lines = run_lint(home, docs, verify)
             if status != 1 or not any(line.startswith(f"FAILED   {code}: ") for line in lines):
                 raise AssertionError(f"{code} not reported:\n" + "\n".join(lines))
+        # The size is the file's own: a document of exactly the limit without a final newline fits, and one more
+        # character does not.
+        for extra, reported in ((0, False), (1, True)):
+            shutil.rmtree(docs)
+            shutil.copytree(clean, docs)
+            text = (docs / alpha).read_text(encoding="utf-8")
+            (docs / alpha).write_bytes((text + "x" * (tool.MAX_CHARS + extra - len(text))).encode("utf-8"))
+            status, lines = run_lint(home, docs)
+            if any(line.startswith("FAILED   chars: ") for line in lines) != reported:
+                raise AssertionError(f"a document of {tool.MAX_CHARS + extra} characters without a final newline:\n"
+                                     + "\n".join(lines))
         shutil.rmtree(docs)
         shutil.copytree(clean, docs)
         typed(docs / f"Notes_{tool.KIND}_other.md", "other")
         status, lines = run_lint(home, docs)
         if status != 0:
             raise AssertionError("a document of another Document Type must be left to its own lint:\n" + "\n".join(lines))
+        shutil.rmtree(docs)
+        shutil.copytree(clean, docs)
+        main_doc = docs / tool.doc_name("", [])
+        main_doc.write_text(main_doc.read_text(encoding="utf-8").replace(
+            f'Document Type: "{tool.DOCUMENT_TYPE}"', 'Document Type: "other"', 1), encoding="utf-8", newline="\n")
+        status, lines = run_lint(home, docs)
+        if status != 1 or not any("Document Type" in line for line in lines):
+            raise AssertionError("the home document with a wrong Document Type must be reported:\n" + "\n".join(lines))
         shutil.rmtree(docs)
         shutil.copytree(clean, docs)
         edit(docs / alpha, " works.", " works well.")
@@ -355,6 +413,21 @@ def self_test(work: Path) -> int:
             status = main(["--project-root", str(base / "missing")])
         if status != 2:
             raise AssertionError("a missing docs folder must be refused")
+        # A project reached through a link is saved by its real folder's name, read as written: a $ in it is no variable.
+        dollar_real = base / "real$nosuchvariable"
+        (dollar_real / ".git").mkdir(parents=True)
+        dollar_link = base / "dollar-link"
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(dollar_real), str(dollar_link))
+        else:
+            dollar_link.symlink_to(dollar_real, target_is_directory=True)
+        created = tool.run({"action": "create", "path": str(dollar_link)}, home, docs)
+        if not created.get("ok") or not created["path"].endswith("real$nosuchvariable"):
+            raise AssertionError(f"a project reached through a link must be created: {created}")
+        status, lines = run_lint(home, docs)
+        if status != 0:
+            raise AssertionError("a saved path holding $ must lint clean:\n" + "\n".join(lines))
     print(f"PASS clean tree, {len(cases)} hand edits reported, command line")
     return 0
 
@@ -364,6 +437,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project-root", type=Path, help="the home project's folder")
     parser.add_argument("--docs", default="context", help="the documents' folder, relative to the project root")
     parser.add_argument("--verify-sources", action="store_true", help="also check every source against its session log, or its copy in work/codex_sessions once the log was rewritten")
+    parser.add_argument("--log-copies", type=Path, help="the session log copies folder, relative to the project root, when the manifest's context.session_log_copies is not work/codex_sessions")
     parser.add_argument("--self-test", action="store_true", help="run the self-test on sample projects")
     parser.add_argument("--work", type=Path, help="an approved folder for the self-test's sample files")
     args = parser.parse_args(argv)
@@ -378,7 +452,9 @@ def main(argv: list[str] | None = None) -> int:
     if not docs.is_dir():
         print(f"REFUSED  {docs} is not a folder")
         return 2
-    return lint(home, docs, args.verify_sources)
+    copies = None if args.log_copies is None else (args.log_copies if args.log_copies.is_absolute()
+                                                   else home / args.log_copies)
+    return lint(home, docs, args.verify_sources, log_copies=copies)
 
 
 if __name__ == "__main__":

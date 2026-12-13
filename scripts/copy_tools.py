@@ -7,11 +7,12 @@ Usage:
 
 A project tool is a script whose TOOL_MAP says "project": True, one that works on the project's own files; this script,
 which runs from the skill, is the one exception. Each project tool is copied unchanged to <docs>/scripts/, and the
-manual its TOOL_MAP names as its usage to <docs>/manuals/, each directly in that folder under its own name. Two more
-manuals come with them: rule-metadata.md, which owner-decisions.md links to for each rule's metadata, and
-codex-compaction-prompt.md, which hooks.md links to. A manual's links are rewritten for the copy: a link to a copied
-script or manual points to the copy, and a link to a skill file that is not copied keeps its text without the link.
-Links inside code are left as written.
+manual its TOOL_MAP names as its usage to <docs>/manuals/, each directly in that folder under its own name. Five more
+manuals come with them: rule-metadata.md, which owner-decisions.md links to for each rule's metadata;
+codex-compaction-prompt.md, tool-call-refusals.md and several-sessions.md, which hooks.md links to; and
+features-hand-edits.md, which the record manuals link to. A manual's links are rewritten for the
+copy: a link to a copied script or manual points to the copy, and a link to a skill file that is not copied keeps its
+text without the link. Links inside code are left as written.
 
 The project root is the folder that holds the project's CLAUDE.md or AGENTS.md; a folder with neither is refused. A
 missing context folder is made. A missing copy is created, a copy that matches the skill is kept, and a copy that
@@ -42,7 +43,9 @@ TOOL_MAP = {
 SKILL = Path(__file__).resolve().parent.parent
 SELF = Path(__file__).resolve().relative_to(SKILL / "scripts").as_posix()
 ROUTERS = ("CLAUDE.md", "AGENTS.md")
-EXTRA_MANUALS = ("rule-metadata.md", "context_management/codex-compaction-prompt.md")
+EXTRA_MANUALS = ("rule-metadata.md", "context_management/codex-compaction-prompt.md",
+                 "context_management/tool-call-refusals.md", "context_management/several-sessions.md",
+                 "context_management/features-hand-edits.md")
 SKIPPED_FOLDERS = {"__pycache__", "drafting"}
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
 CODE = re.compile(r"(`+)(?:.+?)\1")
@@ -209,7 +212,8 @@ def self_test(work: Path) -> int:
                f"{len(MANUALS)} manuals)")
         usages = {str((tool_map(base / name) or {}).get("usage", "")).removeprefix("references/") for name in SCRIPTS}
         expect("copy_manuals", set(MANUALS) == usages | set(EXTRA_MANUALS),
-               "each project tool's usage manual is copied, with rule-metadata.md and codex-compaction-prompt.md")
+               "each project tool's usage manual is copied, with rule-metadata.md, codex-compaction-prompt.md, "
+               "tool-call-refusals.md, several-sessions.md and features-hand-edits.md")
         root = temporary / "Project"
         root.mkdir()
         (root / "CLAUDE.md").write_text("# Router\n", encoding="utf-8", newline="\n")

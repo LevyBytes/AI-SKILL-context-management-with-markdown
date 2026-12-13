@@ -12,9 +12,9 @@ last_modified: "YYYY-MM-DDTHH:MM:SSZ"
 ---
 ```
 
-- `Document Type` tells tools what the document is for. Setup uses `router`, `project-brief`, `owner-decisions` and `checkpoint`. The [main document](context-management.md#main-documents) scripts write `definitions`, `universal`, `features`, `blockers`, `gotcha` or `vulnerabilities` on every document they keep, main documents and breakouts alike, and each main document's lint finds its documents by that type.
+- `Document Type` tells tools what the document is for. Setup uses `router`, `project-brief`, `owner-decisions` and `checkpoint`. The [main document](context-management.md#main-documents) scripts write `definitions`, `universal`, `features`, `blockers`, `gotcha`, `debrief` or `vulnerabilities` on every document they keep, main documents and breakouts alike, and each main document's lint finds its documents by that type.
   - All of them except the definition and universal rule documents add `path`, the project's folder, `.` for the home project.
-  - Each level adds only the fields that apply to it: `project` on a project's documents, `topic` on a topic document and `subtopic` below it, as [the features manual](context_management/features.md#by-hand) shows.
+  - Each level adds only the fields that apply to it: `project` on a project's documents, `topic` on a topic document and `subtopic` below it, as [the features manual](context_management/features-hand-edits.md#by-hand) shows.
   - Each also starts with its `hash` and ends with its count of entries.
 
   For any other project document, choose a Document Type that names what it is for.
@@ -43,3 +43,10 @@ The updater takes the time from the saved file's modification time, and a refres
 Both setup manifest templates set `context.document_frontmatter` to `true`, so the setup validator checks every declared Markdown document that shapes the project and the Document Type of each known kind. An existing project can turn the check on once its documents have headers. The standalone lint checks the fields of the documents named to it and exits with status 1 when it finds a problem. Both check the format of the time. A checkout can give a file a new modification time, so refresh the field whenever the document is edited.
 
 `frontmatter.py --self-test --work <empty folder>`, run with the project's interpreter, checks the 1023 and 1024 character limits, that the body and the file time are kept, that a refresh can be repeated, that `--all` refreshes only documents with a full header and never one behind a link, and that the lint only reads.
+
+## Related studies
+
+These studies informed this feature's development:
+
+- Dylan Zhang, Yanshan Lin, Zhengkun Wu, Yihang Sun, Bingxuan Li, Dianqi Li, and Hao Peng. 2026. Useful Memories Become Faulty When Continuously Updated by LLMs. *arXiv preprint* arXiv:2605.12978. [https://arxiv.org/abs/2605.12978](https://arxiv.org/abs/2605.12978). Accuracy was 43.2% when memory was rewritten in place and 64.0% when entries were added and deleted but never rewritten. Benchmarks of agent memory. This is why a document's hash shows a change made outside its script, for the next call to record.
+- Hanxiang Chao, Yihan Bai, Rui Sheng, Tianle Li, and Yushi Sun. 2026. STALE: Can LLM Agents Know When Their Memories Are No Longer Valid? *arXiv preprint* arXiv:2605.06527. [https://arxiv.org/abs/2605.06527](https://arxiv.org/abs/2605.06527). Deciding at write time whether an older memory stays current raised one system from 8.7% to 68.0%. Synthetic scenarios and a model judge. This is why the time of the last change is written with every change.

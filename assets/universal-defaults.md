@@ -2,6 +2,9 @@
 
 Project setup writes each rule below into the new project's `UNIVERSAL.md` through `universal.py`, citing this file, the rule's line and its first six words as its source; no rule is written into `AGENTS.md` or `CLAUDE.md`. Each line holds one rule, then its metadata in an HTML comment: `strength` only for a SHOULD rule, then `type`, one of `permission`, `prohibition` or `duty`, then `tags`, `topic`, `subtopic` and `lint`.
 
+- The safety rules outrank every other rule. <!-- {"type": "duty", "tags": ["design", "implementation", "runtime"], "topic": "safety", "subtopic": ["precedence"], "lint": "none"} -->
+- Ask the owner before every new install of any kind, and install nothing without the owner's yes. <!-- {"type": "duty", "tags": ["implementation", "runtime"], "topic": "safety", "subtopic": ["installs"], "lint": "none"} -->
+- When an action could harm the host machine or its environment, explain the risk to the owner and wait for the owner's decision before acting. <!-- {"type": "duty", "tags": ["implementation", "runtime"], "topic": "safety", "subtopic": ["risk"], "lint": "none"} -->
 - Current owner instructions control; preserve settled decisions and concurrent work. <!-- {"type": "duty", "tags": ["runtime"], "topic": "scope", "subtopic": ["owner"], "lint": "none"} -->
 - Before acting, state the scope. <!-- {"type": "duty", "tags": ["design", "implementation", "runtime"], "topic": "scope", "subtopic": ["statement"], "lint": "none"} -->
 - Do not make uninformed decisions. <!-- {"type": "prohibition", "tags": ["design", "implementation"], "topic": "research", "subtopic": ["history"], "lint": "none"} -->
@@ -15,7 +18,8 @@ Project setup writes each rule below into the new project's `UNIVERSAL.md` throu
 - Before authorized delegation, define the allowed and forbidden paths, decisions, scope and limits. <!-- {"type": "duty", "tags": ["runtime"], "topic": "processes", "subtopic": ["delegation"], "lint": "none"} -->
 - After compaction, reopen the project's AGENTS.md or CLAUDE.md, its Resume State and the evidence a summary points to before acting. <!-- {"type": "duty", "tags": ["runtime"], "topic": "context", "subtopic": ["compaction"], "lint": "none"} -->
 - Own every problem you find and fix its cause: inside the scope, fix it; outside, propose the fix and make it once approved. Keep working through authorized tasks. <!-- {"type": "duty", "tags": ["implementation", "runtime"], "topic": "scope", "subtopic": ["problems"], "lint": "none"} -->
-- Manage definitions, universal rules, features, blockers, gotchas, vulnerabilities and owner decisions with `context/scripts/<name>.py`, as `context/manuals/<name>.md` shows. <!-- {"type": "duty", "tags": ["design", "implementation", "runtime"], "topic": "context", "subtopic": ["tools"], "lint": "none"} -->
+- Unless owner explicitly approves duplication with proper attribution, do not duplicate copyrighted code or prose. <!-- {"type": "prohibition", "tags": ["implementation"], "topic": "code", "subtopic": ["originality"], "lint": "none"} -->
+- Manage definitions, universal rules, features, blockers, gotchas, debrief entries, vulnerabilities and owner decisions with `context/scripts/<name>.py`, as `context/manuals/<name>.md` shows. <!-- {"type": "duty", "tags": ["design", "implementation", "runtime"], "topic": "context", "subtopic": ["tools"], "lint": "none"} -->
 - Ask questions directly in chat as numbered complete questions with options and a recommendation. <!-- {"type": "duty", "tags": ["runtime"], "topic": "questions", "subtopic": ["chat"], "lint": "none"} -->
 - Don't ask what the owner's answers, the codebase's direction or approved references already settle. <!-- {"type": "prohibition", "tags": ["runtime"], "topic": "questions", "subtopic": ["obvious"], "lint": "none"} -->
 - Track work through the project's context routers. <!-- {"type": "duty", "tags": ["runtime"], "topic": "context", "subtopic": ["tracking"], "lint": "none"} -->

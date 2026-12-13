@@ -8,6 +8,7 @@ record that add names.
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import json
 import os
@@ -103,6 +104,7 @@ class Source:
     gone: bool = False
     path: Path | None = None
     edited: str | None = None
+    matched: Path | None = None   # the copy that holds the cited message, when the live log no longer does
 
     @property
     def log(self) -> Path | None:
@@ -733,16 +735,25 @@ def parse_not_carried(text: str, name: str = "not-carried-over") -> tuple[list[S
     return entries, problems
 
 
-def copy_of(log: Path, copies: Path | None) -> Path | None:
-    """The copy of a log that is no longer on disk: the file of the same name in the session log copies folder."""
+def copies_of(log: Path, copies: Path | None) -> list[Path]:
+    """A log's copies in the session log copies folder: the files of the same name, then the copies session-log-copy.py
+    starts after a Codex history format change, <stem>.format-<n><suffix>, by number."""
     if copies is None or not copies.is_dir():
-        return None
-    return next(iter(sorted(path for path in copies.rglob(log.name) if path.is_file())), None)
+        return []
+    same = sorted(path for path in copies.rglob(glob.escape(log.name)) if path.is_file())   # [ ] * ? as written
+    pattern = re.compile(re.escape(log.stem) + r"\.format-([2-9]|[1-9][0-9]+)" + re.escape(log.suffix))
+    later = []
+    for path in copies.rglob(f"{glob.escape(log.stem)}.format-*{glob.escape(log.suffix)}"):
+        match = pattern.fullmatch(path.name)
+        if match and path.is_file():
+            later.append((int(match.group(1)), str(path), path))
+    return same + [path for _, _, path in sorted(later)]
 
 
 def check_against_logs(sources: list[Source], tz: tzinfo | None, cache: dict[str, dict[int, Message]], copies: Path | None = None) -> list[Problem]:
-    """Problems with each source's cited message. With copies, a log no longer on disk is read from its copy, and so is a
-    log rewritten after the source cited it, when the live log no longer holds the message but the copy does."""
+    """Problems with each source's cited message. With copies, a log no longer on disk is read from its copies, and so is
+    a log rewritten after the source cited it, when the live log no longer holds the message but a copy does. A log's
+    copies include those started after a Codex history format change, whose lines are numbered as in the rewritten log."""
     problems: list[Problem] = []
     for item in sources:
         if item.gone or item.anchor is None or item.log is None:
@@ -750,16 +761,28 @@ def check_against_logs(sources: list[Source], tz: tzinfo | None, cache: dict[str
         where = f"{item.file}:{item.line_number}"
         kind = "origin" if item.path is not None else "source"
         gone_form = f"write log: {NOT_ON_DISK} and leave out the line" if kind == "origin" else "write 'session log no longer on disk' in place of the link"
-        log = item.log
-        if not log.is_file():
-            log = copy_of(log, copies) or log
-        if not log.is_file():
-            problems.append(Problem(f"{kind}_log_missing", where, f"{log} is not on disk; {gone_form}"))
-            continue
+        log, others = item.log, []
+        try:
+            present = log.is_file()
+        except OSError:   # a folder that cannot be searched hides the log as surely as its removal: its copies are tried
+            present = False
+        if not present:
+            others = copies_of(log, copies)
+            if not others:
+                problems.append(Problem(f"{kind}_log_missing", where, f"{log} is not on disk; {gone_form}"))
+                continue
+            log = others.pop(0)
         found = message_problems(item, log, where, kind, tz, cache)
-        copy = copy_of(log, copies) if found and log == item.log else None
-        if copy is not None and canonical(copy) != canonical(log) and not message_problems(item, copy, where, kind, tz, cache):
-            found = []
+        if not found and log != item.log:
+            item.matched = log   # the copy read in place of a log no longer on disk
+        if found and log == item.log:
+            others = copies_of(log, copies)
+        for copy in others:
+            if not found:
+                break
+            if canonical(copy) != canonical(log) and not message_problems(item, copy, where, kind, tz, cache):
+                found = []
+                item.matched = copy   # the copy holds the cited message; the live log may hold another at this line
         problems.extend(found)
     return problems
 
@@ -768,7 +791,10 @@ def message_problems(item: Source, log: Path, where: str, kind: str, tz: tzinfo 
     """Problems with the message one source cites, read from one log on disk."""
     problems: list[Problem] = []
     if canonical(log) not in cache:
-        cache[canonical(log)] = {message.line: message for message in messages_in(log)}
+        try:
+            cache[canonical(log)] = {message.line: message for message in messages_in(log)}
+        except OSError as error:   # reported, and the next copy is still read
+            return [Problem(f"{kind}_log_unreadable", where, f"{log} cannot be read: {error.strerror or error}")]
     lines = cache[canonical(log)]
     message = lines.get(item.anchor)
     if message is None:
@@ -820,14 +846,30 @@ def check_files(
     }
     if index is not None:
         indexed = json.loads(index.read_text(encoding="utf-8")).get("messages") or []
-        in_record = {(canonical(item.log), item.anchor) for item in record_sources if item.log is not None}
-        in_other = {(canonical(item.log), item.anchor) for item in entries if item.log is not None}
+
+        def covered(sources: list[Source]) -> dict[tuple[str, int], set[str | None]]:
+            """For each log and line cited, the texts of the messages the citations verified: found there in the live
+            log, or in the copy that held it. None, for a message no log was read for, stands for any text."""
+            texts: dict[tuple[str, int], set[str | None]] = {}
+            for item in sources:
+                if item.log is not None:
+                    message = cache.get(canonical(item.matched or item.log), {}).get(item.anchor)
+                    texts.setdefault((canonical(item.log), item.anchor), set()).add(message.text if message else None)
+            return texts
+
+        def holds(texts: dict[tuple[str, int], set[str | None]], key: tuple[str, int], text: Any) -> bool:
+            found = texts.get(key)
+            return found is not None and (text is None or None in found or text in found)
+
+        in_record, in_other = covered(record_sources), covered(entries)
         for entry in indexed:
-            key = (canonical(entry["log"]), int(entry["line"]))
+            # An index row names its message by log, line and text, so a row saved before a log was rewritten is
+            # covered by the citation that verified that message in a copy, and the message now at that line is not.
+            key, text = (canonical(entry["log"]), int(entry["line"])), entry.get("text")
             where = f"{Path(entry['log']).name}:{entry['line']}"
-            if key in in_record and key in in_other:
+            if holds(in_record, key, text) and holds(in_other, key, text):
                 problems.append(Problem("coverage_duplicate", where, "an indexed message is in both files"))
-            elif key not in in_record and key not in in_other:
+            elif not holds(in_record, key, text) and not holds(in_other, key, text):
                 problems.append(Problem("coverage_missing", where, "an indexed message is in neither file"))
         counts["indexed"] = len(indexed)
     return problems, counts
@@ -1175,7 +1217,8 @@ def run_self_test(work: Path) -> int:
         claude = claude_messages(logs["session"])
         codex_new = codex_messages(logs["new"])
 
-        def problem_codes(record: str, other: str | None = None, draft: bool = False, index: bool = True, copies: Path | None = None, second: str | None = None) -> set[str]:
+        def problem_codes(record: str, other: str | None = None, draft: bool = False, index: bool = True, copies: Path | None = None, second: str | None = None,
+                          extra: list[dict] | None = None) -> set[str]:
             folder = Path(tempfile.mkdtemp(prefix="case-", dir=temporary))
             (folder / "OWNER_DECISIONS.md").write_text(record, encoding="utf-8", newline="\n")
             records = [folder / "OWNER_DECISIONS.md"]
@@ -1187,7 +1230,7 @@ def run_self_test(work: Path) -> int:
             other_path.write_text(not_carried_text(logs) if other is None else other, encoding="utf-8", newline="\n")
             index_path = folder / "index.json"
             messages = all_messages(logs["claude"], logs["codex"])
-            index_path.write_text(json.dumps({"messages": [index_entry(item, FIXED_TZ) for item in messages]}), encoding="utf-8")
+            index_path.write_text(json.dumps({"messages": [index_entry(item, FIXED_TZ) for item in messages] + (extra or [])}), encoding="utf-8")
             found, _ = check_files(records, other_path, index_path if index else None, draft, FIXED_TZ, copies)
             return {item.code for item in found}
 
@@ -1327,6 +1370,105 @@ def run_self_test(work: Path) -> int:
             observed = problem_codes(record, copies=copies)
             assert observed == moved, f"observed {sorted(observed)}"
             return "an origin log rewritten after the rule cited it is read from its copy with --copies"
+
+        def rewritten_other_message_uncovered() -> str:
+            copies = temporary / "replaced_copies"
+            live = temporary / "replaced" / "55555555-replaced.jsonl"   # outside the indexed log folders
+            live.parent.mkdir(parents=True, exist_ok=True)
+            original = logs["session"].read_bytes()
+            (copies / "sub").mkdir(parents=True, exist_ok=True)
+            (copies / "sub" / live.name).write_bytes(original)
+            lines = original.split(b"\n")
+            assert b"Use tabs in Makefiles please," in lines[2]
+            lines[2] = lines[2].replace(b"Use tabs in Makefiles please,", b"Keep the README short please,")
+            live.write_bytes(b"\n".join(lines))
+            record = record_text(logs, tail=f"- Tabs in all Makefiles.\n{meta(live, 3, 'Use tabs in Makefiles please,', 'fffffffffff7')}")
+            assert problem_codes(record, copies=copies) == set()
+            said = {message.line: message.text for message in messages_in(copies / "sub" / live.name)}[3]
+            now_there = {message.line: message.text for message in messages_in(live)}[3]
+            observed = problem_codes(record, copies=copies, extra=[{"log": str(live), "line": 3, "text": now_there}])
+            assert observed == {"coverage_missing"}, f"observed {sorted(observed)}"
+            # An index saved before the rewrite names the cited message: the rule covers it.
+            observed = problem_codes(record, copies=copies, extra=[{"log": str(live), "line": 3, "text": said}])
+            assert observed == set(), f"observed {sorted(observed)}"
+            return ("a rule held through a copy covers the message an index saved before the rewrite names, and not "
+                    "the other message now at its line in the live log")
+
+        def copies_named_literally() -> str:
+            folder = temporary / "bracket_copies"
+            (folder / "sub").mkdir(parents=True)
+            opening = json.dumps({"type": "session_meta", "payload": {"id": "run", "timestamp": "2026-11-24T18:00:00Z"}})
+            for name in ("rollout-run[1].jsonl", "rollout-run[1].format-2.jsonl", "rollout-run1.jsonl"):
+                (folder / "sub" / name).write_bytes(opening.encode("utf-8") + b"\n")   # one session's copies
+            found = [path.name for path in copies_of(temporary / "rollout-run[1].jsonl", folder)]
+            assert found == ["rollout-run[1].jsonl", "rollout-run[1].format-2.jsonl"], found
+            return "a log name with brackets finds its copies, matched as written"
+
+        def unreadable_copy_skipped() -> str:
+            copies = temporary / "unreadable_copies"
+            gone = temporary / "gone-unreadable" / "66666666-unreadable.jsonl"   # never on disk
+            (copies / "sub").mkdir(parents=True)
+            (copies / "sub" / gone.name).write_bytes(logs["session"].read_bytes())
+            later = copies / "sub2" / gone.name   # a second copy of the same name, in another folder
+            later.parent.mkdir()
+            later.write_bytes(logs["session"].read_bytes())
+            record = record_text(logs, tail=f"- Tabs in Makefiles.\n{meta(gone, 3, 'Use tabs in Makefiles please,', 'fffffffffff8')}")
+            real = globals()["messages_in"]
+
+            def failing(path: Path) -> list[Message]:
+                if canonical(path) == canonical(copies / "sub" / gone.name):
+                    raise PermissionError(13, "Permission denied")
+                return real(path)
+            globals()["messages_in"] = failing
+            try:
+                held = problem_codes(record, copies=copies)
+                later.unlink()
+                alone = problem_codes(record, copies=copies)
+            finally:
+                globals()["messages_in"] = real
+            assert held == set() and alone == {"origin_log_unreadable"}, (held, alone)
+            return "a copy that cannot be read is reported, and a later copy that holds the message still clears it"
+
+        def format_copy_fallback() -> str:
+            gone = logs["new"].with_name("rollout-2026-11-24T12-30-00-formatted.jsonl")
+            head = [codex_item("# AGENTS.md instructions for D:\\work\\Fixture", ["agents_md.instructions"]), codex_item("Use semantic version tags", ["user.text"])]
+
+            def opening(mode: str) -> dict[str, Any]:
+                return {"type": "session_meta", "timestamp": "2026-11-24T18:00:00Z",
+                        "payload": {"id": "formatted", "timestamp": "2026-11-24T18:00:00Z", "cwd": "D:\\work\\Fixture", "history_mode": mode}}
+
+            legacy = [opening("legacy"), *head, codex_item("Tag every release", ["user.text"])]
+            paginated = [opening("paginated"), *head, codex_item("Keep the changelog current", ["user.text"])]
+            paginated = [{"ordinal": number, **record} for number, record in enumerate(paginated)]
+            only_earlier, both = temporary / "format_copies_earlier", temporary / "format_copies_both"
+            jsonl(only_earlier / gone.name, legacy)
+            jsonl(only_earlier / f"{gone.stem}.format-02.jsonl", paginated)   # not a name session-log-copy.py gives
+            jsonl(both / gone.name, legacy)
+            jsonl(both / "sub" / f"{gone.stem}.format-2.jsonl", paginated)
+            record = record_text(logs, tail=f"- Keep the changelog current.\n{meta(gone, 4, 'Keep the changelog current', 'a1a1a1a1a1a1')}")
+            assert problem_codes(record) == {"origin_log_missing"}
+            earlier = problem_codes(record, copies=only_earlier)
+            assert earlier == {"origin_words_mismatch"}, f"observed {sorted(earlier)}"
+            observed = problem_codes(record, copies=both)
+            assert observed == set(), f"observed {sorted(observed)}"
+            # A live log whose folder cannot be searched counts as not on disk: its copy is still read.
+            real_is_file = Path.is_file
+
+            def unsearchable(self: Path, *args: Any, **kwargs: Any) -> bool:
+                if os.path.realpath(self) == os.path.realpath(gone):
+                    raise PermissionError(13, "Permission denied")
+                return real_is_file(self, *args, **kwargs)
+            Path.is_file = unsearchable
+            try:
+                hidden, hidden_alone = problem_codes(record, copies=both), problem_codes(record)
+            finally:
+                Path.is_file = real_is_file
+            assert hidden == set() and hidden_alone == {"origin_log_missing"}, (hidden, hidden_alone)
+            unsaid = record_text(logs, tail=f"- Keep the changelog current.\n{meta(gone, 4, 'Keep the release notes', 'a1a1a1a1a1a1')}")
+            observed = problem_codes(unsaid, copies=both)
+            assert observed == {"origin_words_mismatch"}, f"observed {sorted(observed)}"
+            return ("a message cited after a Codex history format change is read from the copy started then; other "
+                    "names and unsaid words are still reported")
 
         def quotation() -> str:
             return expect(record_text(logs, extra="\n> Use tabs in Makefiles please, i keep fixing this\n"), {"record_quotation"})
@@ -1519,7 +1661,10 @@ def run_self_test(work: Path) -> int:
             ("codex_response_items", codex_new_format), ("codex_ide_request", codex_ide), ("codex_user_message_events", codex_old_format),
             ("codex_subagents_skipped", codex_subagent), ("harness_markup", harness_markup), ("session_folder", session_folder), ("local_dates", local_dates), ("source_round_trip", source_round_trip),
             ("url_round_trip", url_round_trip), ("valid_record", valid_record), ("wrong_line", wrong_line), ("wrong_words", wrong_words),
-            ("edited_before_origin", edited_early), ("missing_log", missing_log), ("copy_fallback", copy_fallback), ("rewritten_fallback", rewritten_fallback),("quotation", quotation),
+            ("edited_before_origin", edited_early), ("missing_log", missing_log), ("copy_fallback", copy_fallback), ("rewritten_fallback", rewritten_fallback),
+            ("copies_named_literally", copies_named_literally), ("unreadable_copy_skipped", unreadable_copy_skipped),
+            ("rewritten_other_message_uncovered", rewritten_other_message_uncovered),
+            ("format_copy_fallback", format_copy_fallback), ("quotation", quotation),
             ("rule_without_metadata", no_metadata), ("duplicate_id", duplicate_id), ("bad_metadata", bad_metadata), ("untyped_rule", untyped_rule), ("old_source_line", old_source_line),
             ("metadata_command", metadata_command), ("add_command", add_command), ("flow_round_trip", flow_round_trip), ("review_note", review_note),
             ("coverage_duplicate", coverage_duplicate), ("coverage_missing", coverage_missing), ("not_carried_reason", reason),

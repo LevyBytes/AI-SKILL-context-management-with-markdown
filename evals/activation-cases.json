@@ -112,6 +112,41 @@
     "expected": "Fetch each video with the bundled transcript script into the project's declared, version-control-ignored transcript root, then present numbered ideas with their fit and wait for approval before changing context."
   },
   {
+    "id": "console-output-from-recording",
+    "request": "Get the console output from this screen recording of the build, with the time each line showed up.",
+    "should_activate": true,
+    "reference": "references/text-from-video.md",
+    "expected": "Run the video text script's --check, measure the console panel's area on one frame, read it with --region and --output in the task's work folder or the video's research folder, and read the log's notes and the report before relying on it."
+  },
+  {
+    "id": "burned-in-captions",
+    "request": "Read the captions burned into this clip into a list with their times.",
+    "should_activate": true,
+    "reference": "references/text-from-video.md",
+    "expected": "Read only the caption band with --region; each line's record keeps its confidence and other readings, and lines to doubt are counted in the report."
+  },
+  {
+    "id": "on-screen-counter",
+    "request": "This recording shows a frame counter in its corner. Give me what the counter read in each frame.",
+    "should_activate": true,
+    "reference": "references/text-from-video.md",
+    "expected": "Read only the counter's area with --region, and take each frame's reading from text_from_video_frames.jsonl, since the log lists text whose readings stay alike from frame to frame as one entry."
+  },
+  {
+    "id": "photo-text",
+    "request": "Read the text in this photo of a whiteboard.",
+    "should_activate": false,
+    "reference": null,
+    "expected": "Run plain OCR on the one picture; reading text across a video's frames is not needed."
+  },
+  {
+    "id": "speech-transcription",
+    "request": "Transcribe what the speaker says in this local recording.",
+    "should_activate": false,
+    "reference": null,
+    "expected": "Use a speech recognition tool; the video text script reads text shown in the picture, not speech."
+  },
+  {
     "id": "technical-documentation-fetch",
     "request": "We use Pydantic 2.9 here. Pull its validator docs into the project so you stop guessing, and organize them properly.",
     "should_activate": true,
@@ -231,6 +266,27 @@
     "expected": "Send blockers.py an add call with status open, a priority, the session line and exact excerpt of the error output, the importer files in codebase and the attempts in the text; rewrite the text with update as attempts come in."
   },
   {
+    "id": "record-task-debrief",
+    "request": "We found the importer loses rows because it writes before taking the store lock. Before verifying the task, keep that so the next session working on the importer knows.",
+    "should_activate": true,
+    "reference": "references/context_management/debrief.md",
+    "expected": "Send debrief.py an add call with kind root-cause, the session line and exact excerpt that confirmed the cause, the task id, the importer and store files in codebase and one line holding the fact; then verify the task with tasks.py, giving the returned id in debrief."
+  },
+  {
+    "id": "check-instruction-freshness",
+    "request": "The session start said 3 names in the instruction files no longer exist. Find them and clean up CLAUDE.md and AGENTS.md.",
+    "should_activate": true,
+    "reference": "references/context_management/freshness.md",
+    "expected": "Run freshness.py --project-root . to list each stale path, function or command with its file and line, read the code each one refers to, then correct the name where the thing moved or remove the statement where it no longer holds, in both routers, and run the check again until it reports none."
+  },
+  {
+    "id": "expand-repository-agent-file",
+    "request": "I'm about to work in pdfcraft for a while. Put its AGENTS.md rules into our routers, and fold them back up when I say we're done.",
+    "should_activate": true,
+    "reference": "references/context_management/agents-files.md",
+    "expected": "Compare pdfcraft's AGENTS.md with the owner's rules and report any conflict first; send agents_files.py add for pdfcraft if it has no route yet, then expand, report any warning that another entry is already expanded, and when the owner says the work is done, send collapse."
+  },
+  {
     "id": "record-model-gotcha",
     "request": "You said the tests passed but you never ran them. Record that mistake so it does not happen again.",
     "should_activate": true,
@@ -347,7 +403,7 @@
     "request": "What is the exact command to record a blocker with this skill's scripts, and which manual explains it?",
     "should_activate": true,
     "reference": "references/tools.yaml",
-    "expected": "Look up blockers.py in the tool map and its context_management map, and give the run command and the usage manual it names instead of guessing the arguments."
+    "expected": "Look up blockers.py in the tool map and its context_management_records map, and give the run command and the usage manual it names instead of guessing the arguments."
   },
   {
     "id": "self-tests-changed-files",
