@@ -13,8 +13,9 @@ writes the list: it takes a lock file beside the list and writes each change to 
 list in one step, so Claude Code and Codex sessions can call it at the same time. Sessions are named by harness and
 session id, which context_hooks.py states at the start of every session. A session is active while its hook state shows
 events within the last ACTIVE_HOURS hours and no session end. The script starts a child process only to run a task's
-check command, hidden, without a shell, and refuses a check that runs Git. Replies are one JSON object; a refusal names
-the field and the fix, and the exit code is 1.
+check command, hidden, without a shell. A check may run Git only for a read-only subcommand, such as status, diff, log
+or rev-parse; a Git command that could change anything is refused. Replies are one JSON object; a refusal names the
+field and the fix, and the exit code is 1.
 """
 import argparse
 import contextlib
@@ -43,9 +44,25 @@ SESSION_VARIABLES = {"claude": "CLAUDE_CODE_SESSION_ID", "codex": "CODEX_THREAD_
 BLOCK_KINDS = ("owner", "blocker", "dependency")
 ACTIVE_HOURS = 2
 CHECK_TIMEOUT = 600
+# The Git subcommands a check may run, each of which only reads. Any other subcommand is refused, since it could
+# change a repository, its configuration or another file.
+READ_ONLY_GIT = frozenset({
+    "annotate", "blame", "cat-file", "check-attr", "check-ignore", "check-ref-format", "cherry", "count-objects",
+    "describe", "diff", "diff-files", "diff-index", "diff-tree", "for-each-ref", "grep", "log", "ls-files",
+    "ls-remote", "ls-tree", "merge-base", "name-rev", "range-diff", "rev-list", "rev-parse", "shortlog", "show",
+    "show-branch", "show-ref", "status", "var", "verify-commit", "verify-tag", "version", "whatchanged"})
+# The options a check may give Git before the subcommand, besides -C <folder>. Any other is refused: -c, --config-env
+# and --exec-path, for example, can make Git run another program.
+GIT_GLOBAL_FLAGS = frozenset({"--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--glob-pathspecs",
+                              "--noglob-pathspecs", "--icase-pathspecs", "--no-replace-objects", "--bare"})
+GIT_GLOBAL_VALUES = ("--git-dir=", "--work-tree=", "--namespace=")
 MARKER = "[context hooks]"
 LIST_FILE = "TASKS.json"
 ARCHIVE_FILE = "TASKS_archive.json"
+OVERFLOW_DIR = "TASKS_overflow"   # one <task id>.jsonl per task: what its record no longer holds, word for word
+# How many entries of each growing field a task's record keeps. The rest are in the task's overflow file.
+KEPT = {"progress": 20, "history": 40, "pending": 12, "questions": 8, "files": 30}
+LOG_FIELDS = ("progress", "history")
 
 SCHEMA = {
     "add": {"action": "add", "text": "the work in a few words, one line", "origin": [
@@ -74,7 +91,9 @@ SCHEMA = {
     "unblock": {"action": "unblock", "id": "", "harness": list(HARNESSES), "session": "", "next": "one line",
                 "origin": "for kind owner, the owner's answer as {log, line, words}; else null"},
     "verify": {"action": "verify", "id": "", "harness": list(HARNESSES), "session": "",
-               "evidence": "null when the task has a check; else a project-relative file newer than the start"},
+               "evidence": "null when the task has a check; else a project-relative file newer than the start",
+               "debrief": "the ids of the DEBRIEF.md entries this task recorded with debrief.py, or one line saying "
+               "why it learned nothing about the code that the code does not show"},
     "drop": {"action": "drop", "id": "", "origin": "the owner's message withdrawing it, as {log, line, words}"},
     "move": {"action": "move", "id": "", "position": "the place in the priority order, counting from 1", "reason": "one line"},
     "relink": {"action": "relink", "id": "", "links": ["project-relative paths that exist"], "reason": "one line"},
@@ -291,8 +310,36 @@ def check_argv(value):
         raise Refusal("check", "check must be null or a list of arguments", "check",
                       "give the program and its arguments as a list")
     if Path(value[0]).stem.lower() == "git":
-        raise Refusal("check", "a check must not run Git", "check", "check the result another way")
+        reason = git_change_reason(value)
+        if reason:
+            raise Refusal("check", f"a check may run only a read-only Git command: {reason}", "check",
+                          "use a read-only Git command such as status, diff, log or rev-parse, or check the result "
+                          "another way")
     return value
+
+
+def git_change_reason(argv):
+    """Why a Git command line could change something, or None when it only reads."""
+    rest = argv[1:]
+    while rest and rest[0].startswith("-"):
+        if rest[0] == "-C":
+            if len(rest) < 2:
+                return "-C names no folder"
+            rest = rest[2:]
+        elif rest[0] in GIT_GLOBAL_FLAGS or rest[0].startswith(GIT_GLOBAL_VALUES):
+            rest = rest[1:]
+        else:
+            return f"the option {rest[0]} before the subcommand is not one a check may use"
+    if not rest:
+        return "it names no subcommand"
+    if rest[0] not in READ_ONLY_GIT:
+        return f"git {rest[0]} is not a read-only subcommand"
+    for arg in rest[1:]:
+        if arg == "--":
+            break
+        if arg == "--output" or arg.startswith("--output="):
+            return f"{arg} writes a file"
+    return None
 
 
 class TaskList:
@@ -335,6 +382,44 @@ class TaskList:
         if note:
             entry["note"] = note
         item.setdefault("history", []).append(entry)
+        self.trim(item)
+
+    def overflow_file(self, task_id) -> Path:
+        return self.root / "context" / OVERFLOW_DIR / f"{safe(task_id)}.jsonl"
+
+    def trim(self, item):
+        """Keep a task's growing fields within KEPT, so the list stays small enough to read and to send. Steps and
+        history are logs: the oldest leave. Pending items, questions and files are lists the session orders: the
+        first stay. What leaves goes word for word to the task's overflow file, which only grows, and the task's
+        `archived` counts it: for the logs every entry ever moved, for the lists the entries of the current list."""
+        counts = item.setdefault("archived", {})
+        moved = []
+        for field, kept in KEPT.items():
+            values = item.get(field) or []
+            if len(values) <= kept:
+                continue
+            if field in LOG_FIELDS:
+                out, item[field] = values[:-kept], values[-kept:]
+                counts[field] = counts.get(field, 0) + len(out)
+            else:
+                out, item[field] = values[kept:], values[:kept]
+                counts[field] = len(out)
+            moved += [(field, value) for value in out]
+        if not moved:
+            return
+        path = self.overflow_file(item["id"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        have = set()
+        if path.exists() and any(field not in LOG_FIELDS for field, _ in moved):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                with contextlib.suppress(ValueError):
+                    entry = json.loads(line)
+                    have.add((entry.get("field"), json.dumps(entry.get("value"), sort_keys=True)))
+        stamp = now()
+        with path.open("a", encoding="utf-8", newline="\n") as handle:
+            for field, value in moved:
+                if field in LOG_FIELDS or (field, json.dumps(value, sort_keys=True)) not in have:
+                    handle.write(json.dumps({"field": field, "moved": stamp, "value": value}, ensure_ascii=False) + "\n")
 
     def claim_status(self, item):
         claim = item.get("claim") or {}
@@ -363,7 +448,9 @@ class TaskList:
             return getattr(self, "do_" + name)(read_list(self.path), call)
         if name == "verify":
             # The check can run for minutes, so it runs before the lock is taken; the claim is checked again under it.
-            call = {**call, "_evidence": self.gather_evidence(read_list(self.path), call)}
+            # The debrief is checked first, so a missing one is refused before a long check runs.
+            call = {**call, "_debrief": self.debrief_of(call["debrief"])}
+            call["_evidence"] = self.gather_evidence(read_list(self.path), call)
         with locked(self.lock):
             items = read_list(self.path)
             reply = getattr(self, "do_" + name)(items, call)
@@ -469,8 +556,14 @@ class TaskList:
         for field in ("files", "pending", "questions"):
             if call[field] is not None:
                 item[field] = line_list(call[field], field)
+                item.setdefault("archived", {})[field] = 0   # a new list: counted again when it is trimmed
         self.mark(item, "in progress", who, "step")
-        return {"id": item["id"], "steps": len(item["progress"])}
+        archived = {field: count for field, count in item.get("archived", {}).items() if count}
+        reply = {"id": item["id"], "steps": len(item["progress"]) + archived.get("progress", 0)}
+        if archived:
+            reply["archived"] = archived
+            reply["overflow"] = f"context/{OVERFLOW_DIR}/{safe(item['id'])}.jsonl"
+        return reply
 
     def do_block(self, items, call):
         who = self.by(call)
@@ -520,9 +613,41 @@ class TaskList:
             raise Refusal("state", f"task {item['id']} is {item.get('state')}", "id", "verify a started task")
         self.holds(item, who)
         item["evidence"] = call["_evidence"]
+        item["debrief"] = call["_debrief"]
         item["claim"] = None
         self.mark(item, "verified", who)
         return {"id": item["id"], "state": "verified", "evidence": item["evidence"]}
+
+    def debrief_ids(self):
+        """Every entry id in the context folder's debrief documents, read from each entry line's metadata."""
+        found = set()
+        for path in sorted((self.root / "context").glob("*.md")):
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if not re.search(r'^Document Type: "debrief"$', text.split("\n---", 1)[0], re.M):
+                continue
+            for line in text.split("\n"):
+                if line.startswith("- <!-- ") and " --> " in line:
+                    with contextlib.suppress(ValueError):
+                        meta = json.loads(line[len("- <!-- "):line.index(" --> ")])
+                        if isinstance(meta, dict) and isinstance(meta.get("id"), str):
+                            found.add(meta["id"])
+        return found
+
+    def debrief_of(self, value):
+        """What the task learned: the DEBRIEF.md ids it recorded, each one that exists, or one line saying why none."""
+        if isinstance(value, str):
+            return {"none": one_line(value, "debrief")}
+        if not isinstance(value, list) or not value or not all(isinstance(i, str) and re.fullmatch(r"[0-9a-f]{12}", i)
+                                                                for i in value):
+            raise Refusal("debrief", "debrief must be a list of DEBRIEF.md entry ids or one line saying why there are "
+                          "none", "debrief", "record what the task learned about the code with debrief.py first: a "
+                          "root cause, a dead end, files that change together or a constraint; then give the ids")
+        known = self.debrief_ids()
+        missing = [i for i in value if i not in known]
+        if missing:
+            raise Refusal("debrief", f"no DEBRIEF.md entry {missing[0]}", "debrief",
+                          "give ids that debrief.py returned for this project")
+        return {"ids": list(dict.fromkeys(value))}
 
     def gather_evidence(self, items, call):
         """Run the task's check, or confirm its evidence file, before the list is locked."""
@@ -767,7 +892,22 @@ def self_test(work: Path) -> int:
     second = expect("add_with_check", {"action": "add", "text": "Second", "origin": {"parent": first},
                                        **{**base, "check": check_ok}})["id"]
     expect("add_git_check", {"action": "add", "text": "Third", "origin": {"parent": first},
-                             **{**base, "check": ["git", "status"]}}, False, "check")
+                             **{**base, "check": ["git", "commit", "-m", "done"]}}, False, "check")
+    for case, argv, ok in (("check_git_status", ["git", "status", "--porcelain"], True),
+                           ("check_git_global_options", ["C:/Git/cmd/git.exe", "-C", "repo", "--no-pager",
+                                                         "--git-dir=repo/.git", "log", "-1", "--format=%H"], True),
+                           ("check_git_pathspec_after_separator", ["git", "diff", "--quiet", "--", "--output"], True),
+                           ("check_git_add_refused", ["git", "add", "."], False),
+                           ("check_git_unlisted_refused", ["git", "stash", "list"], False),
+                           ("check_git_config_override_refused", ["git", "-c", "core.pager=less", "log"], False),
+                           ("check_git_output_refused", ["git", "diff", "--output=patch.txt"], False),
+                           ("check_git_no_subcommand_refused", ["git", "--no-pager"], False),
+                           ("check_git_c_without_folder_refused", ["git", "-C"], False)):
+        try:
+            reply, passed = check_argv(argv), ok
+        except Refusal as refusal:
+            reply, passed = {"error": refusal.code, "message": refusal.message}, not ok
+        results.append({"case": case, "passed": passed, "reply": reply})
     a = {"harness": "claude", "session": "session-a"}
     b = {"harness": "codex", "session": "session-b"}
     expect("start_a", {"action": "start", "id": first, **a, "next": "edit", "checkpoint": None, "switch": None})
@@ -780,6 +920,35 @@ def self_test(work: Path) -> int:
                                   "pending": None, "questions": None}, False, "not_claimed")
     expect("step_a", {"action": "step", "id": first, **a, "text": "edited", "next": "verify", "files": ["docs/feature.md"],
                       "pending": [], "questions": []})
+    # A task's growing fields stay within KEPT; what leaves is in its overflow file, word for word, and counted.
+    side = TaskList(work / "trim")
+    (work / "trim" / "context").mkdir(parents=True)
+    t = {"harness": "claude", "session": "session-t"}
+    trimmed = side.run({"action": "add", "text": "Trim task", "origin": origin, **{**base, "links": []}})["id"]
+    side.run({"action": "start", "id": trimmed, **t, "next": "n", "checkpoint": None, "switch": None})
+    many = [f"pending item {n}" for n in range(15)]
+    for n in range(45):
+        reply = side.run({"action": "step", "id": trimmed, **t, "text": f"step {n}", "next": "n", "files": None,
+                          "pending": many if n in (42, 43) else None, "questions": None})
+    held_task = side.run({"action": "show", "id": trimmed})["task"]
+    overflow = [json.loads(line) for line in side.overflow_file(trimmed).read_text(encoding="utf-8").splitlines()]
+    old_steps = [e["value"]["text"] for e in overflow if e["field"] == "progress"]
+    results.append({"case": "steps_trimmed_oldest_to_overflow", "passed":
+                    [s["text"] for s in held_task["progress"]] == [f"step {n}" for n in range(25, 45)]
+                    and old_steps == [f"step {n}" for n in range(25)] and reply["steps"] == 45
+                    and held_task["archived"]["progress"] == 25, "reply": reply})
+    results.append({"case": "pending_trimmed_first_kept_no_duplicates", "passed": held_task["pending"] == many[:12]
+                    and [e["value"] for e in overflow if e["field"] == "pending"] == many[12:]
+                    and reply["archived"]["pending"] == 3 and reply["overflow"].endswith(f"{trimmed}.jsonl"),
+                    "reply": reply})
+    results.append({"case": "history_trimmed", "passed": len(held_task["history"]) == KEPT["history"]
+                    and held_task["archived"]["history"] > 0, "reply": len(held_task["history"])})
+    reply = side.run({"action": "step", "id": trimmed, **t, "text": "short list", "next": "n", "files": None,
+                      "pending": ["one"], "questions": None})
+    results.append({"case": "new_short_list_resets_its_count", "passed": "pending" not in reply.get("archived", {})
+                    and side.run({"action": "show", "id": trimmed})["task"]["pending"] == ["one"], "reply": reply})
+    results.append({"case": "trimmed_list_still_valid", "passed": not side.run({"action": "check"})["problems"],
+                    "reply": side.run({"action": "check"})})
     # Before the hooks run there is no hook block, so a call may leave session out and name the harness only.
     saved = {name: os.environ.pop(name, None) for name in SESSION_VARIABLES.values()}
     try:
@@ -795,20 +964,40 @@ def self_test(work: Path) -> int:
                 os.environ.pop(name, None)
             else:
                 os.environ[name] = value
-    expect("verify_without_evidence", {"action": "verify", "id": first, **a, "evidence": None}, False, "evidence")
-    expect("verify_with_old_file", {"action": "verify", "id": first, **a, "evidence": "docs/feature.md"}, False,
-           "evidence")
+    expect("verify_without_debrief", {"action": "verify", "id": first, **a, "evidence": None}, False, "missing")
+    expect("verify_debrief_empty", {"action": "verify", "id": first, **a, "evidence": None, "debrief": []}, False,
+           "debrief")
+    expect("verify_debrief_unknown", {"action": "verify", "id": first, **a, "evidence": None,
+                                      "debrief": ["0" * 12]}, False, "debrief")
+    expect("verify_without_evidence", {"action": "verify", "id": first, **a, "evidence": None,
+                                       "debrief": "nothing beyond the code"}, False, "evidence")
+    expect("verify_with_old_file", {"action": "verify", "id": first, **a, "evidence": "docs/feature.md",
+                                    "debrief": "nothing beyond the code"}, False, "evidence")
+    (root / "context" / "DEBRIEF.md").write_text(
+        '---\nDocument Type: "debrief"\n---\n\n# Debrief\n\n## Entries\n\n'
+        '- <!-- {"hash": "00000000", "id": "abcdefabcdef", "path": "."} --> The store needs its lock.\n',
+        encoding="utf-8")
+    (root / "context" / "OTHER.md").write_text(
+        '---\nDocument Type: "gotcha"\n---\n\n- <!-- {"id": "fedcbafedcba"} --> Not a debrief.\n', encoding="utf-8")
     (root / "docs" / "result.txt").write_text("passed\n", encoding="utf-8")
     # Linux stamps files from a coarse clock that can read a few milliseconds behind the start time just recorded,
     # so the evidence is dated a second later to test "written after the start" without depending on that tick.
     later = time.time() + 1
     os.utime(root / "docs" / "result.txt", (later, later))
-    expect("verify_with_new_file", {"action": "verify", "id": first, **a, "evidence": "docs/result.txt"})
-    expect("verify_check", {"action": "verify", "id": second, **b, "evidence": None})
+    expect("verify_debrief_other_type", {"action": "verify", "id": first, **a, "evidence": "docs/result.txt",
+                                         "debrief": ["fedcbafedcba"]}, False, "debrief")
+    expect("verify_with_new_file", {"action": "verify", "id": first, **a, "evidence": "docs/result.txt",
+                                    "debrief": ["abcdefabcdef"]})
+    recorded = [i for i in read_list(root / "context" / LIST_FILE) if i["id"] == first][0]
+    if recorded.get("debrief") != {"ids": ["abcdefabcdef"]}:
+        raise AssertionError(f"verify must record the debrief ids: {recorded.get('debrief')}")
+    expect("verify_check", {"action": "verify", "id": second, **b, "evidence": None,
+                            "debrief": "the check covers it; nothing beyond the code"})
     third = expect("add_failing_check", {"action": "add", "text": "Fourth", "origin": {"parent": first},
                                          **{**base, "check": [sys.executable, "-c", "raise SystemExit(3)"]}})["id"]
     expect("start_failing", {"action": "start", "id": third, **b, "next": "run", "checkpoint": None, "switch": None})
-    expect("verify_failing_check", {"action": "verify", "id": third, **b, "evidence": None}, False, "check_failed")
+    expect("verify_failing_check", {"action": "verify", "id": third, **b, "evidence": None,
+                                    "debrief": "nothing beyond the code"}, False, "check_failed")
     expect("block_owner", {"action": "block", "id": third, **b, "kind": "owner", "reason": "needs an answer",
                            "blocker_id": None})
     expect("unblock_without_answer", {"action": "unblock", "id": third, **b, "next": "go", "origin": None}, False,

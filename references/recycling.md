@@ -25,7 +25,7 @@ Never recycle from a folder that holds keys, passphrases or credentials; leave s
 
 ## The lint
 
-[`scripts/custom_lint_recycle.py`](../scripts/custom_lint_recycle.py) checks what `recycle.py` cannot: that nothing in the project still names a recycled file. It needs Python 3.12 or newer and only the standard library, and it starts no process.
+[`scripts/lints/custom_lint_recycle.py`](../scripts/lints/custom_lint_recycle.py) checks what `recycle.py` cannot: that nothing in the project still names a recycled file. It needs Python 3.12 or newer and only the standard library, and it starts no process.
 
 - `--root <context root> [--work-root work] [--also-root <root>]... [--exclude <folder name>]...` runs `recycle.py verify` on every task folder's recycle folder, then searches the project's text files for each recycled path, written as a path or as a Markdown link that leads to it. Each finding is a file and line to fix: a stale route, link, catalog entry or note about the removal.
 - A recycled path that exists again at its old place, restored or replaced, is not reported. The work root is not searched, because task folders and checkpoints name recycled files on purpose.

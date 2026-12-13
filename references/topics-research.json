@@ -11,8 +11,8 @@
     {
       "topic": "Research store",
       "file": "references/research-store.md",
-      "summary": "Open when keeping fetched studies, opinions, loose documentation and transcripts in the `research/` store, deciding which of those a work is, searching the store's summaries before fetching, saving a study or web page with the study script, gathering a study's own copy and its REFERENCES.json, fetching related studies from OpenAlex, arXiv or CORE within their limits, or writing a folder's summary.",
-      "keywords": ["research store", "research/studies", "research/opinions", "research/documentation", "study_fetch.py", "related studies", "arXiv", "OpenAlex", "CORE", "Semantic Scholar", "Crossref", "REFERENCES.json", "SUMMARY_", "rate limits", "DOI", "opinion", "web article", "commentary", "press release", "loose documentation", "fact sheet"]
+      "summary": "Open when keeping fetched studies, opinions, loose documentation and transcripts in the `research/` store, deciding which of those a work is, searching the store's summaries before fetching, saving a study or web page with the study script, gathering a study's own copy, from ResearchGate in a browser when its publisher charges for it, and its REFERENCES.json, fetching related studies from OpenAlex, arXiv or CORE within their limits, or writing a folder's summary.",
+      "keywords": ["research store", "research/studies", "research/opinions", "research/documentation", "study_fetch.py", "related studies", "arXiv", "OpenAlex", "CORE", "Semantic Scholar", "ResearchGate", "paywall", "ScienceDirect", "--downloaded-from", "Crossref", "REFERENCES.json", "SUMMARY_", "rate limits", "DOI", "opinion", "web article", "commentary", "press release", "loose documentation", "fact sheet"]
     },
     {
       "topic": "Research API keys",
@@ -25,6 +25,12 @@
       "file": "references/research-folder-names.md",
       "summary": "Open when naming or finding a folder in the research store: a work's name from its title or by meaning, its main subject and sub topic from OpenAlex's field and subfield or a custom field, or the file ID from its DOI, arXiv ID, OpenAlex ID or web address.",
       "keywords": ["folder name", "--name", "file ID", "study field", "main subject", "sub topic", "FIELD_SUBJECTS", "SUBFIELD_TOPICS", "planetary_sciences/space", "OpenAlex subfield", "name reduction", "custom field", "main title", "web page ID"]
+    },
+    {
+      "topic": "Text from video",
+      "file": "references/text-from-video.md",
+      "summary": "Open when reading the text shown in a video, such as a recorded console, terminal or log window, burned-in captions or an on-screen counter, into a log with the time each line first appeared: checking that ffmpeg and Tesseract are present, choosing the area, the frame step and where the results go, reading the log and the report, or running the script's self-test.",
+      "keywords": ["read_text_from_video.py", "screen recording", "console output", "terminal recording", "burned-in captions", "on-screen counter", "OCR", "video frames", "ffmpeg", "Tesseract", "numpy", "--region", "--frame-step", "--check", "text_from_video.log", "first seen", "confidence", "self-test"]
     }
   ]
 }

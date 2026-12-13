@@ -36,7 +36,8 @@ TOOL_MAP = {
 }
 
 
-STATUSES = ("passed", "failed", "skipped", "not-run")
+# A warning names something the owner should know about; it is no failure and changes no exit status.
+STATUSES = ("passed", "failed", "skipped", "not-run", "warning")
 
 
 def load_owner_decisions() -> Any:
@@ -66,11 +67,11 @@ TOOL_MAP_MODULE = load_tool_map()
 
 
 def load_tree_lints() -> dict[str, Any]:
-    """The lints of definitions.py, universal.py, features.py, blockers.py, gotcha.py and vulnerabilities.py, in the order
+    """The lints of definitions.py, universal.py, features.py, blockers.py, gotcha.py, debrief.py and vulnerabilities.py, in the order
     the routers route their documents; each reads its documents with its own tool's parser."""
     folder = Path(__file__).resolve().parent / "context_management"
     lints = {}
-    for kind in ("definitions", "universal", "features", "blockers", "gotcha", "vulnerabilities"):
+    for kind in ("definitions", "universal", "features", "blockers", "gotcha", "debrief", "vulnerabilities"):
         spec = importlib.util.spec_from_file_location(f"custom_lint_{kind}", folder / f"custom_lint_{kind}.py")
         if spec is None or spec.loader is None:
             raise RuntimeError(f"custom_lint_{kind}.py is missing from {folder}")
@@ -204,6 +205,9 @@ class Report:
 
     def not_run(self, code: str, detail: str) -> None:
         self.add("not-run", code, detail)
+
+    def warn(self, code: str, detail: str) -> None:
+        self.add("warning", code, detail)
 
     def count(self, status: str) -> int:
         return sum(check.status == status for check in self.checks)
@@ -504,19 +508,72 @@ WINDOWS_PROFILES = "terminal.integrated.profiles.windows"
 WINDOWS_TERMINAL_ENV = "terminal.integrated.env.windows"
 TERMINAL_ARCHITECTURES = ("amd64", "x86")
 TERMINAL_RESERVED_VARIABLES = ("PROJECT_TERMINAL_ROOT", "PROJECT_PYTHON_VENV")
-TERMINAL_KEYS = {"profile_name", "developer_shell", "architecture", "python_venv", "environment"}
+TERMINAL_KEYS = {"profile_name", "developer_shell", "architecture", "environment"}
+# workspace.python_venv while the owner has not yet said which venv the project uses.
+VENV_ASK = "ask"
+VENV_KEYS = {"path", "create"}
 
 
-def render_terminal(value: Any, terminal_cwd: Any) -> dict[str, Any] | None:
+def venv_interpreter(venv: str) -> str:
+    """The interpreter inside a venv folder, written in the folder's own separator so ${workspaceFolder:...} stays."""
+    separator = "\\" if "\\" in venv and "/" not in venv else "/"
+    tail = ("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")
+    return venv.rstrip("/\\") + separator + separator.join(tail)
+
+
+def replacement_venv(contract: dict[str, Any]) -> Any:
+    """What workspace.python_venv should hold for a manifest written with the two fields it replaces."""
+    terminal = contract.get("terminal") if isinstance(contract.get("terminal"), dict) else {}
+    folder = terminal.get("python_venv")
+    interpreter = contract.get("python_interpreter")
+    if not folder and isinstance(interpreter, str) and interpreter:
+        folder = str(Path(interpreter).parent.parent)
+    return {"path": folder, "create": False} if folder else None
+
+
+def python_venv(contract: dict[str, Any]) -> Any:
+    """The project's Python environment from workspace.python_venv: VENV_ASK while undecided, None for none, or
+    {"path", "create"}. The workspace interpreter and the terminal's venv both come from it, so they cannot differ."""
+    terminal = contract.get("terminal")
+    if "python_interpreter" in contract or (isinstance(terminal, dict) and "python_venv" in terminal):
+        raise ValueError(
+            "workspace.python_interpreter and workspace.terminal.python_venv are replaced by workspace.python_venv, "
+            "from which setup derives both; remove them and set workspace.python_venv to "
+            + json.dumps(replacement_venv(contract))
+        )
+    if "python_venv" not in contract:
+        return VENV_ASK
+    value = contract["python_venv"]
+    if value is None or value == VENV_ASK:
+        return value
+    mapping = require_mapping(value, "workspace.python_venv")
+    if set(mapping) != VENV_KEYS:
+        raise ValueError(f'workspace.python_venv must be null, "{VENV_ASK}" or {{"path": ..., "create": true or false}}')
+    if not isinstance(mapping["path"], str) or not mapping["path"].strip():
+        raise ValueError("workspace.python_venv.path must be the venv's folder")
+    if not isinstance(mapping["create"], bool):
+        raise ValueError("workspace.python_venv.create must be true or false")
+    return {"path": mapping["path"], "create": mapping["create"]}
+
+
+def toolkit_venv() -> Path | None:
+    """The venv that runs the context scripts, when they run from one."""
+    return Path(sys.prefix) if sys.prefix != sys.base_prefix else None
+
+
+def render_terminal(value: Any, terminal_cwd: Any, venv: str | None = None) -> dict[str, Any] | None:
     """Return the Windows terminal settings that workspace.terminal selects, or None when it is absent.
 
     The profile starts PowerShell, loads the newest Visual Studio Developer PowerShell that vswhere finds unless
-    one is already loaded, activates the declared Python environment and changes to the terminal folder. It never
-    assigns PATH; Launch-VsDevShell adds Visual Studio tool folders to that terminal process only.
+    one is already loaded, activates the project's venv, the folder workspace.python_venv names, and changes to the
+    terminal folder. It never assigns PATH; Launch-VsDevShell adds Visual Studio tool folders to that terminal
+    process only.
     """
     if value is None:
         return None
     contract = require_mapping(value, "workspace.terminal")
+    if "python_venv" in contract:
+        raise ValueError("workspace.terminal.python_venv is replaced by workspace.python_venv; move the folder there")
     unknown = sorted(set(contract) - TERMINAL_KEYS)
     if unknown:
         raise ValueError(f"workspace.terminal has unknown keys: {unknown}")
@@ -529,10 +586,7 @@ def render_terminal(value: Any, terminal_cwd: Any) -> dict[str, Any] | None:
     architecture = contract.get("architecture", "amd64")
     if architecture not in TERMINAL_ARCHITECTURES:
         raise ValueError(f"workspace.terminal.architecture must be one of {list(TERMINAL_ARCHITECTURES)}")
-    venv = contract.get("python_venv")
-    if venv is not None and (not isinstance(venv, str) or not venv.strip()):
-        raise ValueError("workspace.terminal.python_venv must be null or a nonempty path")
-    environment = require_mapping(contract.get("environment") or {}, "workspace.terminal.environment")
+    environment =require_mapping(contract.get("environment") or {}, "workspace.terminal.environment")
     for key, item in environment.items():
         if not key or key.casefold() == "path" or key.upper() in TERMINAL_RESERVED_VARIABLES or not isinstance(item, str):
             raise ValueError(
@@ -1073,12 +1127,42 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
                 compare(report, "terminal_cwd_resolved", canonical(terminal_resolved), canonical(terminal_expected), "the terminal folder resolves to the manifest's path")
             except ValueError as exc:
                 report.fail("terminal_cwd_resolved", str(exc))
-            python_expected = workspace_contract.get("python_interpreter")
+            venv: Any = None
+            try:
+                venv = python_venv(workspace_contract)
+            except ValueError as exc:
+                report.fail("python_venv", str(exc))
+                venv = False
+            python_expected = None
+            if venv is False:
+                pass
+            elif venv == VENV_ASK:
+                report.fail("python_venv", "workspace.python_venv is undecided; run initialize-project.py, which asks "
+                            "the owner for an existing venv or a new one and records the answer")
+            elif venv is None:
+                report.skip("python_venv", "manifest gives the project no Python environment")
+            else:
+                try:
+                    venv_folder = Path(expand_workspace_value(venv["path"], workspace_folders))
+                except ValueError as exc:
+                    report.fail("python_venv", str(exc))
+                else:
+                    python_expected = venv_interpreter(venv["path"])
+                    if (venv_folder / "pyvenv.cfg").is_file():
+                        report.pass_("python_venv", f"the project's venv exists: {venv_folder}")
+                    else:
+                        report.fail("python_venv", f"the project's venv is missing: {venv_folder} holds no pyvenv.cfg"
+                                    + ("" if venv["create"] else "; set create to true and setup makes it"))
+                    toolkit = toolkit_venv()
+                    if toolkit is not None and canonical(venv_folder) == canonical(toolkit):
+                        report.warn("python_venv_separate", f"the project uses {toolkit}, the venv that runs the "
+                                    "context scripts; packages the project installs land there too")
+                    else:
+                        report.pass_("python_venv_separate", "the project's venv is not the one that runs the context "
+                                     "scripts")
             if python_expected is None:
-                report.skip("python_path_resolved", "manifest does not select a Python interpreter")
-                report.skip("python_interpreter_exists", "manifest does not select a Python interpreter")
-            elif not isinstance(python_expected, str) or not python_expected:
-                report.fail("python_path_resolved", "workspace.python_interpreter must be null or a nonempty path")
+                report.skip("python_path_resolved", "the manifest names no venv to check")
+                report.skip("python_interpreter_exists", "the manifest names no venv to check")
             else:
                 python_value = str(settings.get("python.defaultInterpreterPath", ""))
                 try:
@@ -1128,7 +1212,8 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
             else:
                 report.pass_("search_exclusions", "every search exclusion the manifest requires, and one for each skill link, is on")
             try:
-                terminal_settings = render_terminal(workspace_contract.get("terminal"), workspace_contract.get("terminal_cwd"))
+                terminal_settings = render_terminal(workspace_contract.get("terminal"), workspace_contract.get("terminal_cwd"),
+                                                    venv["path"] if isinstance(venv, dict) else None)
             except ValueError as exc:
                 report.fail("workspace_terminal", str(exc))
             else:
@@ -1759,7 +1844,12 @@ def run_with_report(report_file: Path | None, body: Callable[[], int]) -> int:
 def emit(report: Report, prefix: str = "") -> None:
     for check in report.checks:
         print(f"{prefix}{check.status.upper():8} {check.code}: {check.detail}")
-    print(f"{prefix}SUMMARY passed={report.count('passed')} failed={report.count('failed')} skipped={report.count('skipped')} not-run={report.count('not-run')}")
+    print(f"{prefix}{summary_line(report)}")
+
+
+def summary_line(report: Report) -> str:
+    return (f"SUMMARY passed={report.count('passed')} failed={report.count('failed')} skipped={report.count('skipped')} "
+            f"not-run={report.count('not-run')} warning={report.count('warning')}")
 
 
 DENIALS = [
@@ -1815,6 +1905,13 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
         fixture_folders.append(auxiliary)
     for folder in fixture_folders:
         folder.mkdir(parents=True, exist_ok=True)
+    # A stand-in for the project's venv: its pyvenv.cfg and interpreter file are all the validator reads.
+    fixture_venv = container / "venv"
+    fixture_python = Path(venv_interpreter(str(fixture_venv)))
+    if mutation != "venv-missing":
+        fixture_python.parent.mkdir(parents=True, exist_ok=True)
+        fixture_python.write_bytes(b"")
+        (fixture_venv / "pyvenv.cfg").write_text("home = fixture\n", encoding="utf-8", newline="\n")
 
     folder_entries = [{"name": "Fixture", "path": ".."}]
     if source != project:
@@ -1833,7 +1930,7 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
             "window.title": "fixture${separator}${appName}",
             "terminal.integrated.cwd": "${workspaceFolder:Fixture}",
             "files.eol": "\n",
-            "python.defaultInterpreterPath": sys.executable,
+            "python.defaultInterpreterPath": sys.executable if mutation == "venv-interpreter-mismatch" else str(fixture_python),
             "python.terminal.activateEnvironment": False,
             "search.exclude": {"**/scratch": True, **({} if mutation == "skill-link-unexcluded" else {link: True for link in fixture_links})},
         },
@@ -1882,10 +1979,10 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
         fixture_terminal = {
             "profile_name": "Fixture Developer PowerShell",
             "developer_shell": True,
-            "python_venv": str(Path(sys.executable).parent.parent),
             "environment": {"FIXTURE_PROJECT_ROOT": "${workspaceFolder:Fixture}"},
         }
-        workspace["settings"].update(json.loads(json.dumps(render_terminal(fixture_terminal, "${workspaceFolder:Fixture}"))))
+        workspace["settings"].update(json.loads(json.dumps(
+            render_terminal(fixture_terminal, "${workspaceFolder:Fixture}", str(fixture_venv)))))
         if mutation == "terminal-profile-drift":
             workspace["settings"][WINDOWS_PROFILES]["Fixture Developer PowerShell"]["args"][-1] += "; Write-Host drift"
     workspace_relative = "_workspace/project.code-workspace"
@@ -2143,7 +2240,9 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
             "terminal_cwd": "${workspaceFolder:Fixture}",
             "terminal_cwd_resolved": str(project),
             "file_eol": "\n",
-            "python_interpreter": None if mutation == "launcher-disabled" else sys.executable,
+            **({"python_interpreter": sys.executable} if mutation == "legacy-python-interpreter" else {
+                "python_venv": None if mutation == "launcher-disabled" else VENV_ASK if mutation == "venv-undecided"
+                else {"path": str(fixture_venv), "create": False}}),
             "automatic_python_activation": None if mutation == "launcher-disabled" else False,
             "required_search_exclusions": ["**/scratch"],
         },
@@ -2457,6 +2556,11 @@ def run_self_test(work: Path) -> int:
         ("skill-source-unknown-include", "skill-source-unknown-include", "skill_links"),
         ("valid-terminal-profile", "terminal-profile", None),
         ("terminal-profile-drift", "terminal-profile-drift", "workspace_terminal"),
+        ("venv-missing", "venv-missing", "python_venv"),
+        ("venv-interpreter-mismatch", "venv-interpreter-mismatch", "python_path_resolved"),
+        ("venv-undecided", "venv-undecided", "python_venv"),
+        ("legacy-python-interpreter", "legacy-python-interpreter", "python_venv"),
+        ("valid-venv-toolkit", "venv-toolkit", None),
         ("valid-decision-record", "decision-record", None),
         ("decision-record-quoted", "decision-record-quoted", "decision_record"),
         ("decision-record-unsourced", "decision-record-unsourced", "decision_record"),
@@ -2473,6 +2577,10 @@ def run_self_test(work: Path) -> int:
         "session-log-copies-missing": {"session_log_copies"},
         "tool-map-stale": {"tool_map"},
         "terminal-profile-drift": {"workspace_terminal"},
+        "venv-missing": {"python_venv", "python_interpreter_exists"},
+        "venv-interpreter-mismatch": {"python_path_resolved"},
+        "venv-undecided": {"python_venv"},
+        "legacy-python-interpreter": {"python_venv"},
         "decision-record-quoted": {"decision_record"},
         "decision-record-unsourced": {"decision_record"},
         "decision-record-old-sources": {"decision_record"},
@@ -2509,11 +2617,24 @@ def run_self_test(work: Path) -> int:
         for name, mutation, expected_failure in cases:
             case_root = temporary / name
             manifest, project = build_fixture(case_root, mutation)
-            result = validate_setup(manifest, project)
+            if mutation == "venv-toolkit":
+                # The sample's venv stands in for the one running the context scripts.
+                saved_toolkit = globals()["toolkit_venv"]
+                globals()["toolkit_venv"] = lambda: case_root / "venv"
+                try:
+                    result = validate_setup(manifest, project)
+                finally:
+                    globals()["toolkit_venv"] = saved_toolkit
+            else:
+                result = validate_setup(manifest, project)
             failures = [check for check in result.checks if check.status == "failed"]
+            statuses = {check.code: check.status for check in result.checks}
             if expected_failure is None:
                 if failures:
                     summary.fail(f"fixture_{name}", f"the valid sample failed: {[check.code for check in failures]}")
+                elif statuses.get("python_venv_separate") != ("warning" if mutation == "venv-toolkit" else
+                                                              None if mutation == "launcher-disabled" else "passed"):
+                    summary.fail(f"fixture_{name}", f"python_venv_separate was {statuses.get('python_venv_separate')}")
                 elif name == "valid" and not tree_codes <= {check.code for check in result.checks if check.status == "passed"}:
                     summary.fail(f"fixture_{name}", f"the document tree checks did not all pass: {sorted(tree_codes)}")
                 else:
@@ -2523,11 +2644,17 @@ def run_self_test(work: Path) -> int:
                     print(f"EXPECTED FAILED {name}/{check.code}: {check.detail}")
                 expected_codes = exact_failure_codes.get(name)
                 observed_codes = set(result.failed_codes)
+                # Some samples fail with a code another fault shares, so their reason is checked as well.
+                reason = {"legacy-python-interpreter": "replaced by workspace.python_venv",
+                          "venv-undecided": "undecided"}.get(name)
+                details = " ".join(check.detail for check in failures if check.code == expected_failure)
                 if expected_codes is not None and observed_codes != expected_codes:
                     summary.fail(
                         f"fixture_{name}",
                         f"expected only the failures {sorted(expected_codes)}; got {sorted(observed_codes)}",
                     )
+                elif reason is not None and reason not in details:
+                    summary.fail(f"fixture_{name}", f"the failure does not say {reason!r}: {details}")
                 else:
                     summary.pass_(f"fixture_{name}", f"the sample was refused with the expected code {expected_failure}")
             else:

@@ -68,3 +68,9 @@ Codex names the word only if it used the prompt.
 2. [Codex advanced configuration](https://learn.chatgpt.com/docs/config-file/config-advanced).
 3. [openai/codex issue 34428](https://github.com/openai/codex/issues/34428), "compact_prompt is loaded but ignored for OpenAI remote compaction".
 4. [Codex hooks](https://learn.chatgpt.com/docs/hooks).
+
+## Related studies
+
+These studies informed this feature's development:
+
+- Jiayi Chen, Lizhe Chen, Yujia Chen, Shihan Dou, Ming Zhang, Chendi Ge, Shiguang Ni, Tao Gui, Qi Zhang, Xuanjing Huang, and Maxm Pan. 2026. CompAct-Bench: A Benchmark for Working-Context Compaction in Long-Horizon Agent Tasks. *arXiv preprint* arXiv:2611.25673. [https://arxiv.org/abs/2611.25673](https://arxiv.org/abs/2611.25673). Tasks that had always succeeded averaged 56.7% after compaction, and what a handoff must keep is what the files cannot show: decisions, rejected options, open next steps and constraints word for word, with tentative findings marked. Summaries were cut to 10% of the history. This is why the state is kept in the records and sent by the hooks, not left to a compaction prompt.

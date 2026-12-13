@@ -170,6 +170,79 @@ class SetupError(ValueError):
     """Raised when the manifest cannot be turned into a safe plan."""
 
 
+class VenvUndecided(SetupError):
+    """Raised when workspace.python_venv still waits for the owner's answer; lines holds the questions to ask."""
+
+    def __init__(self, message: str, lines: list[str]) -> None:
+        super().__init__(message)
+        self.lines = lines
+
+
+VENV_EXISTING_QUESTION = "Do you have an already existing venv you would like to use for this project?"
+# The answer build_plan gets when nobody was asked; None is an answer, the owner's no to both questions.
+NOT_ASKED = object()
+
+
+def default_venv(root: Path, prefix: str) -> Path | None:
+    """Where a new venv for the project goes: DEVROOT/Python/venvs/<project name>, or beside the venv that runs this
+    script when DEVROOT is not set. The name is the project folder's without its name prefix, in lower case."""
+    name = root.name[len(prefix):] if prefix and root.name.startswith(prefix) else root.name
+    devroot = os.environ.get("DEVROOT")
+    if devroot:
+        return Path(devroot) / "Python" / "venvs" / name.lower()
+    toolkit = V.toolkit_venv()
+    return toolkit.parent / name.lower() if toolkit is not None else None
+
+
+def venv_create_question(default: Path | None) -> str:
+    return (f"Would you like to create a new venv for this project at {default}?" if default is not None else
+            "Would you like to create a new venv for this project, and in which folder?")
+
+
+def venv_questions(root: Path, prefix: str) -> VenvUndecided:
+    """The refusal for an undecided venv: the two questions for an agent to put to the owner, and the manifest value
+    each answer gives."""
+    default = default_venv(root, prefix)
+    created = {"path": str(default) if default is not None else "<a new folder>", "create": True}
+    lines = [
+        f"1. {VENV_EXISTING_QUESTION} If yes, set workspace.python_venv to "
+        '{"path": "<the venv\'s folder, the one holding pyvenv.cfg>", "create": false}.',
+        f"2. If not: {venv_create_question(default)} If yes, set it to {json.dumps(created)}; if no, set it to null "
+        "and the project gets no Python environment.",
+    ]
+    return VenvUndecided("workspace.python_venv is undecided: ask the owner the questions above, record the answer in "
+                         "the manifest and run setup again. Setup makes the venv with python -m venv and changes no "
+                         "PATH", lines)
+
+
+def ask_venv(default: Path | None, read: Callable[[str], str]) -> Any:
+    """Ask the owner at the terminal which venv the project uses; returns the workspace.python_venv value."""
+    yes, no = {"y", "yes"}, {"", "n", "no"}
+    while (reply := read(f"{VENV_EXISTING_QUESTION} [y/N] ").strip().lower()) not in yes | no:
+        pass
+    if reply in yes:
+        while True:
+            folder = read("The venv's folder, the one holding pyvenv.cfg (Enter to go back): ").strip().strip('"')
+            if not folder:
+                break
+            if (Path(folder) / "pyvenv.cfg").is_file():
+                return {"path": os.path.abspath(folder), "create": False}
+            read(f"{folder} holds no pyvenv.cfg, so it is no venv. Press Enter to try again. ")
+    if default is None:
+        folder = read(f"{venv_create_question(None)} Give the folder, or Enter for none: ").strip().strip('"')
+        return {"path": os.path.abspath(folder), "create": True} if folder else None
+    while (reply := read(f"{venv_create_question(default)} [Y/n] ").strip().lower()) not in {"", "y", "yes", "n", "no"}:
+        pass
+    return {"path": str(default), "create": True} if reply in {"", "y", "yes"} else None
+
+
+def terminal_read(prompt: str) -> str:
+    """Ask on stderr, which --report does not capture, and read the reply from stdin."""
+    sys.stderr.write(prompt)
+    sys.stderr.flush()
+    return sys.stdin.readline().rstrip("\r\n")
+
+
 # The exit status of an --apply that finished with only template placeholders left, so a caller can tell it apart
 # from a setup that is done (0) or one with other failures (1).
 PLACEHOLDERS_LEFT = 3
@@ -181,6 +254,7 @@ class Plan:
     folders: list[Path] = field(default_factory=list)
     writes: dict[Path, bytes] = field(default_factory=dict)
     links: list[tuple[Path, Path]] = field(default_factory=list)
+    venvs: list[Path] = field(default_factory=list)
     actions: list[tuple[str, str]] = field(default_factory=list)
     conflicts: list[str] = field(default_factory=list)
 
@@ -386,8 +460,10 @@ def plan_workspace(plan: Plan, manifest: dict[str, Any]) -> None:
         desired.append(("python.terminal.activateEnvironment", contract["automatic_python_activation"]))
     for key, value in desired:
         merge_value(data, [*settings_path, key], value, added, conflicts)
-    if contract.get("python_interpreter") is not None:
-        # An existing ${workspaceFolder:Name} form is kept when it resolves to the manifest interpreter, as the validator accepts.
+    venv = V.python_venv(contract)
+    venv_path = venv["path"] if isinstance(venv, dict) else None
+    if venv_path is not None:
+        # An existing ${workspaceFolder:Name} form is kept when it resolves to the venv's interpreter, as the validator accepts.
         folder_paths = {
             str(entry.get("name")): Path(os.path.abspath(path.parent / str(entry["path"])))
             for entry in folders
@@ -402,13 +478,14 @@ def plan_workspace(plan: Plan, manifest: dict[str, Any]) -> None:
             except ValueError:
                 return False
 
-        merge_value(data, [*settings_path, "python.defaultInterpreterPath"], contract["python_interpreter"], added, conflicts, resolves_to)
+        merge_value(data, [*settings_path, "python.defaultInterpreterPath"], V.venv_interpreter(venv_path), added, conflicts,
+                    resolves_to)
     # Each project skill link is excluded from search too, or a search walks into the skill folder it points to.
     exclusions = [str(item) for item in V.require_list(contract.get("required_search_exclusions", []), "workspace.required_search_exclusions")]
     exclusions += [entry["link"] for entry in manifest_skill_links(manifest)]
     for pattern in dict.fromkeys(exclusions):
         merge_value(data, [*settings_path, "search.exclude", pattern], True, added, conflicts)
-    terminal = V.render_terminal(contract.get("terminal"), contract.get("terminal_cwd"))
+    terminal = V.render_terminal(contract.get("terminal"), contract.get("terminal_cwd"), venv_path)
     if terminal is not None:
         merge_value(data, [*settings_path, V.WINDOWS_DEFAULT_PROFILE], terminal[V.WINDOWS_DEFAULT_PROFILE], added, conflicts)
         for profile_name, profile in terminal[V.WINDOWS_PROFILES].items():
@@ -419,6 +496,41 @@ def plan_workspace(plan: Plan, manifest: dict[str, Any]) -> None:
         plan.conflict(path, item)
     if not conflicts:
         finish_file(plan, path, original, json_bytes(data), added, not V.same_value(before, data))
+
+
+def plan_venv(plan: Plan, manifest: dict[str, Any]) -> None:
+    """Keep the project's venv when it exists; plan it with python -m venv when the manifest says to create it."""
+    contract = manifest["workspace"]
+    venv = V.python_venv(contract)
+    if not isinstance(venv, dict):
+        return
+    folders = {
+        str(name): Path(os.path.abspath(str(path)))
+        for name, path in zip(contract.get("folder_names", []), contract.get("folder_order", []))
+    }
+    folder = Path(os.path.abspath(V.expand_workspace_value(venv["path"], folders)))
+    # The venv usually sits outside the project, so the plan names it by its full path.
+    if (folder / "pyvenv.cfg").is_file():
+        plan.actions.append(("KEEP", f"{folder}: the project's venv exists"))
+    elif not venv["create"]:
+        plan.conflicts.append(f"{folder}: the project's venv does not exist; give an existing venv's folder in "
+                      "workspace.python_venv.path, or set workspace.python_venv.create to true and setup makes it")
+    elif folder.exists() and (not folder.is_dir() or any(folder.iterdir())):
+        plan.conflicts.append(f"{folder}: is not empty and holds no venv; setup makes a venv only in a new or empty folder")
+    else:
+        plan.venvs.append(folder)
+        plan.actions.append(("CREATE", f"{folder}: the project's venv, made with python -m venv by {sys.executable}; "
+                             "PATH is not changed"))
+
+
+def create_venv(folder: Path) -> None:
+    """Make a venv with the Python that runs setup, hidden. A Python without ensurepip makes one without pip."""
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    done = run_hidden([sys.executable, "-m", "venv", str(folder)], {})
+    if done.returncode != 0 and "ensurepip" in (done.stdout or "") + (done.stderr or ""):
+        done = run_hidden([sys.executable, "-m", "venv", "--clear", "--without-pip", str(folder)], {})
+    if done.returncode != 0 or not (folder / "pyvenv.cfg").is_file():
+        raise SetupError(f"python -m venv {folder} failed: {((done.stderr or done.stdout) or '').strip()[-400:]}")
 
 
 def plan_claude(plan: Plan, manifest: dict[str, Any]) -> None:
@@ -594,11 +706,12 @@ TREE_TRIGGERS = {
     "features":"Open before planning, building or reviewing a feature to find its entries, status, priority and tests",
     "blockers": "Open when an agent finds any structural, environmental, or dependency issue with the codebase that blocks progress, even where a workaround lets work continue, or prevents safely reading, changing, or testing code",
     "gotcha": "Open when an agent breaks an owner instruction or rule, takes a logical shortcut to avoid an instruction or rule, acts on an unverified assumption, or contradicts its own plan",
+    "debrief": "Open when an agent completes a task, to write its debrief: what the task learned about the code, such as a root cause, an approach that failed, files that change together or a constraint the code depends on",
     "vulnerabilities": "Open when recording or reviewing a suspected weakness in a project's code to find its entries, status, priority and related files",
     "universal": "Open before any work to read the universal rules, which apply to all work in every project, with each rule's strength, tags and lint",
 }
 # What a route's command records, where its trigger sentence names nothing for "them" to point to.
-TREE_RECORDS = {"definitions": "definitions", "blockers": "blockers", "gotcha": "gotchas"}
+TREE_RECORDS = {"definitions": "definitions", "blockers": "blockers", "gotcha": "gotchas", "debrief": "debrief entries"}
 # The skill defaults files whose entries setup writes into a new project's documents, so no rule goes in a router.
 DEFAULTS = {"definitions": ASSETS / "definitions-defaults.md", "universal": ASSETS / "universal-defaults.md"}
 DEFAULT_LINE = re.compile(r"^- (?P<text>.+) <!-- (?P<meta>\{.*\}) -->$")
@@ -943,7 +1056,9 @@ def check_manifest(manifest: Any, root: Path) -> dict[str, Any]:
         raise SetupError(f"--project-root {root} differs from project.context_root {project.get('context_root')}")
     for provider in ("claude", "codex"):
         V.require_mapping(manifest["providers"].get(provider), f"providers.{provider}")
-    order = [str(item) for item in V.require_list(manifest["workspace"].get("folder_order"), "workspace.folder_order")]
+    if V.python_venv(manifest["workspace"]) == V.VENV_ASK:
+        raise venv_questions(root, str(project.get("name_prefix") or ""))
+    order =[str(item) for item in V.require_list(manifest["workspace"].get("folder_order"), "workspace.folder_order")]
     missing = [item for item in order if V.canonical(item) != V.canonical(root) and not Path(item).is_dir()]
     if missing:
         raise SetupError(f"workspace folders outside the context root must already exist; this script never creates them: {missing}")
@@ -996,18 +1111,28 @@ def with_name_prefix(manifest: Any, root: Path, prefix: str) -> tuple[Path, dict
     return new_root, None if updated == manifest else updated
 
 
-def build_plan(manifest_path: Path, root: Path, name_prefix: str | None = None) -> Plan:
+def build_plan(manifest_path: Path, root: Path, name_prefix: str | None = None, venv: Any = NOT_ASKED) -> Plan:
+    """venv is the owner's answer at the terminal, saved in the manifest; NOT_ASKED when nobody was asked."""
     root = Path(os.path.abspath(root))
     data = V.strict_json(manifest_path.read_bytes(), "setup manifest")
     renamed = None
     if name_prefix is not None:
         root, renamed = with_name_prefix(data, root, name_prefix)
-    manifest = check_manifest(copy.deepcopy(renamed) if renamed is not None else data, root)
+    updated = renamed
+    changes = [f"project folder {root}, project.name_prefix {name_prefix!r}"] if renamed is not None else []
+    if venv is not NOT_ASKED:
+        answered = copy.deepcopy(renamed if renamed is not None else data)
+        V.require_mapping(answered.get("workspace"), "workspace")["python_venv"] = venv
+        if answered != data:
+            updated = answered
+            changes.append(f"workspace.python_venv {json.dumps(venv)}, the owner's answer")
+    manifest = check_manifest(copy.deepcopy(updated) if updated is not None else data, root)
     plan = Plan(root=root)
-    if renamed is not None:
-        plan.writes[manifest_path] = json_bytes(renamed)
-        plan.act("UPDATE", manifest_path, f"project folder {root}, project.name_prefix {name_prefix!r}")
+    if updated is not None and updated != data:
+        plan.writes[manifest_path] = json_bytes(updated)
+        plan.act("UPDATE", manifest_path, "; ".join(changes))
     plan_folders(plan, manifest)
+    plan_venv(plan, manifest)
     plan_workspace(plan, manifest)
     plan_claude(plan, manifest)
     plan_codex(plan, manifest)
@@ -1020,6 +1145,9 @@ def build_plan(manifest_path: Path, root: Path, name_prefix: str | None = None) 
 
 
 def apply_plan(plan: Plan) -> None:
+    # The venv comes first: when python -m venv fails, nothing else has been written.
+    for folder in plan.venvs:
+        create_venv(folder)
     for folder in plan.folders:
         folder.mkdir(parents=True, exist_ok=True)
     for path, data in plan.writes.items():
@@ -1032,10 +1160,10 @@ def apply_plan(plan: Plan) -> None:
 
 
 def initialize(manifest_path: Path, root: Path, apply: bool, out: Callable[[str], None] = print,
-               name_prefix: str | None = None) -> int:
+               name_prefix: str | None = None, venv: Any = NOT_ASKED) -> int:
     """Return 0 when planned or done, 3 when done with only placeholders left to fill, 1 on other validation
     failures and 2 on refusal."""
-    return execute(lambda where=root: build_plan(manifest_path, where, name_prefix), manifest_path, apply, out)
+    return execute(lambda where=root: build_plan(manifest_path, where, name_prefix, venv), manifest_path, apply, out)
 
 
 def repeat_check(report: V.Report, builder: Callable[[Path], Plan], root: Path) -> None:
@@ -1057,6 +1185,11 @@ def repeat_check(report: V.Report, builder: Callable[[Path], Plan], root: Path) 
 def execute(builder: Callable[..., Plan], manifest_path: Path, apply: bool, out: Callable[[str], None]) -> int:
     try:
         plan = builder()
+    except VenvUndecided as exc:
+        for line in exc.lines:
+            out(f"QUESTION {line}")
+        out(f"REFUSED  {exc}")
+        return 2
     except (OSError, ValueError, KeyError) as exc:
         out(f"REFUSED  {type(exc).__name__}: {exc}")
         return 2
@@ -1069,17 +1202,23 @@ def execute(builder: Callable[..., Plan], manifest_path: Path, apply: bool, out:
         f"mkdir={len(plan.folders)} link={len(plan.links)} conflicts={len(plan.conflicts)}"
     )
     if plan.conflicts:
-        out("REFUSED  resolve the conflicts above; nothing was written")
+        out("REFUSED  nothing was written. Resolve each conflict where it is: change the named file's value to the "
+            "manifest's, or the manifest to match the file, then run setup again. Never move or recycle a file to get "
+            "past a conflict: setup writes nothing while one is left, so the file would just be gone")
         return 2
     if not apply:
         out("DRY-RUN  nothing was written; rerun with --apply to make these changes")
         return 0
-    apply_plan(plan)
+    try:
+        apply_plan(plan)
+    except (OSError, SetupError) as exc:
+        out(f"FAILED   {exc}")
+        return 1
     report = V.validate_setup(Path(os.path.abspath(manifest_path)), plan.root)
     repeat_check(report, builder, plan.root)
     for check in report.checks:
         out(f"{check.status.upper():8} {check.code}: {check.detail}")
-    out(f"SUMMARY passed={report.count('passed')} failed={report.count('failed')} skipped={report.count('skipped')} not-run={report.count('not-run')}")
+    out(V.summary_line(report))
     remaining = report.failed_codes - {"context_placeholders"}
     if remaining:
         return 1
@@ -1172,7 +1311,9 @@ FIXTURE_PROFILE = "Fixture Developer PowerShell"
 
 def fixture_manifest(
     base: Path, template: str, hub: int = 0, launcher: bool = False, skill: bool = False, terminal: bool = False,
+    venv: Any = None,
 ) -> tuple[Path, Path]:
+    """venv is the manifest's workspace.python_venv; with terminal, a stand-in venv of the fixture's own when None."""
     base.mkdir(parents=True, exist_ok=True)
     root = base / "Fixture_Project"
     source = base / "fixture-source"
@@ -1212,9 +1353,11 @@ def fixture_manifest(
         manifest["workspace"]["terminal"] = {
             "profile_name": FIXTURE_PROFILE,
             "developer_shell": True,
-            "python_venv": str(Path(sys.executable).parent.parent),
             "environment": {"FIXTURE_PROJECT_ROOT": manifest["workspace"]["terminal_cwd"]},
         }
+        if venv is None:
+            venv = {"path": str(stand_in_venv(base / "venv")), "create": False}
+    manifest["workspace"]["python_venv"] = venv
     if skill:
         target = base / "skills" / "fixture-skill"
         target.mkdir(parents=True, exist_ok=True)
@@ -1223,6 +1366,15 @@ def fixture_manifest(
     path = base / "manifest.json"
     path.write_bytes(json_bytes(manifest))
     return path, root
+
+
+def stand_in_venv(folder: Path) -> Path:
+    """A folder with the pyvenv.cfg and interpreter file that setup and the validator look for, made in no time."""
+    interpreter = Path(V.venv_interpreter(str(folder)))
+    interpreter.parent.mkdir(parents=True, exist_ok=True)
+    interpreter.write_bytes(b"")
+    (folder / "pyvenv.cfg").write_text("home = fixture\n", encoding="utf-8", newline="\n")
+    return folder
 
 
 def tree_hashes(root: Path) -> dict[str, str]:
@@ -1258,9 +1410,12 @@ DECISIONS_TRIGGER = (
     "- [context/OWNER_DECISIONS.md](context/OWNER_DECISIONS.md): Open when the owner's intent, authorization or an earlier ruling matters; "
     "it holds the owner's rules as short statements, each with its ID, type, tags, last edited date, origin message and lint."
 )
-DECISIONS_RULE = "Manage definitions, universal rules, features, blockers, gotchas, vulnerabilities and owner decisions with `context/scripts/<name>.py`, as `context/manuals/<name>.md` shows."
+DECISIONS_RULE = "Manage definitions, universal rules, features, blockers, gotchas, debrief entries, vulnerabilities and owner decisions with `context/scripts/<name>.py`, as `context/manuals/<name>.md` shows."
 # The rules from universal-defaults.md, in its order, as a new project's UNIVERSAL.md holds them.
 EVERY_PROJECT_RULES = (
+    "The safety rules outrank every other rule.",
+    "Ask the owner before every new install of any kind, and install nothing without the owner's yes.",
+    "When an action could harm the host machine or its environment, explain the risk to the owner and wait for the owner's decision before acting.",
     "Current owner instructions control; preserve settled decisions and concurrent work.",
     "Before acting, state the scope.",
     "Do not make uninformed decisions.",
@@ -1274,6 +1429,7 @@ EVERY_PROJECT_RULES = (
     "Before authorized delegation, define the allowed and forbidden paths, decisions, scope and limits.",
     "After compaction, reopen the project's AGENTS.md or CLAUDE.md, its Resume State and the evidence a summary points to before acting.",
     "Own every problem you find and fix its cause: inside the scope, fix it; outside, propose the fix and make it once approved. Keep working through authorized tasks.",
+    "Unless owner explicitly approves duplication with proper attribution, do not duplicate copyrighted code or prose.",
     DECISIONS_RULE,
     "Ask questions directly in chat as numbered complete questions with options and a recommendation.",
     "Don't ask what the owner's answers, the codebase's direction or approved references already settle.",
@@ -1318,7 +1474,7 @@ def run_self_test(work: Path) -> int:
             "apply ends with what is still open and who does it: placeholders, the hook files, Codex project trust, "
             f"Codex hook trust, Claude Code workspace trust, the launcher and the hook check ({steps})",
         )
-        rows = [line for line in printed if line.split(" ", 1)[0] in ("PASSED", "FAILED", "SKIPPED", "NOT-RUN")]
+        rows = [line for line in printed if line.split(" ", 1)[0] in ("PASSED", "FAILED", "SKIPPED", "NOT-RUN", "WARNING")]
         standalone = V.validate_setup(manifest, root)
         repeated = [line for line in rows if " setup_idempotence:" in line]
         expect(
@@ -1368,9 +1524,17 @@ def run_self_test(work: Path) -> int:
         ]
         expect(
             "init_document_routes",
-            all(names == ["DEFINITIONS.md", "UNIVERSAL.md", "FEATURES.md", "BLOCKERS.md", "GOTCHA.md", "VULNERABILITIES.md",
+            all(names == ["DEFINITIONS.md", "UNIVERSAL.md", "FEATURES.md", "BLOCKERS.md", "GOTCHA.md", "DEBRIEF.md", "VULNERABILITIES.md",
                           "OWNER_DECISIONS.md", "TASKS.json"] for names in routed),
             f"both routers open with the context document routes in the owner's order: {routed}",
+        )
+        first_sections = [re.findall(r"^## (.+)$", text, re.M)[:2] for text in routers]
+        expect(
+            "init_code_precedence_first",
+            all(sections == ["When Documentation and Code Disagree", "Context Documents"] for sections in first_sections)
+            and all("follow the conventions used in the existing code" in text
+                    and "The owner's rules and requests are not documentation" in text for text in routers),
+            f"both routers open with the documentation and code section, then Context Documents: {first_sections}",
         )
         expect(
             "init_tasks_and_hooks",
@@ -1399,7 +1563,7 @@ def run_self_test(work: Path) -> int:
         headers = {
             "AGENTS.md": "router", "CLAUDE.md": "router", "PROJECT_BRIEF.md": "project-brief",
             "context/DEFINITIONS.md": "definitions",
-            "context/FEATURES.md": "features", "context/BLOCKERS.md": "blockers", "context/GOTCHA.md": "gotcha",
+            "context/FEATURES.md": "features", "context/BLOCKERS.md": "blockers", "context/GOTCHA.md": "gotcha", "context/DEBRIEF.md": "debrief",
             "context/VULNERABILITIES.md": "vulnerabilities", "context/UNIVERSAL.md": "universal",
             "context/OWNER_DECISIONS.md": "owner-decisions", "context/CHECKPOINT_CLAUDE.md": "checkpoint", "context/CHECKPOINT_CODEX.md": "checkpoint",
         }
@@ -1476,6 +1640,9 @@ def run_self_test(work: Path) -> int:
                          "source": {"log": session.as_posix(), "line": 2, "words": "The export check passed."}},
             "gotcha": {**common, "status": "open", "failure": ["No or Incomplete Verification"], "codebase": [], "text": "A check was claimed without running it.",
                        "source": {"log": session.as_posix(), "line": 2, "words": "The export check passed."}},
+            "debrief": {"action": "add", "path": ".", "kind": "constraint", "date": day, "task": None, "topic": "export",
+                        "subtopic": ["format"], "codebase": ["CLAUDE.md"], "text": "The export format is fixed by its readers.",
+                        "source": {"log": session.as_posix(), "line": 1, "words": "Keep the export format stable."}},
             "vulnerabilities": {**common, "status": "open", "codebase": [], "text": "The export path is built from request text.",
                                 "source": {"log": session.as_posix(), "line": 2, "words": "The export check passed."}},
             "universal": {"action": "add", "strength": "MUST", "type": "duty", "tags": ["implementation"], "date": day,
@@ -1563,7 +1730,7 @@ def run_self_test(work: Path) -> int:
         expect(
             "init_split_root",
             status == PLACEHOLDERS_LEFT and codes == {"context_placeholders"} and not loose
-            and docs == ["BLOCKERS.md", "CHECKPOINT_CLAUDE.md", "CHECKPOINT_CODEX.md", "DEFINITIONS.md", "FEATURES.md","GOTCHA.md", "OWNER_DECISIONS.md", "TASKS.json", "TOOLS", "TOOLS.yaml", "UNIVERSAL.md", "VULNERABILITIES.md", "manuals", "scripts"],
+            and docs == ["BLOCKERS.md", "CHECKPOINT_CLAUDE.md", "CHECKPOINT_CODEX.md", "DEBRIEF.md", "DEFINITIONS.md", "FEATURES.md","GOTCHA.md", "OWNER_DECISIONS.md", "TASKS.json", "TOOLS", "TOOLS.yaml", "UNIVERSAL.md", "VULNERABILITIES.md", "manuals", "scripts"],
             f"setup with separate context and source roots leaves only placeholders and starts context/ with the main documents (failed {sorted(codes)}, docs {docs}, loose {loose})",
         )
 
@@ -1578,17 +1745,14 @@ def run_self_test(work: Path) -> int:
         expect("init_merge_preserves", status == PLACEHOLDERS_LEFT and kept, "Claude keys and denials the manifest does not name are kept in the merge")
 
         outcomes = []
-        for label, relative in (("relative-python", "tools/python.exe"), ("relative-python-other", "other/python.exe")):
+        for label, relative in (("relative-python", "tools"), ("relative-python-other", "other")):
             manifest, root = fixture_manifest(temporary / label, "setup-manifest.template.json")
             data = json.loads(manifest.read_text(encoding="utf-8"))
-            interpreter = root / "tools" / "python.exe"
-            interpreter.parent.mkdir(parents=True)
-            interpreter.write_bytes(b"")
-            data["workspace"]["python_interpreter"] = str(interpreter)
+            data["workspace"]["python_venv"] = {"path": str(stand_in_venv(root / "tools")), "create": False}
             manifest.write_bytes(json_bytes(data))
             workspace_file = V.project_path(root, data["paths"]["workspace"])
             workspace_file.parent.mkdir(parents=True, exist_ok=True)
-            value = "${workspaceFolder:Fixture_Project}/" + relative
+            value = V.venv_interpreter("${workspaceFolder:Fixture_Project}/" + relative)
             workspace_file.write_bytes(json_bytes({
                 "folders": [{"name": "Fixture_Project", "path": ".."}],
                 "settings": {"python.defaultInterpreterPath": value},
@@ -1600,6 +1764,121 @@ def run_self_test(work: Path) -> int:
             "init_relative_python",
             outcomes[0] == (PLACEHOLDERS_LEFT, True) and outcomes[1] == (2, True),
             f"a ${{workspaceFolder:...}} interpreter that resolves to the manifest's is kept, and one that resolves elsewhere is refused {outcomes}",
+        )
+
+        # The project's venv: asked while undecided, made when the owner says so, and switched in place.
+        base = temporary / "venv-ask"
+        manifest, root = fixture_manifest(base, "setup-manifest.template.json", venv=V.VENV_ASK)
+        printed = []
+        status = initialize(manifest, root, apply=True, out=printed.append)
+        questions = [line for line in printed if line.startswith("QUESTION ")]
+        expect(
+            "init_venv_asked",
+            status == 2 and not root.exists() and len(questions) == 2 and VENV_EXISTING_QUESTION in questions[0]
+            and "Would you like to create a new venv for this project" in questions[1]
+            and printed[-1].startswith("REFUSED") and "changes no PATH" in printed[-1],
+            f"an undecided venv refuses before writing and prints the two questions for the owner ({printed})",
+        )
+        saved_devroot = os.environ.get("DEVROOT")
+        os.environ["DEVROOT"] = str(temporary / "devroot")
+        try:
+            default = default_venv(root, "")
+            existing = stand_in_venv(temporary / "venv-existing")
+
+            def scripted(replies: list[str]) -> Callable[[str], str]:
+                return lambda _prompt: replies.pop(0)
+
+            answers = {
+                "existing": ask_venv(default, scripted(["y", str(existing)])),
+                "existing-retry": ask_venv(default, scripted(["y", str(temporary), "", str(existing)])),
+                "create": ask_venv(default, scripted(["n", ""])),
+                "none": ask_venv(default, scripted(["", "n"])),
+            }
+            printed = []
+            status = initialize(manifest, root, apply=False, out=printed.append, venv=answers["create"])
+        finally:
+            if saved_devroot is None:
+                os.environ.pop("DEVROOT", None)
+            else:
+                os.environ["DEVROOT"] = saved_devroot
+        wanted_existing = {"path": str(existing), "create": False}
+        expect(
+            "init_venv_answers",
+            default == temporary / "devroot" / "Python" / "venvs" / "fixture_project"
+            and answers == {"existing": wanted_existing, "existing-retry": wanted_existing,
+                            "create": {"path": str(default), "create": True}, "none": None}
+            and status == 0 and not root.exists()
+            and any(line.startswith("UPDATE") and "the owner's answer" in line for line in printed)
+            and any(line.startswith("CREATE") and str(default) in line and "PATH is not changed" in line for line in printed),
+            f"the terminal answers give an existing venv, a new one under DEVROOT or none, and the plan saves the "
+            f"answer and makes the venv only with --apply ({answers}, {default}, exit {status})",
+        )
+
+        base = temporary / "venv-create"
+        made = base / "made-venv"
+        manifest, root = fixture_manifest(base, "setup-manifest.template.json", terminal=True,
+                                          venv={"path": str(made), "create": True})
+        status = initialize(manifest, root, apply=True, out=quiet)
+        settings = json.loads(V.project_path(root, ".vscode/project.code-workspace").read_text(encoding="utf-8"))["settings"]
+        again = build_plan(manifest, root)
+        expect(
+            "init_venv_created",
+            status == PLACEHOLDERS_LEFT and (made / "pyvenv.cfg").is_file() and Path(V.venv_interpreter(str(made))).is_file()
+            and settings.get("python.defaultInterpreterPath") == V.venv_interpreter(str(made))
+            and settings.get(V.WINDOWS_TERMINAL_ENV, {}).get("PROJECT_PYTHON_VENV") == str(made)
+            and not again.venvs and not again.conflicts,
+            f"create true makes the venv with python -m venv, points the interpreter and the terminal at it, and a "
+            f"second run keeps it (exit {status}, venvs again {again.venvs}, conflicts {again.conflicts})",
+        )
+
+        other = stand_in_venv(base / "other-venv")
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data["workspace"]["python_venv"] = {"path": str(other), "create": False}
+        manifest.write_bytes(json_bytes(data))
+        printed = []
+        refused = initialize(manifest, root, apply=False, out=printed.append)
+        conflicts = [line for line in printed if line.startswith("CONFLICT")]
+        workspace_file = V.project_path(root, ".vscode/project.code-workspace")
+        workspace = json.loads(workspace_file.read_text(encoding="utf-8"))
+        workspace["settings"]["python.defaultInterpreterPath"] = V.venv_interpreter(str(other))
+        workspace["settings"][V.WINDOWS_TERMINAL_ENV]["PROJECT_PYTHON_VENV"] = str(other)
+        workspace_file.write_bytes(json_bytes(workspace))
+        resolved = initialize(manifest, root, apply=True, out=quiet)
+        expect(
+            "init_venv_switched",
+            refused == 2 and len(conflicts) == 2 and "Never move or recycle a file" in printed[-1]
+            and resolved == PLACEHOLDERS_LEFT and (made / "pyvenv.cfg").is_file(),
+            f"switching venvs is refused with one conflict for the interpreter and one for the terminal's venv, and "
+            f"setting those two values in the workspace file resolves it ({conflicts}, exit {refused} then {resolved})",
+        )
+
+        outcomes = []
+        for label, venv_value, legacy in (
+            ("venv-missing", {"path": "missing-venv", "create": False}, None),
+            ("venv-not-empty", {"path": "full", "create": True}, None),
+            ("venv-legacy", None, {"python_interpreter": sys.executable}),
+            ("venv-bad", {"path": "x"}, None),
+        ):
+            base = temporary / label
+            manifest, root = fixture_manifest(base, "setup-manifest.template.json")
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            if venv_value is not None and "path" in venv_value:
+                venv_value["path"] = str(base / venv_value["path"])
+            if label == "venv-not-empty":
+                (base / "full").mkdir()
+                (base / "full" / "keep.txt").write_text("keep\n", encoding="utf-8")
+            data["workspace"].pop("python_venv")
+            data["workspace"].update(legacy or {"python_venv": venv_value})
+            manifest.write_bytes(json_bytes(data))
+            printed = []
+            status = initialize(manifest, root, apply=True, out=printed.append)
+            outcomes.append((label, status, root.exists(), printed[-1][:200]))
+        expect(
+            "init_venv_refused",
+            all(status == 2 and not exists for _, status, exists, _ in outcomes)
+            and "replaced by workspace.python_venv" in outcomes[2][3],
+            f"a missing venv, a full folder to make one in, the replaced python_interpreter and a malformed value are "
+            f"refused before writing: {outcomes}",
         )
 
         base = temporary / "conflict"
@@ -1844,7 +2123,7 @@ def run_self_test(work: Path) -> int:
                 f"holds names the scripts and the project root in both routers' commands (unset {unset}, exit {status})",
             )
 
-        # Each shell reads every command the routers give: its parser accepts all eight, and the task list's command,
+        # Each shell reads every command the routers give: its parser accepts all nine, and the task list's command,
         # run with --schema, finds the interpreter and the script through the variables.
         commands = {shell: sorted({line for text in written[shell][2] for line in ROUTER_COMMAND.findall(text)})
                     for shell in COMMAND_SHELLS}
@@ -1867,7 +2146,7 @@ def run_self_test(work: Path) -> int:
             )
             expect(
                 f"init_commands_{shell}",
-                len(commands[shell]) == 8 and not bad and ran.returncode == 0 and ran.stdout.lstrip().startswith("{"),
+                len(commands[shell]) == 9 and not bad and ran.returncode == 0 and ran.stdout.lstrip().startswith("{"),
                 f"{program} parses all {len(commands[shell])} router commands and runs the task list's with --schema "
                 f"(parse errors: {bad[:200] or 'none'}; run exit {ran.returncode}: {(ran.stderr or ran.stdout).strip()[:200]})",
             )
@@ -1927,8 +2206,19 @@ def setup_main(args: argparse.Namespace) -> int:
     if args.manifest is None or args.project_root is None:
         print("REFUSED  --manifest and --project-root are required unless --self-test is used")
         return 2
-    return initialize(Path(os.path.abspath(args.manifest)), Path(os.path.abspath(args.project_root)), args.apply,
-                      name_prefix=args.name_prefix)
+    manifest_path, root = Path(os.path.abspath(args.manifest)), Path(os.path.abspath(args.project_root))
+    venv: Any = NOT_ASKED
+    if sys.stdin.isatty() and sys.stderr.isatty():
+        # Someone is at the terminal: ask the venv questions here. An agent's run gets them as QUESTION lines instead.
+        try:
+            data = V.strict_json(manifest_path.read_bytes(), "setup manifest")
+            undecided = V.python_venv(V.require_mapping(data.get("workspace"), "workspace")) == V.VENV_ASK
+        except (OSError, ValueError, AttributeError):
+            undecided = False  # planning reports what is wrong with the manifest
+        if undecided:
+            prefix = args.name_prefix or str((data.get("project") or {}).get("name_prefix") or "")
+            venv = ask_venv(default_venv(root, prefix), terminal_read)
+    return initialize(manifest_path, root, args.apply, name_prefix=args.name_prefix, venv=venv)
 
 
 if __name__ == "__main__":

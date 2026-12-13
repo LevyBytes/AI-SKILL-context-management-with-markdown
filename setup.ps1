@@ -445,7 +445,7 @@ function Invoke-Setup {
             variables = $state; python = $python; venv = $(if ($haveVenv) { $venvPython } else { $null })
             nuget_org = $(if ($needPython) { $reason = Test-Reachable $PythonIndex; if ($reason) { "unreachable: $reason" } else { 'reachable' } } else { $null })
             questions = $questions
-            next = 'Ask the owner these questions, write the answers as one JSON object keyed by id, and run setup.cmd -Answers <file> to see the plan, then with -Apply. setup.py may then ask its own questions in the same way.'
+            next = 'Ask the owner these questions, write the answers as one JSON object keyed by id, and run setup.cmd -Answers <file> to see the plan; show the owner the whole plan, and run again with -Apply only after the owner''s yes. setup.py may then ask its own questions in the same way.'
         }
         Write-Line ($report | ConvertTo-Json -Depth 5)
         return 0
@@ -568,7 +568,7 @@ function Invoke-Setup {
             foreach ($name in $VariableNames) { Set-Item -Path "Env:$name" -Value $chosen[$name] }
             return (Invoke-Native $venvPython @('-X', 'utf8', '-I', '-B', $SetupPy, '--answers', $Answers))
         }
-        Write-Line 'Nothing was changed. setup.py plans the rest once the venv exists. Run again with -Apply to carry out this plan.'
+        Write-Line 'Nothing was changed. setup.py plans the rest once the venv exists. Show the owner this whole plan, and run again with -Apply only after the owner''s yes.'
         return 0
     }
     if (-not $Answers) {

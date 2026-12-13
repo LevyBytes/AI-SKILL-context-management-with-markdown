@@ -18,7 +18,7 @@ Run `scripts\validate-project-setup.py` with Python 3.12 or newer, giving it the
 
 It refuses duplicate JSON keys, constants outside the JSON standard and TOML that does not parse, and it reads TOML with the standard library's `tomllib` in the interpreter that runs it.
 
-It resolves the workspace folders before comparing their order with the manifest's, and requires every declared root to exist. When `project.name_prefix` is not empty, the project folder's name must start with it. Python and harness settings are checked only where the manifest declares them. Each harness's access roots, Codex's `exclude_tmpdir_env_var` and the temp folders are checked separately.
+It resolves the workspace folders before comparing their order with the manifest's, and requires every declared root to exist. When `project.name_prefix` is not empty, the project folder's name must start with it. Python and harness settings are checked only where the manifest declares them. For the project's venv, `python_venv` fails while `workspace.python_venv` is undecided or names a folder with no `pyvenv.cfg`, `python_path_resolved` fails when the workspace's interpreter is not the venv's, and `python_venv_separate` warns when the venv is the one that runs the context scripts. Each harness's access roots, Codex's `exclude_tmpdir_env_var` and the temp folders are checked separately.
 
 The workspace's `files.eol` setting and the manifest must both select LF as the line ending for text files.
 
@@ -40,7 +40,7 @@ When `context.document_frontmatter` is `true`, `Document Type`, `description` an
 
 When `skill_links` or `skill_sources` gives any links, each link must sit directly in `.claude/skills` or `.agents/skills` inside the context root and resolve to its absolute target, the target must hold `SKILL.md`, and the workspace's `search.exclude` must name the link. The validator expands `skill_sources` on each run, as [Skill links](skill-links.md) explains.
 
-`context.docs_folder` must be a relative folder inside the context root that exists and holds `DEFINITIONS.md`, `UNIVERSAL.md`, `FEATURES.md`, `BLOCKERS.md`, `GOTCHA.md` and `VULNERABILITIES.md`. A manifest that still declares the retired `features_index`, `feature_documents`, `documents.workspace_feature` or `issue_records` fails. The lints of [`definitions.py`](context_management/definitions.md), [`universal.py`](context_management/universal.md), [`features.py`](context_management/features.md), [`blockers.py`](context_management/blockers.md), [`gotcha.py`](context_management/gotcha.md) and [`vulnerabilities.py`](context_management/vulnerabilities.md) run on that folder, each reported under `definitions_documents`, `universal_documents`, `features_documents`, `blockers_documents`, `gotcha_documents` or `vulnerabilities_documents` with the lint's own findings, and every router must link the six main documents. The lints read no session log; each manual gives the lint's `--verify-sources`, which does.
+`context.docs_folder` must be a relative folder inside the context root that exists and holds `DEFINITIONS.md`, `UNIVERSAL.md`, `FEATURES.md`, `BLOCKERS.md`, `GOTCHA.md`, `DEBRIEF.md` and `VULNERABILITIES.md`. A manifest that still declares the retired `features_index`, `feature_documents`, `documents.workspace_feature` or `issue_records` fails. The lints of [`definitions.py`](context_management/definitions.md), [`universal.py`](context_management/universal.md), [`features.py`](context_management/features.md), [`blockers.py`](context_management/blockers.md), [`gotcha.py`](context_management/gotcha.md), [`debrief.py`](context_management/debrief.md) and [`vulnerabilities.py`](context_management/vulnerabilities.md) run on that folder, each reported under `definitions_documents`, `universal_documents`, `features_documents`, `blockers_documents`, `gotcha_documents`, `debrief_documents` or `vulnerabilities_documents` with the lint's own findings, and every router must link the seven main documents. The lints read no session log; each manual gives the lint's `--verify-sources`, which does.
 
 When the Windows launcher is enabled, it must be a `.cmd` file directly in the context root, with LF line endings and no BOM. Its workspace file, Claude temp folder and `launcher.code_exe` must match the manifest, and its lines must match the template exactly: it finds `Code.exe` from `launcher.code_exe`, then beside the `code.cmd` on PATH, then in the user and system installations, starts it with `--preserve-env`, and stops with a message when none is found instead of opening the workspace without the project's environment. The validator never runs the launcher.
 
@@ -56,6 +56,7 @@ The validator writes nothing but the `--report` file, and at the end it checks t
 - `failed`: the setup breaks the manifest, or a file cannot be parsed safely.
 - `skipped`: the check does not apply to the selected profile.
 - `not-run`: the evidence was not gathered, such as opening a window, starting a terminal, a hook file or trust the owner has not given yet, or, when the validator runs alone, a second setup run; setup's `--apply` plans that second run itself.
+- `warning`: something the owner should know that breaks nothing, such as a project sharing the context scripts' venv. It changes no exit status.
 
 Each result is printed with its reason, followed by the count of each kind; the exit code is not zero when a required check fails.
 
@@ -71,6 +72,6 @@ The self-test checks each expected failure code and a nonzero exit, and does not
 
 ## What validation does not show
 
-Record the interpreter version, the exact commands and the passed, failed, skipped and not-run results, each counted separately, in the task's evidence. `--report <file>` on the validator, the setup script and `check_hooks.py` writes that record itself: a new file, UTF-8 with LF, holding the command line, the interpreter, the exit status and the full output. It refuses a file that already exists.
+Record the interpreter version, the exact commands and the passed, failed, skipped, not-run and warning results, each counted separately, in the task's evidence. `--report <file>` on the validator, the setup script and `check_hooks.py` writes that record itself: a new file, UTF-8 with LF, holding the command line, the interpreter, the exit status and the full output. It refuses a file that already exists.
 
 Passing validation does not show that the source builds, what Git holds, that the harness terminals or VS Code start, or anything about deployment, remote CI, publication or whether the project's content is right.

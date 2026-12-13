@@ -18,7 +18,8 @@ Usage (run the script by its path, with the interpreter named):
   python study_fetch.py <arXiv-ID|DOI|OpenAlex-ID|PMC-ID|pmid:N|URL> --out-dir <research-store>
                         [--field <subject>/<topic>] [--kind study|opinion|documentation] [--name <folder-name>]
                         [--title <title>] [--page <saved-page>]
-                        [--add-file <path> ...] [--no-document] [--keys <keys-folder>] [--plan]
+                        [--add-file <path> ...] [--downloaded-from <address>] [--no-document]
+                        [--keys <keys-folder>] [--plan]
   python study_fetch.py --links <links-file> --out-dir <research-store> [--keys <keys-folder>] [--plan]
   python study_fetch.py --check-keys [--keys <keys-folder>]
   python study_fetch.py --self-test --work <empty folder>
@@ -93,14 +94,16 @@ Notes for agents driving this script
     and then replaced. The root, tree, field and work folders must be plain directories, not symlinks or junctions.
   - --add-file copies a local file into the work's folder under its own name, and --add-file-as <name> <path> under a
     name you give, such as <key>.paper.pdf for a generic paper.pdf; both record the source path and SHA-256. The same
-    bytes under that name are skipped; different bytes stop the script. Keep any later material built from a work in
-    its folder.
+    bytes under that name are skipped; different bytes stop the script. --downloaded-from <address> adds the web
+    address the files were downloaded from in a browser, such as a ResearchGate page, to each one's source. Keep any
+    later material built from a work in its folder.
   - The study itself: a study's record names in "document" the file that is the study, HTML by preference, else PDF.
     A file the folder already has or that --add-file brings comes first: an HTML file that is not refused as below,
     else the folder's PDF when it holds exactly one, and a copy held under another name takes the study's own,
     <id>.html or <id>.pdf. Otherwise the script searches online: arXiv's HTML version and the HTML of OpenAlex's
-    locations (best_oa_location, every location, open_access.oa_url); then arXiv's PDF and the locations' PDFs; then
-    Semantic Scholar's open access PDF for the DOI; then the copies of the DOI that OpenAIRE lists, HTML before PDF;
+    locations (best_oa_location, every location not marked closed, open_access.oa_url); then arXiv's PDF and the
+    locations' PDFs; then Semantic Scholar's open access PDF for the DOI; then the copies of the DOI that OpenAIRE
+    lists, HTML before PDF;
     and only then CORE's records of the DOI (full-text links and repository files, HTML before PDF, then, with a CORE
     key, CORE's own API download for a record with a downloadUrl, as CORE's download policy asks), since CORE allows
     few requests and answers slowly. A refused page's citation_pdf_url, where Google Scholar asks an abstract page to
@@ -108,15 +111,19 @@ Notes for agents driving this script
     each candidate gets 30 seconds. A PDF is a file that starts with %PDF-. An HTML page is refused when it is not an
     HTML page (JATS XML is not), when its title is a bot check's, or when it is empty, without readable text; the
     first candidate not refused is saved as <id>.html or <id>.pdf with its address. Nothing checks that the copy is
-    the study. With no copy the work is still saved, "document" is "", and "document_search" records the date and
-    every candidate with what each turned out to be, so a later run can try again. Web pages and --no-document skip
-    this.
+    the study. A paywalled publisher's page is never requested: a location OpenAlex marks closed, often a doi.org
+    redirect, is left out, and an address on ScienceDirect (sciencedirect.com or linkinghub.elsevier.com, where
+    doi.org sends Elsevier's DOIs) is recorded as not requested. So is a ResearchGate page, which shows scripts a
+    security check; its PDF is downloaded in a browser and added with --add-file and --downloaded-from. With no copy
+    the work is still saved, "document" is "", and "document_search" records the date and every candidate with what
+    each turned out to be, so a later run can try again. Web pages and --no-document skip this.
   - Links: --links <file> saves every work a JSON object names, from each work's scholarly ID to the addresses found
     for it elsewhere, such as by a search engine or in a session's earlier fetches, each an address or {"url": ...,
     "found_by": ...}; a found_by of Bing gives the label "Bing link". The links supplement the platforms and never
     replace them: they are tried, in their order and then the PDFs their refused pages declare, only after every
     platform above finds no copy, and the same way. One prefetch covers every DOI; works are saved one at a time,
-    those already stored first.
+    those already stored first. The run ends by listing, for each work left without a copy, its ResearchGate pages to
+    download in a browser.
   - References: a study's REFERENCES.json, written once, lists its references: the list its publisher filed with
     Crossref, in order, each with its DOI and text, and OpenAlex's ID, title and year for each cited DOI OpenAlex has;
     without a Crossref list, the works OpenAlex records as cited; without those, the list items under the references
@@ -254,6 +261,14 @@ CORE_PAGE = BATCH_MAX  # results per CORE batch search, the limit in CORE_BATCH_
 S2_BATCH_SIZE = BATCH_MAX  # DOIs per Semantic Scholar batch request in prefetch
 S2_INTERVAL = 1.1  # Semantic Scholar: a key allows one request a second across all endpoints; keyless callers share one
 DOC_TIMEOUT = 30  # seconds a candidate copy of the study gets, so a site that hangs does not hold a study up
+# Sites whose pages are never requested as a study's copy. ScienceDirect, where doi.org sends Elsevier's DOIs through
+# linkinghub.elsevier.com, sells access to most studies it holds and refuses scripted requests. ResearchGate holds many
+# authors' own free copies but shows scripts a security check, so its PDF is downloaded in a browser and added.
+PAYWALLED_SITES = ("sciencedirect.com", "linkinghub.elsevier.com")
+BROWSER_SITES = ("researchgate.net",)
+PAYWALLED_NOTE = "not requested: a paywalled publisher's page; look for the authors' free copy, such as on ResearchGate"
+BROWSER_NOTE = ("not requested: ResearchGate shows scripts a security check; download its PDF in a browser and add it "
+                "with --add-file and --downloaded-from")
 CROSSREF_INTERVAL = 0.25  # Crossref's public pool: 5 single-record requests a second, one at a time
 OPENALEX_BATCH = BATCH_MAX  # IDs or DOIs per OpenAlex list request when filling in references
 OPENALEX_INTERVAL = 0.11  # OpenAlex allows 10 requests a second per IP address; list requests start this far apart
@@ -1209,8 +1224,19 @@ def _unique(items: list) -> list:
     return kept
 
 
+def unrequested(url: str) -> str:
+    """Why the script never requests an address, or "": a paywalled publisher's page, such as ScienceDirect's, or a page
+    of a site that shows scripts a security check, ResearchGate's, whose copy is downloaded in a browser."""
+    host = (urllib.parse.urlsplit(url or "").hostname or "").lower()
+    for sites, note in ((PAYWALLED_SITES, PAYWALLED_NOTE), (BROWSER_SITES, BROWSER_NOTE)):
+        if any(host == site or host.endswith("." + site) for site in sites):
+            return note
+    return ""
+
+
 def document_sources(ids: dict, arxiv_meta: dict, openalex: dict) -> tuple:
-    """Return (HTML candidates, PDF candidates) from arXiv and OpenAlex's locations, as (label, URL) pairs."""
+    """Return (HTML candidates, PDF candidates) from arXiv and OpenAlex's locations, as (label, URL) pairs. A location
+    OpenAlex marks closed (is_oa false) is a publisher's paywalled page, often a doi.org redirect, and is left out."""
     html_urls, pdf_urls = [], []
     arxiv_id = ids.get("arxiv")
     if arxiv_id:
@@ -1219,7 +1245,7 @@ def document_sources(ids: dict, arxiv_meta: dict, openalex: dict) -> tuple:
         html_urls.append(("arXiv", "https://arxiv.org/html/{0}{1}".format(arxiv_id, suffix)))
         pdf_urls.append(("arXiv", "https://arxiv.org/pdf/{0}{1}".format(arxiv_id, suffix)))
     for location in [openalex.get("best_oa_location")] + list(openalex.get("locations") or []):
-        if isinstance(location, dict):
+        if isinstance(location, dict) and location.get("is_oa") is not False:
             html_urls.append(("OpenAlex", location.get("landing_page_url")))
             pdf_urls.append(("OpenAlex", location.get("pdf_url")))
     html_urls.append(("OpenAlex", (openalex.get("open_access") or {}).get("oa_url")))
@@ -1444,9 +1470,17 @@ def find_document(ids: dict, arxiv_meta: dict, openalex: dict, links: tuple = ()
     """Find the study itself, HTML before PDF from arXiv and OpenAlex's locations, then Semantic Scholar's open
     access PDF, then the copies OpenAIRE lists, HTML before PDF, then CORE's records, which CORE's tight request limit
     keeps for last, and only then the given links, (label, address) pairs found elsewhere, such as by a search engine
-    or in a session's fetches, in their order, followed by the PDFs their refused pages declare. Return
+    or in a session's fetches, in their order, followed by the PDFs their refused pages declare. A paywalled
+    publisher's page or a ResearchGate page is never requested and is listed once with why. Return
     ((extension, bytes, source URL) or None, [tried candidates with what each turned out to be])."""
-    tried = []
+    tried, noted = [], set()
+
+    def skipped(label: str, url: str) -> bool:
+        why = unrequested(url)
+        if why and url not in noted:
+            noted.add(url)
+            tried.append({"source": label, "url": url, "result": why})
+        return bool(why)
     html_urls, pdf_urls = document_sources(ids, arxiv_meta, openalex)
     stages = [(html_urls, "html"), (pdf_urls, "pdf"), ("Semantic Scholar", "pdf"), ("OpenAIRE", "html"),
               ("OpenAIRE", "pdf"), (None, "html"), (None, "pdf")]
@@ -1486,6 +1520,8 @@ def find_document(ids: dict, arxiv_meta: dict, openalex: dict, links: tuple = ()
             if (want, url) in attempted:
                 continue
             attempted.add((want, url))
+            if skipped(label, url):
+                continue
             found, why = fetch_document(label, url, want, declared if want == "html" else None)
             if found:
                 return (found[0], found[1], url), tried
@@ -1499,6 +1535,8 @@ def find_document(ids: dict, arxiv_meta: dict, openalex: dict, links: tuple = ()
             if (want, url) in attempted:
                 continue
             attempted.add((want, url))
+            if skipped(label, url):
+                continue
             host = (urllib.parse.urlsplit(url).hostname or "").lower()
             fetch_label = "arXiv" if host in ("arxiv.org", "www.arxiv.org") else label
             found, why = fetch_document(fetch_label, url, want, declared if stage is not declared else None)
@@ -2025,10 +2063,11 @@ def work_venue(work: dict, pmid: Optional[str]) -> str:
 def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files: tuple = (), want_document: bool = True,
                plan: bool = False, today: Optional[str] = None, kind: Optional[str] = None,
                page: Optional[str] = None, name: Optional[str] = None, links: tuple = (),
-               title: Optional[str] = None) -> dict:
+               title: Optional[str] = None, downloaded_from: Optional[str] = None) -> dict:
     """Fetch one study, opinion or documentation page and save or update its folder; return what was written. links,
     (label, address) pairs, are tried for the study itself after the platforms find no copy. title, the work's title
-    as published, replaces the source's and is recorded as given."""
+    as published, replaces the source's and is recorded as given. downloaded_from, the web address the added files
+    were downloaded from, such as a ResearchGate page, is recorded in each added file's source."""
     given_name = name
     given_title = None if title is None else re.sub(r"\s+", " ", title).strip()
     if given_title is not None and not comparable_title(given_title):
@@ -2043,6 +2082,13 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
     identifier = parse_identifier(value)
     if page is not None and identifier["type"] != "web":
         raise StudyError("--page is only for a web article's address.")
+    if downloaded_from is not None:
+        parts = urllib.parse.urlsplit(downloaded_from)
+        if not add_files:
+            raise StudyError("--downloaded-from names where the files --add-file brings came from; give --add-file.")
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise StudyError("--downloaded-from must be the http(s) address the file was downloaded from: {0!r}".format(
+                downloaded_from))
     locals_read = []
     for item in add_files:
         name, path = item if isinstance(item, tuple) else (None, item)
@@ -2183,7 +2229,8 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
             raise StudyError("{0} already holds a different {1}; rename the file to add it.".format(study_dir, name))
         if any(c[0] == name for c in copies):
             raise StudyError("Two --add-file paths share the name {0}.".format(name))
-        copies.append((name, data, "copied from " + source))
+        copies.append((name, data, ("downloaded from {0}, ".format(downloaded_from) if downloaded_from else "")
+                       + "copied from " + source))
 
     # The study itself: a file the work already has or gains in this run, otherwise an open copy found online. A copy
     # held under another name takes the study's own, <id>.html or <id>.pdf.
@@ -2212,7 +2259,7 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
             record["document"] = held
         elif plan:  # a plan reads the records but fetches no copy: it lists the addresses a run tries first
             html_urls, pdf_urls = document_sources(record["ids"], arxiv_meta, openalex)
-            tried = [{"source": label, "url": url, "result": "not fetched in a plan"}
+            tried = [{"source": label, "url": url, "result": unrequested(url) or "not fetched in a plan"}
                      for label, url in html_urls + pdf_urls + list(links)]
             record["document"] = ""
         else:
@@ -2379,6 +2426,9 @@ def main(argv=None) -> int:
     parser.add_argument("--add-file", action="append", default=[], help="local file to copy into the work's folder")
     parser.add_argument("--add-file-as", nargs=2, action="append", default=[], metavar=("NAME", "PATH"),
                         help="local file to copy into the work's folder under NAME")
+    parser.add_argument("--downloaded-from", metavar="ADDRESS",
+                        help="the web address the added files were downloaded from in a browser, such as a "
+                             "ResearchGate page; recorded in each added file's source")
     parser.add_argument("--no-document", action="store_true", help="skip fetching the study itself")
     parser.add_argument("--links", type=Path,
                         help="a JSON file from each work's ID to addresses found elsewhere, such as by a search engine "
@@ -2414,6 +2464,7 @@ def main(argv=None) -> int:
         others = [flag for flag, used in (("a work's ID", args.study), ("--field", args.field), ("--kind", args.kind),
                                           ("--name", args.name), ("--title", args.title), ("--page", args.page),
                                           ("--add-file", args.add_file or args.add_file_as),
+                                          ("--downloaded-from", args.downloaded_from),
                                           ("--no-document", args.no_document)) if used]
         if others or args.out_dir is None:
             print("error: --links names its own works and takes only --out-dir, --keys and --plan{0}".format(
@@ -2444,11 +2495,19 @@ def main(argv=None) -> int:
             else:
                 print("{0}: no copy accepted; {1} candidates tried".format(value, len(result["tried"])),
                       file=sys.stderr)
+        browser = [(value, entry["url"]) for value, result, why in results
+                   if not why and not result["record"].get("document")
+                   for entry in result["tried"] if entry.get("result") == BROWSER_NOTE]
         found = sum(1 for _, result, why in results if not why and result["record"].get("document"))
         failed = sum(1 for _, _, why in results if why)
         print("{0} works: {1} hold the study, {2} {3}, {4} failed".format(
             len(results), found, len(results) - found - failed, "to fetch" if args.plan else "without a copy",
             failed), file=sys.stderr)
+        if browser:
+            print("{0} ResearchGate page{1} to download in a browser, each PDF added with --add-file and "
+                  "--downloaded-from:".format(len(browser), "" if len(browser) == 1 else "s"), file=sys.stderr)
+            for value, url in browser:
+                print("  {0}: {1}".format(value, url), file=sys.stderr)
         return 1 if failed else 0
     if not args.study or args.out_dir is None:
         print("error: a work's ID or address and --out-dir are required; name the project's research folder",
@@ -2462,7 +2521,8 @@ def main(argv=None) -> int:
         use_keys(project_keys(args.keys))
         added = tuple(args.add_file) + tuple((name, path) for name, path in args.add_file_as)
         result = save_study(args.study, args.out_dir, args.field, added, not args.no_document, args.plan,
-                            kind=args.kind, page=args.page, name=args.name, title=args.title)
+                            kind=args.kind, page=args.page, name=args.name, title=args.title,
+                            downloaded_from=args.downloaded_from)
     except StudyError as err:
         print("error: {0}".format(err), file=sys.stderr)
         return 1
@@ -3150,8 +3210,9 @@ def run_self_test(work: Path) -> int:
                 and [f["source"] for f in record["files"] if f["name"] == "2609.26532.html"]
                 == ["https://arxiv.org/html/2609.26532v2"])
 
-    @check("study_pdf_fallback", "every OpenAlex location's page is tried before the PDFs; a bot check is refused "
-                                 "and a location's PDF is saved instead, without asking CORE; JATS XML is not HTML")
+    @check("study_pdf_fallback", "every open OpenAlex location's page is tried before the PDFs and a closed one never; "
+                                 "a bot check is refused and a location's PDF is saved instead, without asking CORE; "
+                                 "JATS XML is not HTML")
     def _():
         root, visited = temporary / "study-pdf", []
         pages = {landing: page("<title>Just a moment...</title>")}
@@ -3169,7 +3230,7 @@ def run_self_test(work: Path) -> int:
         jats = b'<!DOCTYPE article PUBLIC "-//NLM//DTD JATS"><article><body>' + full_text("Valuable Virality") + \
             b"</body></article>"
         return (record["document"] == "10.1509_jmr.13.0350.pdf"
-                and visited == [landing, "https://paywall.example/valuable-virality"]
+                and visited == [landing]
                 and fulltext_reason(full_text("Valuable Virality")) == ""
                 and fulltext_reason(page("<title>Another Paper Entirely</title>")) == ""
                 and fulltext_reason(jats.replace(b"<html>", b"").replace(b"</html>", b"")) == "not an HTML page (JATS XML)")
@@ -3382,6 +3443,81 @@ def run_self_test(work: Path) -> int:
                 and len(results) == 1 and results[0][2] == ""
                 and results[0][1]["record"]["document"] == "10.1509_jmr.13.0350.html"
                 and mixed == 2 and no_store == 2 and "remove a work's ID" in errors.getvalue())
+
+    science = "https://www.sciencedirect.com/science/article/pii/S0000000000000001"
+    linking = "https://linkinghub.elsevier.com/retrieve/pii/S0000000000000001"
+    gate = "https://www.researchgate.net/publication/1_Valuable_Virality"
+    gate_pdf = "https://www.researchgate.net/profile/A-Author/publication/1_Valuable_Virality/links/1/paper.pdf"
+
+    @check("unrequested_sites", "a closed OpenAlex location, a ScienceDirect address and a ResearchGate page are "
+                                "never requested; each address from elsewhere is recorded once with why, and --plan "
+                                "lists it with why")
+    def _():
+        root, visited, calls = temporary / "study-unrequested", [], []
+        closed = dict(work_doi, locations=[{"is_oa": False, "landing_page_url": "https://doi.org/10.1509/jmr.13.0350"}])
+        links = (("Bing link", science), ("Bing link", gate), ("link", linking), ("link", gate_pdf),
+                 ("Bing link", gate))
+
+        def fake_page(url, **_):
+            visited.append(url)
+            raise StudyError("no page")
+        patches = lambda: together(network({"doi:10.1509/jmr.13.0350": closed}, calls=calls), no_core(),
+                                   mock.patch.object(module, "fetch_page", side_effect=fake_page))
+        result = run(patches(), lambda: save_study("10.1509/jmr.13.0350", root, links=links))
+        planned = run(patches(), lambda: save_study("10.1509/jmr.13.0350", temporary / "study-unrequested-plan",
+                                                    plan=True, links=links))
+        searched = result["record"]["document_search"]["tried"]
+        noted = [e for e in searched if e["result"].startswith("not requested")]
+        return (result["record"]["document"] == "" and not visited
+                and not any(label in ("www.researchgate.net", "www.sciencedirect.com", "doi.org") for label in calls)
+                and noted == [{"source": "Bing link", "url": science, "result": PAYWALLED_NOTE},
+                              {"source": "Bing link", "url": gate, "result": BROWSER_NOTE},
+                              {"source": "link", "url": linking, "result": PAYWALLED_NOTE},
+                              {"source": "link", "url": gate_pdf, "result": BROWSER_NOTE}]
+                and {e["result"] for e in planned["tried"] if e["url"] == gate} == {BROWSER_NOTE}
+                and not any("doi.org" in e["url"] for e in planned["tried"] + searched)
+                and unrequested("https://researchgate.net/publication/2") == BROWSER_NOTE
+                and unrequested("https://sciencedirect.com/x") == PAYWALLED_NOTE
+                and unrequested("https://notresearchgate.net/x") == unrequested("https://www.elsevier.com/x") == ""
+                and unrequested("https://doi.org/10.1016/j.example.2020.1") == unrequested("") == "")
+
+    @check("links_browser_list", "a --links run ends by listing each ResearchGate page of a work left without a copy")
+    def _():
+        import io
+        folder = temporary / "links-browser"
+        folder.mkdir(parents=True, exist_ok=True)
+        links_file = folder / "links.json"
+        links_file.write_text(json.dumps({"10.1509/jmr.13.0350": [{"url": gate, "found_by": "Bing"}, science]}),
+                              encoding="utf-8")
+        errors = io.StringIO()
+        with mock.patch.object(sys, "stderr", errors):
+            code = run(together(network({"doi:10.1509/jmr.13.0350": work_doi}), no_core(), web_network({})),
+                       lambda: main(["--links", str(links_file), "--out-dir", str(temporary / "study-links-browser")]))
+        text = errors.getvalue()
+        return (code == 0 and "1 ResearchGate page to download in a browser" in text
+                and "  10.1509/jmr.13.0350: " + gate + "\n" in text and science not in text.split("browser")[-1])
+
+    @check("downloaded_from", "--downloaded-from adds the address an added file was downloaded from to its source; it "
+                              "needs --add-file and an http(s) address, and --links refuses it")
+    def _():
+        import io
+        root, local = temporary / "study-downloaded", temporary / "downloaded-files"
+        local.mkdir()
+        (local / "paper.pdf").write_bytes(fixture_pdf)
+        links_file = local / "links.json"
+        links_file.write_text(json.dumps({"10.1509/jmr.13.0350": [gate]}), encoding="utf-8")
+        patches = lambda: together(network({"doi:10.1509/jmr.13.0350": work_doi}), no_core(), web_network({}))
+        added = (str(local / "paper.pdf"),)
+        result = run(patches(), lambda: save_study("10.1509/jmr.13.0350", root, add_files=added, downloaded_from=gate))
+        bare = raises(lambda: run(patches(), lambda: save_study("10.1509/jmr.13.0350", root, downloaded_from=gate)),
+                      "give --add-file")
+        wrong = raises(lambda: run(patches(), lambda: save_study("10.1509/jmr.13.0350", root, add_files=added,
+                                                                 downloaded_from="www.researchgate.net/x")), "http")
+        with mock.patch.object(sys, "stderr", io.StringIO()) as errors:
+            refused = main(["--links", str(links_file), "--out-dir", str(root), "--downloaded-from", gate])
+        return ([f["source"] for f in result["record"]["files"] if f["name"] == "10.1509_jmr.13.0350.pdf"]
+                == ["downloaded from {0}, copied from {1}".format(gate, (local / "paper.pdf").as_posix())]
+                and bare and wrong and refused == 2 and "remove --downloaded-from" in errors.getvalue())
 
     @check("study_held", "a study whose folder already holds its paper keeps it under the study's own name and "
                          "fetches nothing more")

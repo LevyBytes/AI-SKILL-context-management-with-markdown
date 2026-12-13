@@ -2,6 +2,10 @@
 
 <!-- __ROUTER_OWNERSHIP_NOTE__ -->
 
+## When Documentation and Code Disagree
+
+When a repository's documentation and its existing code disagree, follow the conventions used in the existing code, and in your final reply point out each inconsistency you found between the documentation and the code. The owner's rules and requests are not documentation: when one of them changes a convention the existing code uses, follow it in the code you write, change existing code only when a request asks for that, and in your final reply point out each place the code still uses the old convention.
+
 ## Context Documents
 
 __TREE_ROUTES__

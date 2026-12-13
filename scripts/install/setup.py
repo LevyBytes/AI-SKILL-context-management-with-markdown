@@ -554,6 +554,14 @@ def check_answer(s: Session, q: Question, raw: Any) -> Any:
         if "\n" in text or "\r" in text:
             raise SetupStop(f"{q.id} must be one line")
         return text
+    if q.kind == "venv":
+        text = "" if raw is None else str(raw).strip().strip('"')
+        if text.lower() in NO or not text:
+            return "n"
+        path = absolute(text, q.id)
+        if not (path / "pyvenv.cfg").is_file():
+            raise SetupStop(f"{q.id}: {path} holds no pyvenv.cfg, so it is no venv; give a venv's folder, or n")
+        return str(path)
     raise ValueError(q.kind)
 
 
@@ -630,6 +638,13 @@ QUESTIONS: list[Question] = [
     Question("workspace_file", lambda s: "The VS Code workspace file, relative to the project folder", "line",
              lambda s: f".vscode/{s.value('project_name') or 'project'}.code-workspace",
              lambda s: s.value("project") == "y", when="project is y"),
+    Question("project_venv", lambda s: "Do you have an already existing venv you would like to use for this project? "
+             "Give its folder, the one holding pyvenv.cfg, or n", "venv", lambda s: "n",
+             lambda s: s.value("project") == "y", when="project is y"),
+    Question("project_venv_create", lambda s: f"Would you like to create a new venv for this project at "
+             f"{project_venv_default(s)}? Setup makes it with python -m venv and changes no PATH; n leaves the project "
+             "without one", "yn", lambda s: "y",
+             lambda s: s.value("project") == "y" and s.value("project_venv") == "n", when="project_venv is n"),
     Question("purpose", lambda s: "The project's purpose, for its brief (Enter leaves a placeholder)", "line",
              lambda s: "", lambda s: s.value("project") == "y", when="project is y", required=False),
     Question("boundaries", lambda s: "What the project must not touch (Enter leaves a placeholder)", "line",
@@ -705,7 +720,7 @@ def detect(s: Session) -> dict[str, Any]:
         "questions": questions,
         "next": "Ask the owner each question whose applies_now is true, or whose 'when' holds after the earlier "
                 "answers; write the answers as one JSON object keyed by id; run setup with --answers <file> to see "
-                "the plan, then with --apply.",
+                "the plan; show the owner the whole plan, and run again with --apply only after the owner's yes.",
     }
 
 
@@ -746,6 +761,8 @@ def console_ask(s: Session, read: Callable[[str], str] = input) -> None:
                 hint = "[Y/n]" if str(suggested).lower() != "n" else "[y/N]"
                 if q.kind == "folder":
                     hint = f"[Y = {suggested}, n, or another folder]"
+            elif q.kind == "venv":
+                hint = "[N, or the venv's folder]"
             elif q.options:
                 hint = f"[{' / '.join(q.options)}; Enter = {suggested}]"
             else:
@@ -1278,6 +1295,12 @@ def link_user_skills(s: Session) -> str:
     return output.splitlines()[-1] if output else "linked"
 
 
+def project_venv_default(s: Session) -> Path:
+    """Where a new venv for the project goes: DEVROOT/Python/venvs/<project name in lower case>."""
+    name = str(s.value("project_name") or "project").lower()
+    return (s.var("DEVROOT") or s.m.home / "dev") / "Python" / "venvs" / name
+
+
 def project_manifest(s: Session) -> dict[str, Any]:
     """The setup manifest for the answers, from the skill's own template; it still runs through initialize-project.py."""
     root = s.project_root()
@@ -1306,6 +1329,13 @@ def project_manifest(s: Session) -> dict[str, Any]:
     objectives = manifest["context"]["objectives"]
     objectives["CLAUDE.md"] = s.value("objective_claude") or None
     objectives["AGENTS.md"] = s.value("objective_codex") or None
+    existing = str(s.value("project_venv") or "n")
+    if existing != "n":
+        manifest["workspace"]["python_venv"] = {"path": existing, "create": False}
+    elif s.value("project_venv_create") == "y":
+        manifest["workspace"]["python_venv"] = {"path": str(project_venv_default(s)), "create": True}
+    else:
+        manifest["workspace"]["python_venv"] = None
     chosen = str(s.value("project_skills"))
     if chosen != "none":
         source: dict[str, Any] = {"root": str(s.var("DEVSKILLS"))}
@@ -1457,7 +1487,8 @@ def run(args: argparse.Namespace, machine: Machine | None = None, read: Callable
         return 2
     print("\nCHECKS passed: free space, the download hosts, sudo where Git needs it, and the target folders.")
     if args.answers and not args.apply:
-        print("Nothing was changed. Run again with --apply to carry out this plan.")
+        print("Nothing was changed. Show the owner this whole plan, and run again with --apply only after the "
+              "owner's yes.")
         return 0
     if not args.answers and read("\nApply this plan? [y/N] > ").strip().lower() not in YES:
         print("Nothing was changed.")
@@ -1562,7 +1593,9 @@ def self_test(work: Path) -> int:
     def machine(name: str, **extra: Any) -> Machine:
         home = work / name / "home"
         home.mkdir(parents=True, exist_ok=True)
-        env = {"PATH": str(work / name / "empty-bin"), "HOME": str(home)}
+        # ProgramFiles is set so a made-up Windows machine never finds the tools installed on the machine running this.
+        env = {"PATH": str(work / name / "empty-bin"), "HOME": str(home),
+               "ProgramFiles": str(work / name / "Program Files")}
         env.update(extra.pop("env", {}))
         return Machine(extra.pop("system", "linux"), home, env, **extra)
 
@@ -1722,7 +1755,7 @@ def self_test(work: Path) -> int:
                "git": "n", "claude": "y", "codex": "y", "path": "y", "skills": "all", "skill_harnesses": "both",
                "project": "y", "project_name": "Sample", "project_folder": str(devroot / "PROJECTS" / "Sample"),
                "name_prefix": "", "layout": "single", "workspace_file": ".vscode/Sample.code-workspace",
-               "purpose": "Try the setup.", "boundaries": "Only this folder.", "publication": "None.",
+               "project_venv": "n", "project_venv_create": "y", "purpose": "Try the setup.", "boundaries": "Only this folder.", "publication": "None.",
                "objective_claude": "Read the brief.", "objective_codex": "Read the brief.",
                "project_skills": "none", "hooks": "y"}
     answers_file = work / "linux_run" / "answers.json"
@@ -1949,6 +1982,24 @@ def self_test(work: Path) -> int:
            and manifest["launcher"]["code_exe"] == str(Path("D:/tools/VSCode/Code.exe"))
            and manifest["skill_sources"] == [{"root": str(Path("D:/dev/SKILLS"))}]
            and manifest["context"]["brief"]["purpose"] is None, json.dumps(manifest["launcher"]))
+    # The project's venv: a new one under DEVROOT by default, an existing one when named, or none.
+    expect("venv_default_new", manifest["workspace"]["python_venv"] == {"path": str(Path("D:/dev/Python/venvs/win")),
+                                                                       "create": True},
+           json.dumps(manifest["workspace"]["python_venv"]))
+    existing = work / "venv_answer" / "existing"
+    existing.mkdir(parents=True, exist_ok=True)
+    (existing / "pyvenv.cfg").write_text("home = fixture\n", encoding="utf-8")
+    venv_answers = {"project": "y", "project_name": "Win", "project_folder": "D:/dev/PROJECTS/Win", "layout": "single",
+                    "workspace_file": ".vscode/Win.code-workspace", "project_skills": "none"}
+    chosen = project_manifest(Session(m, {**venv_answers, "project_venv": str(existing)}))["workspace"]["python_venv"]
+    declined = project_manifest(Session(m, {**venv_answers, "project_venv": "n", "project_venv_create": "n"}))
+    s = Session(m, venv_answers)
+    refused = stop_message(lambda: check_answer(s, QUESTIONS_BY_ID["project_venv"], str(work)))
+    expect("venv_answers", chosen == {"path": str(existing), "create": False}
+           and declined["workspace"]["python_venv"] is None and "pyvenv.cfg" in refused
+           and check_answer(s, QUESTIONS_BY_ID["project_venv"], "") == "n"
+           and not QUESTIONS_BY_ID["project_venv_create"].applies(Session(m, {**venv_answers, "project_venv": str(existing)})),
+           f"{chosen}, {declined['workspace']['python_venv']}, {refused}")
 
     failed = [name for name, ok, _ in results if not ok]
     print(f"SUMMARY passed={len(results) - len(failed)} failed={len(failed)} skipped={len(skipped)} not-run=0")

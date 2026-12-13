@@ -230,8 +230,9 @@ def folder_items(root: Path, scripts: Path) -> list[tuple[Path, str]]:
 def build_maps(root: Path, items: list[tuple[Path, str]], scripts_rel: str, map_path: Path, in_skill: bool) -> tuple[dict[Path, str], list[str]]:
     """Split the map by context: the tools directly in the tool folder go in the map itself, and each subfolder's tools in
     <map folder>/<map stem>/<subfolder>.yaml, which the map lists under maps:, so no file grows past a reference's line limit.
-    A subfolder whose map would pass LINE_LIMIT lines keeps its custom_lint_ scripts in <subfolder>_lints.yaml beside it.
-    In a skill the main map is a reference too, so it is reported when it passes LINE_LIMIT lines; a project's map,
+    A subfolder whose map would pass LINE_LIMIT lines keeps its custom_lint_ scripts in <subfolder>_lints.yaml beside it,
+    and when the rest would still pass it, the tools whose TOOL_MAP names one of those lints, the tools that keep a
+    record of their own, go in <subfolder>_records.yaml. In a skill the main map is a reference too, so it is reported when it passes LINE_LIMIT lines; a project's map,
     whose copied tools share one folder, is not held to it."""
     prefix = scripts_rel.rstrip("/") + "/"
     groups: dict[str, list[tuple[Path, str]]] = {}
@@ -247,7 +248,14 @@ def build_maps(root: Path, items: list[tuple[Path, str]], scripts_rel: str, map_
         lints = [item for item in groups[name] if Path(item[1]).stem.startswith("custom_lint_")]
         parts = {name: groups[name]}
         if text.count("\n") > LINE_LIMIT and lints and len(lints) < len(groups[name]):
-            parts = {name: [item for item in groups[name] if item not in lints], f"{name}_lints": lints}
+            rest = [item for item in groups[name] if item not in lints]
+            parts = {name: rest, f"{name}_lints": lints}
+            if build(rest, in_skill)[0].count("\n") > LINE_LIMIT:
+                linted = {Path(rel).stem for _, rel in lints}
+                records = [item for item in rest if (declaration(item[0])[0] or {}).get("lint") in linted]
+                if records and len(records) < len(rest):
+                    parts = {name: [item for item in rest if item not in records], f"{name}_records": records,
+                             f"{name}_lints": lints}
         for part, members in parts.items():
             child = map_path.parent / map_path.stem / f"{part}.yaml"
             maps[child] = text if len(parts) == 1 else build(members, in_skill)[0]
@@ -451,6 +459,26 @@ def run_self_test(work: Path) -> int:
         and "custom_lint_" not in maps[tools_part] and "  - name: tool_" not in maps[lints_part]
         and "maps:\n  - references/tools/many.yaml\n  - references/tools/many_lints.yaml\n" in maps[big_map],
         f"a subfolder whose map would pass {LINE_LIMIT} lines keeps its lints in a map of their own, each under the limit",
+    )
+    # Still too long without its lints: the tools that name one of those lints, which keep records, get a map too.
+    (big_scripts / "kept").mkdir()
+    for index in range(8):
+        (big_scripts / "kept" / f"rec_{index}.py").write_bytes(
+            FIXTURE_TOOL.replace('"lint": "none"', f'"lint": "custom_lint_rec_{index}"').encode("utf-8"))
+        (big_scripts / "kept" / f"custom_lint_rec_{index}.py").write_bytes(FIXTURE_TOOL.encode("utf-8"))
+    for index in range(4):
+        (big_scripts / "kept" / f"run_{index}.py").write_bytes(FIXTURE_TOOL.encode("utf-8"))
+    maps, problems = build_maps(big, folder_items(big, big_scripts), "scripts", big_map, True)
+    kept = {part: big / "references" / "tools" / f"{part}.yaml" for part in ("kept", "kept_records", "kept_lints")}
+    expect(
+        "map_split_records",
+        not problems and set(kept.values()) <= set(maps)
+        and all(text.count("\n") <= LINE_LIMIT for text in maps.values())
+        and "  - name: rec_" not in maps[kept["kept"]] and "  - name: run_" in maps[kept["kept"]]
+        and "  - name: run_" not in maps[kept["kept_records"]] and maps[kept["kept_records"]].count("  - name: rec_") == 8
+        and "  - references/tools/kept.yaml\n  - references/tools/kept_records.yaml\n  - references/tools/kept_lints.yaml\n"
+        in maps[big_map],
+        f"a subfolder still past {LINE_LIMIT} lines without its lints keeps the tools that name those lints in a records map",
     )
     # Too many tools directly in the tool folder: a skill's main map is reported, and a project's is not held to the limit.
     outcomes = {}

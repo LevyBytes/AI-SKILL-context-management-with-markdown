@@ -27,6 +27,12 @@
       "keywords": ["blockers.py", "BLOCKERS.md", "<Noun1>_<Noun2>_<Noun3>_BLOCKERS.md", "codebase blocker", "related files", "codebase", "repeated failure", "session log line", "open, solved or deferred", "custom_lint_blockers.py"]
     },
     {
+      "topic": "Debrief",
+      "file": "references/context_management/debrief.md",
+      "summary": "Open when an agent completes a task, to write its debrief with debrief.py, when a debrief entry the hooks sent with a file needs explaining, or when checking debrief documents with their lint.",
+      "keywords": ["debrief.py", "DEBRIEF.md", "<Noun1>_<Noun2>_<Noun3>_DEBRIEF.md", "root cause", "dead end", "co-change", "constraint", "file hashes", "delivery on read or edit", "tasks.py verify debrief", "custom_lint_debrief.py"]
+    },
+    {
       "topic": "Gotchas",
       "file": "references/context_management/gotcha.md",
       "summary": "Open when an agent breaks an owner instruction or rule, takes a logical shortcut to avoid an instruction or rule, acts on an unverified assumption, or contradicts its own plan, to record or update that gotcha with gotcha.py, with its MAST failure modes, related files and the session record where it shows; or when breaking out gotcha documents or checking them with their lint.",

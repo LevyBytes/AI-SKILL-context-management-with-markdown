@@ -62,6 +62,7 @@ DOCUMENT_TYPE = "universal"
 TYPE_FIELD = "Document Type"
 COUNT = "rules"
 MAX_LINES = 99
+MAX_CHARS = 48000   # characters: a document that passes either limit breaks out by topic, so it can be read whole
 PATH_LIMIT = 259
 NAME_LIMIT = 255
 LOCK_WAIT = 10.0
@@ -522,6 +523,11 @@ def require(call: dict[str, Any], required: tuple[str, ...], optional: tuple[str
         raise Refusal("missing_field", f"missing field {missing[0]}", missing[0], f"give every one of {', '.join(required)}")
 
 
+def full(lines: list[str]) -> bool:
+    """Whether a document of these lines passes its line limit or its size limit."""
+    return len(lines) > MAX_LINES or sum(len(line) + 1 for line in lines) > MAX_CHARS
+
+
 def one_line(value: Any, field: str) -> str:
     if not isinstance(value, str) or not value.strip() or value != value.strip():
         raise Refusal("invalid_value", f"{field} must be nonempty text without surrounding spaces", field)
@@ -747,7 +753,8 @@ def log_path(value: str) -> Path:
 def check_source(source: Any, date: str, by_hand: bool = False, copies: Path | None = None) -> dict[str, Any]:
     """The source as it is recorded, once checked against what it cites; by_hand accepts a manual edit, for the lint.
     copies, for the lint, is the session log copies folder: when the live log no longer holds the cited message at its
-    line, because the log was rewritten after the source cited it, the copy of the same name there may hold it."""
+    line, because the log was rewritten after the source cited it, a copy there may hold it: the one of the same name, or
+    one started after a Codex history format change."""
     shared = check_shared(source, source_shape(source), by_hand)
     if shared is not None:
         return shared
@@ -757,8 +764,8 @@ def check_source(source: Any, date: str, by_hand: bool = False, copies: Path | N
     try:
         check_message(tool, path, line, words, date)
     except Refusal:
-        copy = tool.copy_of(path, copies) if copies is not None else None
-        if copy is None or Path(os.path.realpath(copy)) == path or not copy_holds(tool, copy, line, words, date):
+        if not any(Path(os.path.realpath(copy)) != path and copy_holds(tool, copy, line, words, date)
+                   for copy in tool.copies_of(path, copies)):
             raise
     return {"log": path.as_posix(), "line": line, "words": words}
 
@@ -824,7 +831,7 @@ def rebalance(workspace: Workspace, tree: dict[str, Doc], start: Doc) -> tuple[l
     queue, created, moved = [start], [], 0
     while queue:
         doc = queue.pop(0)
-        if len(doc.lines) <= MAX_LINES:
+        if not full(doc.lines):
             continue
         chain = parse_name(doc.name)
         depth = len(chain)
@@ -834,7 +841,7 @@ def rebalance(workspace: Workspace, tree: dict[str, Doc], start: Doc) -> tuple[l
             if len(path) > depth and path[:depth] == chain:
                 groups.setdefault(path[depth], []).append(index)
         if not groups:
-            raise Refusal("document_full", f"{doc.name} would reach 100 lines and its entries go no deeper", "subtopic",
+            raise Refusal("document_full", f"{doc.name} would pass 100 lines or its size limit and its entries go no deeper", "subtopic",
                           "give this entry a deeper subtopic, or work out a new structure with the owner; see the manual")
         lines_by_group = {key: [doc.lines[index] for index in indexes] for key, indexes in groups.items()}
         for index in sorted((index for indexes in groups.values() for index in indexes), reverse=True):
@@ -852,8 +859,8 @@ def rebalance(workspace: Workspace, tree: dict[str, Doc], start: Doc) -> tuple[l
             queue.append(child)
         drop_empty_section(doc, "## Entries")
         doc.changed = True
-        if len(doc.lines) > MAX_LINES:
-            raise Refusal("document_full", f"{doc.name} would still reach 100 lines with its topics broken out",
+        if full(doc.lines):
+            raise Refusal("document_full", f"{doc.name} would still pass 100 lines or its size limit with its topics broken out",
                           "topic", "work out a new structure with the owner; see the manual")
     return created, moved
 
@@ -1351,6 +1358,13 @@ def self_test(work: Path) -> int:
             checks.assertEqual(full["error"], "document_full", full)
             MAX_LINES = saved[0]
             results.append("full document refusal")
+
+            # The size limit counts characters, so a document of long lines is full well under the line limit.
+            long_line, over_limit = "x" * 999, globals()["full"]   # this test has a local named full
+            checks.assertFalse(over_limit([long_line] * (MAX_CHARS // 1000)))
+            checks.assertTrue(over_limit([long_line] * (MAX_CHARS // 1000 + 1)))
+            checks.assertLess(MAX_CHARS // 1000 + 1, MAX_LINES)
+            results.append("full by size under the line limit")
 
             reply = rule(6, "core", ["start"])
             identifier = reply["id"]

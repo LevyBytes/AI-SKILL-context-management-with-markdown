@@ -20,7 +20,7 @@ python context/scripts/features.py --project-root . --input call.json
 python context/scripts/features.py --schema
 ```
 
-The reply is one JSON object. `{"ok": true, ...}` names the document and line written. A refusal, `{"ok": false, "error": ..., "field": ..., "message": ..., "fix": ...}`, exits with status 1 and changes nothing beyond the hand edits recorded first; follow `fix` and send the call again. Either reply carries `hand_edits` when the call found any, as [By hand](#by-hand) describes.
+The reply is one JSON object. `{"ok": true, ...}` names the document and line written. A refusal, `{"ok": false, "error": ..., "field": ..., "message": ..., "fix": ...}`, exits with status 1 and changes nothing beyond the hand edits recorded first; follow `fix` and send the call again. Either reply carries `hand_edits` when the call found any, as [By hand](features-hand-edits.md#by-hand) describes.
 
 - `create` takes `path`: `.` for the home project's `FEATURES.md`, which must exist before any other project's document. A path below a repository's root is refused, with the root to send instead. When the folder's name gives no noun, or gives nouns another project already uses, the reply asks for `nouns`, one to three words that name the project.
 - `add` records one entry, with the fields below.
@@ -60,39 +60,23 @@ Entries are added at the end in the order they arrive; the script never sorts th
 
 ## Breakouts
 
-No document reaches 100 lines, frontmatter and routes included, because an agent can stop reading a long file partway, while a short one is read whole. When an add would bring a document to 100 lines, the script moves its entries into one child document per next topic level, `<name>_<topic>.md` or `<name>_<topic>_<subtopic>.md` and deeper, routes each child from the parent's `## Topics`, and repeats this for any child that is still too long. A new route says `Open when working on <project> <topic> <subtopic>.`
+No document reaches 100 lines or passes 48,000 characters, frontmatter and routes included, because an agent can stop reading a long file partway, while a short one is read whole. Lines alone do not bound a document, since one entry can be a long line. When an add would bring a document to either limit, the script moves its entries into one child document per next topic level, `<name>_<topic>.md` or `<name>_<topic>_<subtopic>.md` and deeper, routes each child from the parent's `## Topics`, and repeats this for any child that is still too long. A new route says `Open when working on <project> <topic> <subtopic>.`
 
 - After a breakout, improve a child's route sentence with the `frontmatter` call, which keeps the route and the description the same.
 - `document_full` means the entries in that document can go no deeper. Give the new entry a deeper subtopic, or rethink the structure with the owner.
 - `path_limit` means a breakout would pass the file system's path limit. Stop and rethink the structure with the owner, suggesting more main topics and first subtopics where possible.
 
-## By hand
+## By hand and the lint
 
-The owner or an agent may edit a document directly: change the prose or a value and save, and write no metadata for the edit. Keep each entry on one line, keep the metadata keys in their order, and keep each entry in the deepest document of its topics. The lint checks that a route's sentence matches its document's description. When a project's folder moves, change the `path` in its documents' frontmatter and entries together, then run the lint again.
-
-Every document's frontmatter starts with `hash`, the CRC-32 of the document's whole text without that line, just as each entry's metadata starts with its own, and ends with `features`, the count of its entries. Both are written with every script write. Every call first checks each document of its kind. In a document whose hash no longer matches, each entry whose hash no longer matches takes the manual edit as its source and the day it was found as its date, and a line added by hand under `## Entries` waits for an `adopt` call; then both hashes and the count are written again.
-
-The reply's `hand_edits` lists each such document with `count`, the count it recorded beside the count it holds, so a removed entry shows; `edited`, the ids of the entries recorded; `added`, the lines waiting for `adopt`; and `malformed`, the lines the lint must help repair. A document without a hash was last written before hashes existed, and its first call gives it hashes and a count without recording an edit.
-
-Every document's frontmatter also says where the document sits, each level adding only the fields that apply to it: `Document Type`, the kind of document, and `path`, its project's folder, on every document; `project`, the project's name in lowercase words, on a project's documents; `topic` on a topic document; and `subtopic`, the words below the topic, on a subtopic document. The home project's documents name no project, and their `path` is `.`. Every document states its project by path, as every entry does, and the lint checks each entry's `path` against its document's.
-
-- `FEATURES.md`: `Document Type: "features"` and `path: "."`.
-- `Inventory_Tracking_Sqlite_FEATURES.md`: adds `project: "inventory tracking sqlite"`, and its `path` is the project's folder, such as `"../inventory-tracking-with-sqlite"`.
-- `Inventory_Tracking_Sqlite_FEATURES_storage.md`: adds `topic: "storage"`.
-- `Inventory_Tracking_Sqlite_FEATURES_storage_locking.md`: adds `subtopic: "locking"`.
-
-## Lint
-
-[`custom_lint_features.py`](../../scripts/context_management/custom_lint_features.py) checks every Markdown file in the docs folder whose frontmatter says `Document Type: "features"`, whatever the file is called, and leaves files of other types to their own lints. It reads the documents with the script's own parser and checks.
-
-- It reports `name`, `lines`, `path_limit`, `text`, `frontmatter`, `entry`, `entry_path`, `placement`, `subtopic` for a shared topic without a subtopic, `duplicate_id`, `route` and `route_trigger` findings.
-- It also reports what a hand edit left for the next call to record: `edited` for a document or entry whose hash no longer matches, `count` for a count that differs from the entries held, and `unrecorded` for a line added by hand.
-- Each finding is one `FAILED` line, followed by a `SUMMARY`, and the lint exits with status 1 when it finds anything.
-
-`--verify-sources` also checks every source against its log and reports a `source` finding for each one it cannot find. When a log was rewritten after an entry cited it, so the cited line no longer holds what the source says, the copy of the same name in the project's session log copies folder, `work/codex_sessions`, may hold it instead. A call that adds or updates an entry still checks only the live log.
-
-```sh
-python context/scripts/custom_lint_features.py --project-root . --verify-sources
-```
+[Hand edits and the lint](features-hand-edits.md) gives the rules for editing a feature document directly, the hashes and counts that record a hand edit, the frontmatter fields, and `custom_lint_features.py`, which checks them.
 
 Each script has `--self-test --work <approved folder>`, which builds its samples in a temporary folder there.
+
+## Related studies
+
+These studies informed this feature's development:
+
+- Yifeng He, Yinzhe Zhao, Jicheng Wang, and Hao Chen. 2026. Is Progressive Disclosure All You Need for Long-Context Agents? In *Proceedings of the Workshop for Research on Agent Language Models (REALM 2026)*. [https://doi.org/10.18653/2026.realm-1.14](https://doi.org/10.18653/2026.realm-1.14). One routing level helped once there was too much to read directly, while a second level never helped and broke accuracy under one harness. Books, not code, and small samples. This is why each breakout is routed from its parent by one trigger sentence.
+- Yudong Gao, Zongjie Li, Yuanyuan Yuan, Zimo Ji, Pingchuan Ma, and Shuai Wang. 2026. SkillReducer: Optimizing LLM Agent Skills for Token Efficiency. *arXiv preprint* arXiv:2603.29919. [https://arxiv.org/abs/2603.29919](https://arxiv.org/abs/2603.29919). Moving text that is not a rule behind references loaded on demand cut description tokens by 48% and body tokens by 39%, and quality on 600 skills rose 2.8%. Its quality check was also what it optimized. This is why a long document moves its entries into topic documents instead of growing.
+- Daniel Jaroslawicz, Brendan Whiting, Parth Shah, and Karime Maamari. 2025. How Many Instructions Can LLMs Follow at Once? *arXiv preprint* arXiv:2507.11538. [https://arxiv.org/abs/2507.11538](https://arxiv.org/abs/2507.11538). The best of 20 models followed 68% of 500 simultaneous instructions. One task with one-keyword instructions. This is why a feature document stays small enough to read whole.
+- Thibaud Gloaguen, Niels Mündler-Sasahara, Mark Niklas Müller, Veselin Raychev, and Martin Vechev. 2026. Evaluating AGENTS.md: Are Repository-Level Context Files Helpful for Coding Agents? *arXiv preprint* arXiv:2602.11988. [https://arxiv.org/abs/2602.11988](https://arxiv.org/abs/2602.11988). Context files raised cost about 20% with no gain in success, and codebase overviews did not help. Python repositories, one run per task. This is why an entry records a decision with its source, not a description of the code.

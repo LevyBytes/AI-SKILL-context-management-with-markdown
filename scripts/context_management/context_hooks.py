@@ -12,11 +12,16 @@ for Claude Code's PostCompact the compaction summary. It never writes a record, 
 network and runs no Git. The text it sends is copied from record fields; no model wrote it.
 
 Events:
-  SessionStart      records the session; --part state sends the owner rules and this session's task, --part rules
-                    sends the universal rules tagged runtime that fit in one block, and --part rules2 the rest
-  UserPromptSubmit  records the turn's start; sends one line about this session's task and any record changes
+  SessionStart      records the session; --part state sends this session's task and the owner rules, with the
+                    task's constraints and the rules kept whole, --part state2 what did not fit in that block,
+                    --part rules the safety rules first, then the other universal rules tagged runtime that fit in
+                    one block, and --part rules2 the rest. No block passes its budget, and a block names what it
+                    left out
+  UserPromptSubmit  records the turn's start; sends the safety rules, one line about this session's task and any
+                    record changes
   PreToolUse        denies a shell command that holds a heredoc and a direct edit of TASKS.json; warns when the file
-                    was changed by another active session
+                    was changed by another active session; sends the debrief, gotcha and blocker entries that name
+                    the file a call reads or edits, once per session and again after a compaction
   PostToolUse       records the files an edit tool changed, outside work/ and research/
   Stop              asks once for a TASKS record when this session changed files after its last one
   PreCompact, PostCompact, SessionEnd   record the event; SessionEnd marks the session ended
@@ -48,12 +53,41 @@ MARKER = task_list.MARKER
 BUDGET = 9000          # characters per block: under Claude Code's 10,000 and about 2,250 tokens for Codex
 LINE_BUDGET = 600      # characters for the line sent with each prompt
 OVERFLOW_ROOM = 200    # characters the second rules block keeps free for its note on rules that fit in neither
+NOTE_ROOM = 500        # characters the first state block keeps free for its line on what fit in neither state block
+STEPS_SENT = 5         # a task's newest steps sent in the state blocks; the rest are read with tasks.py show
+SENT_KEPT = 60         # the records of blocks sent that a session's state keeps
 RULES_PARTS = ("rules", "rules2")   # the SessionStart parts that send the first and second universal rules blocks
+STATE_PARTS = ("state", "state2")   # the SessionStart parts that send the first and second state blocks
+CHECKPOINT_PART = "checkpoint"       # the SessionStart part that sends the checkpoint this session's task names
+# After a compaction the first call that is not a read is refused once, with the state as the reason. A read cannot
+# change anything, so reads pass; a shell command can, and cannot be told from a read, so Codex, which reads through
+# its shell, has no read tools here. ToolSearch only loads tool descriptions; holding it would spend the hold on a
+# call that acts on nothing.
+READ_TOOLS = {"claude": {"Read", "Grep", "Glob", "LS", "NotebookRead", "ToolSearch"}, "codex": set()}
+# The harnesses the held call is switched on for. Codex stays off until its hooks are shown to fire and a refusal's
+# reason is shown to reach its model.
+GATE_HARNESSES = {"claude"}
+GATE_BUDGET = 14400      # characters for a held call's reason: 14,473 were measured to reach the model whole
+GATE_ALSO_HELD = 14      # other calls refused once each while a hold is open, before it gives up holding
+REMIND_CALLS = 60        # tool calls since the last delivery before the task's constraints are sent again. Every prompt and held call restarts the count; replayed on real sessions, 60 gives a median of two a window
+REMIND_BUDGET = BUDGET   # characters for that reminder: the constraints are sent whole when a block can hold them
+# The universal rules with this topic outrank every other rule. They are sent first at session start and again with
+# every prompt, whatever their tags, and never cut.
+SAFETY_TOPIC = "safety"
+SAFETY_HEADING = "Safety rules, which outrank every other rule:"
 WRITES_KEPT = 50
 SKIP_DIRS = ("work", "research")
 UNIVERSAL_NAME = re.compile(r"UNIVERSAL(?:_[a-z0-9]+)*\.md")   # the main document and its topic breakouts
 EDIT_TOOLS = {"claude": {"Edit", "Write", "MultiEdit", "NotebookEdit"}, "codex": {"apply_patch"}}
 SHELL_TOOLS = {"claude": {"Bash", "PowerShell"}, "codex": {"Bash"}}   # Codex names its shell and exec_command Bash
+# Debrief delivery: the tools whose file a record can name. Codex reads files through its shell, which names no file
+# the hook can rely on, so in Codex entries arrive with apply_patch only.
+DELIVER_TOOLS = {"claude": {"Read", "NotebookRead"} | EDIT_TOOLS["claude"], "codex": EDIT_TOOLS["codex"]}
+DELIVER_BUDGET = 3000    # characters sent with one call; entries left out are sent at the file's next read or edit
+DELIVERED_KEPT = 500     # entry ids a session's state keeps as sent
+# The records sent with a file: Document Type, the label each line starts with, and the statuses that are sent.
+DELIVERED_RECORDS = {"debrief": ("debrief", {"current"}), "gotcha": ("gotcha", {"open", "solved", "deferred"}),
+                     "blockers": ("blocker", {"open", "deferred"})}
 # A heredoc: << or <<- before its delimiter word, which may be quoted or escaped. <<< is a here-string, and a shift
 # such as 1<<2 has no word after it.
 HEREDOC = re.compile(r"(?<!<)<<-?[ \t]*(?:\\|['\"])?[A-Za-z_][A-Za-z0-9_]*")
@@ -148,10 +182,11 @@ class Hooks:
                     rules[-1] = (rules[-1][0], "(SHOULD) " + rules[-1][1])
         return rules
 
-    def universal_rules(self):
+    def universal_rules(self, safety=False):
         """[(id, text)] for each runtime rule in UNIVERSAL.md and, depth first in route order, the topic documents
         its `## Topics` sections route, UNIVERSAL_<topic>[_<subtopic>...].md, so the rules keep the order the
-        documents give them. A topic document no route reaches is not read."""
+        documents give them. A topic document no route reaches is not read. With safety, the rules whose topic is
+        SAFETY_TOPIC instead, whatever their tags."""
         folder = self.root / "context"
         rules, seen = [], set()
 
@@ -178,7 +213,7 @@ class Hooks:
                     meta = json.loads(found.group(1))
                 except ValueError:
                     continue
-                if "runtime" in meta.get("tags", []):
+                if (meta.get("topic") == SAFETY_TOPIC) if safety else ("runtime" in meta.get("tags", [])):
                     text = found.group(2).strip()
                     if str(meta.get("strength", "MUST")).upper() == "SHOULD":
                         text = "(SHOULD) " + text
@@ -214,7 +249,9 @@ class Hooks:
         return (f"{MARKER} {what}, built from the project records at {now().strftime('%Y-%m-%d %H:%M')} for "
                 f"{self.harness} session {self.session} ({where}). No model wrote this text.")
 
-    def task_lines(self, item, steps=5):
+    def constraint_lines(self, item):
+        """A task's lines that are never cut: what it is, the approval behind it, what that allows and leaves out,
+        its check, its next action and its checkpoint."""
         origin = item.get("origin") or {}
         if "log" in origin:
             source = f"the owner's message, {Path(origin['log']).name} line {origin['line']}: \"{origin['words']}\""
@@ -227,60 +264,192 @@ class Hooks:
                  "  Excluded: " + ("; ".join(item.get("excluded", [])) or "nothing named")]
         if item.get("check"):
             lines.append("  Check: " + " ".join(item["check"]))
-        for step in item.get("progress", [])[-steps:] if steps else []:
-            lines.append(f"  Step {short_time(step.get('at'))}: {step.get('text')}")
         lines.append(f"  Next: {item.get('next') or 'not recorded'}")
-        for field, label in (("pending", "Pending"), ("questions", "Open questions"), ("files", "Files")):
-            if item.get(field):
-                lines.append(f"  {label}: " + "; ".join(item[field]))
         if item.get("checkpoint"):
             lines.append(f"  Checkpoint: {item['checkpoint']}")
         return lines
 
-    def state_block(self):
-        items = self.tasks()
-        rules = self.owner_rules()
-        head = [self.header("Owner rules and this session's task"), "",
-                "Owner rules in force, from context/OWNER_DECISIONS.md. Each holds until the owner changes or "
-                "withdraws it:"]
-        head += [f"- {rid}: {text}" for rid, text in rules] or ["- none recorded"]
-        tail = ["", "Tasks are recorded only with context/scripts/tasks.py, naming this session as harness "
-                f"{self.harness} and session {self.session}; TASKS.json is never edited directly."]
+    def state_sections(self, items, rules):
+        """[(name, heading, lines, kept whole)] in the order the state blocks send them. The task's constraints and
+        the owner's rules are kept whole: a line of theirs is never shortened or dropped while either block has room.
+        The other sections are detail that tasks.py show also gives, sent while room is left."""
         mine = self.mine(items)
         others = [i for i in items if i.get("state") == "in progress" and i not in mine]
+        task = []
+        for item in mine:
+            task += self.constraint_lines(item)
+        sections = [
+            ("task", "This session's task in progress, from context/TASKS.json:",
+             task or ["- none. File changes need a task: add one with its origin, or start a ready one."], True),
+            ("owner rules", "Owner rules in force, from context/OWNER_DECISIONS.md. Each holds until the owner "
+             "changes or withdraws it:", [f"- {rid}: {text}" for rid, text in rules] or ["- none recorded"], True)]
+        def more(item, field):
+            """What the task's overflow file holds of a list the record keeps only the first entries of."""
+            count = (item.get("archived") or {}).get(field, 0)
+            where = f"context/{task_list.OVERFLOW_DIR}/{task_list.safe(item['id'])}.jsonl"
+            return f", and {count} more in {where}" if count else ""
+
+        for item in mine:
+            steps = item.get("progress", [])
+            total = len(steps) + (item.get("archived") or {}).get("progress", 0)
+            sections += [
+                ("open questions", f"The task's open questions{more(item, 'questions')}:",
+                 [f"- {q}" for q in item.get("questions", [])], False),
+                ("steps", f"The task's newest steps, of {total}:",
+                 [f"- {short_time(s.get('at'))}: {s.get('text')}" for s in steps[-STEPS_SENT:]], False),
+                ("pending items", f"The task's pending items{more(item, 'pending')}:",
+                 [f"- {p}" for p in item.get("pending", [])], False)]
+        lines = []
+        for item in others:
+            claim = item.get("claim") or {}
+            status = task_list.session_status(self.root, claim.get("harness", ""), claim.get("session", ""),
+                                              item.get("updated"))
+            lines.append(f"- [{item['id']}] {item['text']}: {claim.get('harness')} session {claim.get('session')}, "
+                         f"{status}; next: {item.get('next')}")
+        sections.append(("other sessions' tasks", "Other sessions' tasks in progress:", lines, False))
+        for item in mine:
+            sections.append(("files", f"The task's files{more(item, 'files')}:",
+                             [f"- {f}" for f in item.get("files", [])], False))
+        return [s for s in sections if s[2]], mine
+
+    def state_blocks(self):
+        """([first block, second block or None], rules, what was left out): the task's constraints, then the owner's
+        rules, then the task's detail, filled into the first block and continued in the second, which `--part state2`
+        sends. No block passes BUDGET. Lines that fit in neither are counted by section in `left`, and the first
+        block's second line names them and where to read them, so a cut is never silent."""
+        items = self.tasks()
+        rules = self.owner_rules()
+        sections, mine = self.state_sections(items, rules)
         counts = {s: sum(1 for i in items if i.get("state") == s) for s in task_list.STATES}
-        ready = [i for i in task_list.TaskList(self.root).ready(items)]
-        for steps in (5, 3, 1, 0):
-            body = ["", "This session's task in progress, from context/TASKS.json:"]
-            if mine:
-                for item in mine:
-                    body += self.task_lines(item, steps)
+        ready = task_list.TaskList(self.root).ready(items)
+        tail = [""]
+        if ready:
+            tail.append(f"Next ready: [{ready[0]['id']}] {ready[0]['text']}.")
+        stale = self.freshness_line()
+        if stale:
+            tail.append(stale)
+        tail += ["Counts: " + ", ".join(f"{k} {v}" for k, v in counts.items()) + ".",
+                 "Tasks are recorded only with context/scripts/tasks.py, naming this session as harness "
+                 f"{self.harness} and session {self.session}; TASKS.json is never edited directly."]
+        blocks = [[self.header("This session's task and the owner rules")],
+                  [self.header("This session's task and the owner rules, continued")]]
+        sizes = [len(blocks[0][0]) + len("\n".join(tail)) + 1 + NOTE_ROOM, len(blocks[1][0])]
+        left, at = {}, 0
+        for name, heading, lines, _whole in sections:
+            sent, opened = 0, None
+            while sent < len(lines):
+                title = heading if not sent else heading[:-1] + ", continued:"
+                need = len(lines[sent]) + 1 + (0 if opened == at else len(title) + 2)
+                if sizes[at] + need <= BUDGET:
+                    if opened != at:
+                        blocks[at] += ["", title]
+                        opened = at
+                    blocks[at].append(lines[sent])
+                    sizes[at] += need
+                    sent += 1
+                elif at == 0:
+                    at = 1
+                else:
+                    break
+            if sent < len(lines):
+                left[name] = len(lines) - sent
+        if left:
+            whole = {name for name, _, _, kept in sections if kept}
+            def counted(name, count):
+                """`3 pending items`, `1 pending item`, `2 task lines`: the kind in the singular for one."""
+                name = "task lines" if name == "task" else name
+                return f"{count} {name[:-1] if count == 1 else name}"
+            parts = [counted(name, count) for name, count in left.items()]
+            where = []
+            if "owner rules" in left:
+                where.append("read context/OWNER_DECISIONS.md")
+            if any(name != "owner rules" for name in left):
+                show = f'{{"action": "show", "id": "{mine[0]["id"]}"}}' if mine else '{"action": "list"}'
+                where.append(f"send context/scripts/tasks.py the call {show}")
+            if whole & set(left):
+                # Constraints or owner rules are missing: the line says so first and what to read before acting.
+                note = (f"{MARKER} NOT COMPLETE: " + ", ".join(parts) + " fit in neither of these two blocks. Before "
+                        "acting, " + " and ".join(where) + ". The task's constraints and the owner rules are in force "
+                        "whether sent or not.")
             else:
-                body.append("- none. File changes need a task: add one with its origin, or start a ready one.")
-            if others:
-                body += ["", "Other sessions' tasks in progress:"]
-                for item in others:
-                    claim = item.get("claim") or {}
-                    status = task_list.session_status(self.root, claim.get("harness", ""), claim.get("session", ""),
-                                                      item.get("updated"))
-                    body.append(f"- [{item['id']}] {item['text']}: {claim.get('harness')} session "
-                                f"{claim.get('session')}, {status}; next: {item.get('next')}")
-            if ready:
-                body.append(f"\nNext ready: [{ready[0]['id']}] {ready[0]['text']}.")
-            body.append("Counts: " + ", ".join(f"{k} {v}" for k, v in counts.items()) + ".")
-            text = "\n".join(head + body + tail)
-            if len(text) <= BUDGET:
-                return text, rules
-        return text, rules
+                note = (f"{MARKER} Not sent, because these two blocks were full: " + ", ".join(parts)
+                        + ". For them, " + " and ".join(where) + ".")
+            blocks[0].insert(1, note[:NOTE_ROOM])
+        blocks[0] += tail
+        texts = ["\n".join(blocks[0]), "\n".join(blocks[1]) if len(blocks[1]) > 1 else None]
+        return texts, rules, left
+
+    def freshness_line(self):
+        """One line when the instruction files name file paths, functions or commands that no longer exist, or hold
+        an expanded repository agent file whose source changed, from the sibling freshness.py; None when nothing is
+        stale or the check cannot run, so the state block never fails."""
+        try:
+            import freshness  # noqa: PLC0415  the sibling script; loaded only at session start
+            report = freshness.check(self.root)
+        except Exception:  # noqa: BLE001  a failed check must not stop the state block
+            return None
+        stale, copies = report["stale"], report.get("expansions", [])
+        if not stale and not copies:
+            return None
+        script = Path(freshness.__file__).resolve()
+        with contextlib.suppress(ValueError):
+            script = script.relative_to(self.root.resolve())
+        parts = []
+        if stale:
+            first = stale[0]
+            parts.append(f"{len(stale)} name{'s' if len(stale) > 1 else ''} in the instruction files no longer "
+                         f"exist{'s' if len(stale) == 1 else ''}, the first {first['name']} at "
+                         f"{first['file']}:{first['line']}")
+        if copies:
+            names = sorted({item["name"] for item in copies})
+            parts.append(f"the expanded {', '.join(names)} rules {'are' if len(names) > 1 else 'is'} out of date "
+                         "with the source")
+        return (f"Freshness: {'; '.join(parts)}. Fix or remove each name and refresh each expanded copy; "
+                f"{script.as_posix()} --project-root . lists them.")
+
+    def checkpoint_block(self):
+        """The checkpoint this session's task names, whole when it is within its budget, so recovery after a
+        compaction does not wait for the agent to open the file. None when the task names no checkpoint."""
+        mine = self.mine(self.tasks())
+        name = mine[0].get("checkpoint") if mine else None
+        if not name:
+            return None
+        head = self.header(f"This session's checkpoint, {name}")
+        path = (self.root / name).resolve()
+        try:
+            if self.root.resolve() not in path.parents:
+                raise OSError("outside the project")
+            body = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return f"{head}\n\n{MARKER} The task names this checkpoint, and it cannot be read."
+        room = BUDGET - len(head) - 2 - NOTE_ROOM
+        if len(body) <= room:
+            return f"{head}\n\n{body}"
+        kept, size = [], 0
+        for line in body.split("\n"):
+            if size + len(line) + 1 > room:
+                break
+            kept.append(line)
+            size += len(line) + 1
+        note = (f"{MARKER} Cut here: the file holds {len(body)} characters, more than one block carries. Read the "
+                "rest in the file. A checkpoint kept with context/scripts/checkpoint.py stays within its budget.")
+        return head + "\n\n" + "\n".join(kept) + "\n" + note[:NOTE_ROOM]
 
     def rules_blocks(self):
-        """([first block, second block or None], rules): the runtime universal rules in document order, as many as fit
-        in the first block's BUDGET, the rest in the second's, which `--part rules2` sends. Rules that fit in neither
-        are left out, and the second block's last line counts them and names where to read them."""
+        """([first block, second block or None], rules): the safety rules first, never cut, then the other runtime
+        universal rules in document order, as many as fit in the first block's BUDGET, the rest in the second's, which
+        `--part rules2` sends. Rules that fit in neither are left out, and the second block's last line counts them
+        and names where to read them."""
         rules = self.universal_rules()
-        lines = [f"- {rid}: {text}" for rid, text in rules] or ["- none tagged runtime"]
-        heads = ([self.header("Universal rules tagged runtime"), "",
-                  "From context/UNIVERSAL.md and the topic documents it routes, each in force:"],
+        safety = self.universal_rules(safety=True)
+        sent_first = {rid for rid, _ in safety}
+        lines = [f"- {rid}: {text}" for rid, text in rules if rid not in sent_first] or ["- none tagged runtime"]
+        top = [self.header("Universal rules tagged runtime"), ""]
+        intro = "From context/UNIVERSAL.md and the topic documents it routes, each in force:"
+        if safety:
+            top += [SAFETY_HEADING] + [f"- {rid}: {text}" for rid, text in safety] + [""]
+            intro = "The other rules from context/UNIVERSAL.md and the topic documents it routes, each in force:"
+        heads = (top + [intro],
                  [self.header("Universal rules tagged runtime, continued"), "",
                   "The rest of the rules from those documents, each in force:"])
         blocks, rest = [], lines
@@ -313,7 +482,9 @@ class Hooks:
             first = f" Ready: [{ready[0]['id']}] {ready[0]['text']}." if ready else ""
             line = f"{who}: no task in progress.{first} File changes need a task, recorded with context/scripts/tasks.py."
         line = line[:LINE_BUDGET]
-        return "\n".join([line] + notices)
+        safety = self.universal_rules(safety=True)
+        first = [f"{MARKER} {SAFETY_HEADING}"] + [f"- {rid}: {text}" for rid, text in safety] if safety else []
+        return "\n".join(first + [line] + notices)
 
     def changes(self, state, kind, rules):
         """Notices for rules added, changed or withdrawn since this session last received them."""
@@ -370,21 +541,47 @@ class Hooks:
 
     # ---- events ----------------------------------------------------------------------------------------------------
     def session_start(self, part):
+        if part == CHECKPOINT_PART:
+            text = self.checkpoint_block()
+
+            def sent_checkpoint(state):
+                sent = state.setdefault("sent", [])
+                sent.append({"at": stamp(), "part": part, "source": self.data.get("source"),
+                             "chars": len(text) if text else 0, "left": {}})
+                del sent[:-SENT_KEPT]
+            self.update_state(sent_checkpoint)
+            if text is None:
+                return None
+            return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}
         if part in RULES_PARTS:
             blocks, rules = self.rules_blocks()
             text = blocks[RULES_PARTS.index(part)]
             key = "universal"
         else:
-            text, rules = self.state_block()
+            blocks, rules, left = self.state_blocks()
+            text = blocks[STATE_PARTS.index(part or "state")]
             key = "owner"
 
         def change(state):
             # Each rules part records every rule as received: the two blocks together deliver them all.
-            if part not in RULES_PARTS:
+            if part not in RULES_PARTS and part != "state2":
                 state["source"] = self.data.get("source")
                 state["ended_at"] = None
                 if self.data.get("source") == "compact":
-                    state.setdefault("compactions", []).append({"at": stamp(), "delivered": True})
+                    # What this run handed to the harness. Whether the harness showed it to the model is not known
+                    # here, so the entry records sizes and what was left out, never "delivered".
+                    state.setdefault("compactions", []).append(
+                        {"at": stamp(), "event": "SessionStart", "sent_chars": [len(b) if b else 0 for b in blocks],
+                         "budget": BUDGET, "left": left})
+                    if self.harness in GATE_HARNESSES:   # the first call that is not a read is held once
+                        state["gate"] = {"armed_at": stamp()}
+                    state["delivered"] = []   # the summary may have dropped them: each file's entries go again
+                state["calls"] = 0
+            if part not in RULES_PARTS:
+                sent = state.setdefault("sent", [])
+                sent.append({"at": stamp(), "part": part or "state", "source": self.data.get("source"),
+                             "chars": len(text) if text else 0, "left": left})
+                del sent[:-SENT_KEPT]
             state.setdefault("seen", {})[key] = {rid: digest(t) for rid, t in rules}
         self.update_state(change)
         if text is None:
@@ -412,6 +609,11 @@ class Hooks:
                 by = f", now held by {claim.get('harness')} session {claim.get('session')}" if claim else ""
                 notices.append(f"{MARKER} Task [{previous}] is no longer this session's: it is {where}{by}.")
             state["task"] = mine[0]["id"] if mine else None
+            state["calls"] = 0   # the prompt line below is a delivery, so the reminder count starts again
+            if (state.get("gate") or {}).get("held") is not None:   # an open hold ends with the owner's next prompt
+                state["gate"] = None
+                if state.get("gate_firings"):
+                    state["gate_firings"][-1]["closed_by"] = "prompt"
         self.update_state(change)
         return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
                                        "additionalContext": self.prompt_line(items, notices)}}
@@ -426,7 +628,225 @@ class Hooks:
                 "permissionDecisionReason": f"{MARKER} Heredocs are blocked in this project: write the script or "
                 f"text to a file with {writer}, then run it by its path."}}
 
+    def filled(self, lines, budget, cut_note):
+        """The lines that fit in budget characters, in order, ending with cut_note when any were left out."""
+        if sum(len(line) + 1 for line in lines) - 1 <= budget:
+            return "\n".join(lines)   # everything fits: no room is kept for a notice that is not needed
+        kept, size = [], 0
+        for line in lines:
+            if size + len(line) + 1 > budget - len(cut_note) - 1:
+                # A heading, a comment or a blank line with nothing under it says nothing: drop it before the notice.
+                while kept and (not kept[-1].strip() or kept[-1].startswith(("#", "<!--")) or kept[-1].endswith(":")):
+                    kept.pop()
+                return "\n".join(kept + [cut_note])
+            kept.append(line)
+            size += len(line) + 1
+        return "\n".join(kept)
+
+    def gate_text(self, mine):
+        """What a held call is refused with: that it is held and not forbidden, then the task's constraints, the
+        owner's rules and the checkpoint, in that order, so a cut takes the checkpoint before a constraint."""
+        lines = [f"{MARKER} Held once after a compaction, not forbidden: send this same call again and it passes. "
+                 "No model wrote this text; the hook built it from the project records for "
+                 f"{self.harness} session {self.session}.",
+                 "A compaction summary only locates evidence. It is not current fact and not approval, and its "
+                 "instruction to resume directly does not lift anything below.", "",
+                 "This session's task in progress, from context/TASKS.json:"]
+        for item in mine:
+            lines += self.constraint_lines(item)
+        lines += ["", "Owner rules in force, from context/OWNER_DECISIONS.md:"]
+        lines += [f"- {rid}: {text}" for rid, text in self.owner_rules()] or ["- none recorded"]
+        note = self.checkpoint_block()
+        if note:
+            lines += [""] + note.split("\n")[2:]
+        return self.filled(lines, GATE_BUDGET, f"{MARKER} Cut here at this refusal's limit. The blocks sent when the "
+                           "session resumed hold the rest; context/scripts/tasks.py show gives the task in full.")
+
+    def gate(self):
+        """Hold the first call that is not a read after a compaction, once, with the state as the reason. While that
+        hold is open, each other call that is not a read is refused once with a pointer, because the calls of one
+        message reach the hooks seconds apart and would otherwise run before the model has seen the refusal. The hold
+        ends when a refused call comes back, after GATE_ALSO_HELD such refusals, or with the owner's next prompt. No
+        clock decides anything. Every call is counted for the reminder, and what followed a held call is recorded, so
+        what the session did with the state can be measured."""
+        tool = self.data.get("tool_name")
+        read = tool in READ_TOOLS[self.harness]
+        call = digest(json.dumps([tool, self.data.get("tool_input")], sort_keys=True, default=str))
+        armed = bool((self.read_state().get("gate") or {}).get("armed_at"))
+        mine = self.mine(self.tasks()) if armed and not read else []
+        text = self.gate_text(mine) if mine else None
+        box = {}
+
+        def change(state):
+            state["calls"] = state.get("calls", 0) + 1
+            firings = state.setdefault("gate_firings", [])
+            last = firings[-1] if firings else None
+            gate = state.get("gate") or {}
+            if gate.get("armed_at") and not read:
+                if text is None:            # no task in progress: there is no state to hold a call for
+                    state["gate"] = None
+                    return
+                state["gate"] = {"fired_at": stamp(), "held": [call]}
+                firings.append({"at": stamp(), "tool": tool, "call": call, "chars": len(text), "batch": 1})
+                del firings[:-SENT_KEPT]
+                state["calls"] = 0
+                box["reason"] = text
+            elif gate.get("held") is not None and not read and last:
+                fired = task_list.when(gate.get("fired_at"))
+                after = round((now() - fired).total_seconds(), 1) if fired else None
+                if call in gate["held"]:
+                    # A refused call sent again: the session has the refusal, so it passes and the hold ends.
+                    state["gate"] = None
+                    last["returned"] = {"at": stamp(), "tool": tool, "same_call": call == last.get("call"),
+                                        "after_s": after}
+                    last.setdefault("next", {"at": stamp(), "tool": tool, "same_call": call == last.get("call"),
+                                             "read": False})
+                elif len(gate["held"]) <= GATE_ALSO_HELD:
+                    gate["held"].append(call)
+                    last["batch"] = last.get("batch", 1) + 1
+                    last.setdefault("also_held", []).append({"tool": tool, "after_s": after})
+                    box["reason"] = (f"{MARKER} Held once, not forbidden: another call was just refused with this "
+                                     "session's task and its constraints, which hold for this call too. Send this "
+                                     "call again and it passes.")
+                else:                       # too many refusals without one coming back: stop holding
+                    state["gate"] = None
+                    last["closed_by"] = "limit"
+                    last.setdefault("next", {"at": stamp(), "tool": tool, "same_call": False, "read": False})
+            elif last and "next" not in last:
+                last["next"] = {"at": stamp(), "tool": tool, "same_call": call == last.get("call"), "read": read}
+        self.update_state(change)
+        if "reason" not in box:
+            return None
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                       "permissionDecisionReason": box["reason"]}}
+
+    def reminder(self):
+        """Once REMIND_CALLS tool calls have passed since the last delivery of any kind (a session-start block, a
+        prompt line, a held call or a reminder), send the task's constraints again with the call about to run."""
+        count = self.read_state().get("calls", 0)
+        if count < REMIND_CALLS:
+            return None
+        mine = self.mine(self.tasks())
+        lines = [f"{MARKER} {count} tool calls since this session was last sent its task. It still holds, with "
+                 "its constraints. No model wrote this text."]
+        for item in mine:
+            lines += self.constraint_lines(item)
+        text = self.filled(lines, REMIND_BUDGET, f"{MARKER} Cut here; context/scripts/tasks.py show gives the rest.")
+
+        def change(state):
+            state["calls"] = 0
+            if mine:
+                sent = state.setdefault("reminders", [])
+                sent.append({"at": stamp(), "calls": count, "chars": len(text)})
+                del sent[:-SENT_KEPT]
+        self.update_state(change)
+        if not mine:
+            return None
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}}
+
+    def coded_entries(self):
+        """The debrief, gotcha and blocker entries in the context folder, each as (label, metadata, prose), from the
+        entry lines of every document whose Document Type is one of them. A line that does not parse is skipped."""
+        found = []
+        folder = self.root / "context"
+        for path in sorted(folder.glob("*.md")) if folder.is_dir() else []:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            head = text.split("\n---", 1)[0] if text.startswith("---") else ""
+            kind = re.search(r'^Document Type: "([a-z]+)"$', head, re.M)
+            if not kind or kind[1] not in DELIVERED_RECORDS:
+                continue
+            label, statuses = DELIVERED_RECORDS[kind[1]]
+            for line in text.split("\n"):
+                if not line.startswith("- <!-- ") or " --> " not in line:
+                    continue
+                try:
+                    meta = json.loads(line[len("- <!-- "):line.index(" --> ")])
+                except ValueError:
+                    continue
+                if isinstance(meta, dict) and meta.get("status") in statuses and isinstance(meta.get("id"), str) \
+                        and isinstance(meta.get("codebase"), list):
+                    found.append((label, meta, line[line.index(" --> ") + 5:]))
+        return found
+
+    def delivery(self):
+        """The debrief, gotcha and blocker entries that name the file this call reads or edits, each sent once per
+        session and again after a compaction, within DELIVER_BUDGET. A debrief entry whose file has changed since its
+        hash was stamped says so. The hook only reads the records."""
+        if self.data.get("tool_name") not in DELIVER_TOOLS[self.harness]:
+            return None
+        targets = {os.path.normcase(str(path)): path for path in self.edited_paths()}
+        if not targets:
+            return None
+        sent = set(self.read_state().get("delivered") or [])
+        lines, ids, size = [], [], 0
+        for label, meta, text in self.coded_entries():
+            if meta["id"] in sent or meta["id"] in ids:
+                continue
+            base = self.root / str(meta.get("path") or ".")
+            hit = None
+            for index, item in enumerate(meta["codebase"]):
+                if isinstance(item, str) and os.path.normcase(os.path.normpath(base / item)) in targets:
+                    hit = (index, item)
+                    break
+            if hit is None:
+                continue
+            detail = meta.get("kind") if label == "debrief" else meta.get("status")
+            note = ""
+            hashes = meta.get("hashes")
+            if label == "debrief" and isinstance(hashes, list) and hit[0] < len(hashes):
+                real = base / hit[1]
+                with contextlib.suppress(OSError):
+                    if real.is_file() and hashlib.sha256(real.read_bytes()).hexdigest()[:16] != hashes[hit[0]]:
+                        note = f" {hit[1]} has changed since this was recorded; check it against the code."
+            line = f"- {label} {meta['id']} ({detail}, {meta.get('date')}): {text}{note}"
+            if size + len(line) + 1 > DELIVER_BUDGET:
+                break
+            lines.append(line)
+            ids.append(meta["id"])
+            size += len(line) + 1
+        if not lines:
+            return None
+        names = ", ".join(self.label(path) for path in targets.values())
+
+        def change(state):
+            delivered = state.setdefault("delivered", [])
+            delivered += ids
+            del delivered[:-DELIVERED_KEPT]
+        self.update_state(change)
+        return "\n".join([f"{MARKER} Recorded about {names} by earlier AI sessions, not endorsed by the owner; check "
+                          "each against the code before relying on it. No model wrote this text."] + lines)
+
     def pre_tool(self):
+        """The gate first, then the guards, then the debrief delivery and the reminder. The gate, the delivery and the
+        reminder see every tool, so an error in any of them lets the call through and is logged, instead of stopping
+        every tool in the session. A refusal is returned alone; the guards' warnings, the delivery and the reminder
+        are sent together."""
+        try:
+            held = self.gate()
+        except Exception as error:
+            held = None
+            self.failed = f"gate: {type(error).__name__}: {error}"
+        if held:
+            return held
+        answer = self.guards()
+        if answer and (answer.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny":
+            return answer
+        parts = [answer["hookSpecificOutput"]["additionalContext"]] if answer else []
+        for name, step in (("delivery", self.delivery), ("reminder", self.reminder)):
+            try:
+                result = step()
+            except Exception as error:
+                self.failed = f"{name}: {type(error).__name__}: {error}"
+                continue
+            if isinstance(result, dict):
+                result = (result.get("hookSpecificOutput") or {}).get("additionalContext")
+            if result:
+                parts.append(result)
+        if not parts:
+            return None
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": "\n".join(parts)}}
+
+    def guards(self):
         if self.data.get("tool_name") in SHELL_TOOLS[self.harness]:
             return self.shell_guard()
         if self.data.get("tool_name") not in EDIT_TOOLS[self.harness]:
@@ -559,10 +979,14 @@ def run_hook(root: Path, harness: str, part, raw: str):
     result, code, output = "ok", 0, None
     try:
         data = json.loads(raw or "{}")
-        output = Hooks(root, harness, data).handle(part)
+        hooks = Hooks(root, harness, data)
+        output = hooks.handle(part)
+        failed = getattr(hooks, "failed", None)
         if output:
             result = "block" if output.get("decision") == "block" else (
                 "deny" if (output.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny" else "sent")
+        if failed:   # the gate or the reminder failed and the call was let through
+            result += ", let through after " + failed
     except Exception as error:  # a hook never takes the session down; the failure is logged and, where useful, said
         result = f"error: {type(error).__name__}: {error}"
         event = data.get("hook_event_name") if isinstance(data, dict) else None
@@ -604,6 +1028,14 @@ def self_test(work: Path) -> int:
     (root / "context" / "UNIVERSAL_git.md").write_text(
         '# Universal rules: git\n\n## Entries\n\n- <!-- {"id": "abababababab", "type": "prohibition", '
         '"tags": ["runtime"]} --> Push nothing.\n', encoding="utf-8")
+    # Routed last, so the safety rules coming first shows they are picked by topic, not by route order. The first is
+    # not tagged runtime, and the second is, so it must not be sent twice.
+    with (root / "context" / "UNIVERSAL.md").open("a", encoding="utf-8") as handle:
+        handle.write('- [safety](UNIVERSAL_safety.md): Open before any safety work.\n')
+    (root / "context" / "UNIVERSAL_safety.md").write_text(
+        '# Universal rules: safety\n\n## Entries\n\n- <!-- {"id": "5afe5afe0001", "tags": ["implementation"], '
+        '"topic": "safety"} --> Ask before any install.\n- <!-- {"id": "5afe5afe0002", "tags": ["runtime"], '
+        '"topic": "safety"} --> Explain the risk first.\n', encoding="utf-8")
     (root / "context" / "UNIVERSAL_stale.md").write_text(
         '# Universal rules: stale\n\n## Entries\n\n- <!-- {"id": "fefefefefefe", "tags": ["runtime"]} --> '
         'Routed from nowhere.\n', encoding="utf-8")
@@ -630,11 +1062,29 @@ def self_test(work: Path) -> int:
     def ctx(output):
         return (output.get("hookSpecificOutput") or {}).get("additionalContext", "")
 
+    def in_order(text, *parts):
+        places = [text.find(part) for part in parts]
+        return -1 not in places and places == sorted(places)
+
     out, _ = hook("claude", "SessionStart", "A", "state", source="startup")
     expect("start_block_has_rules", "aaaaaaaaaaaa: Run no Git command." in ctx(out) and "(SHOULD) Prefer" in ctx(out),
            ctx(out)[:300])
     expect("start_block_skips_format_comment", "000000000000" not in ctx(out))
     expect("start_block_names_session", "claude session A" in ctx(out))
+    expect("start_block_no_freshness_line_when_fresh", "Freshness:" not in ctx(out))
+    (root / "CLAUDE.md").write_text("- Read [docs/a.md](docs/a.md), `docs/gone.md` and `docs/old.md`.\n",
+                                    encoding="utf-8")
+    out, _ = hook("claude", "SessionStart", "A", "state", source="startup")
+    expect("start_block_freshness_line", "Freshness: 2 names in the instruction files no longer exist, the first "
+           "docs/gone.md at CLAUDE.md:1." in ctx(out) and "freshness.py --project-root ." in ctx(out), ctx(out)[-500:])
+    (root / "CLAUDE.md").write_text(
+        '## Repository Rules\n\n<!-- agents-file begin {"name": "docs", "source": "docs/a.md", "sha256": "0", '
+        '"copy_sha256": "0", "expanded": "2026-01-01", "route": "- docs rules (`docs/a.md`): Open when x."} -->\n'
+        '### docs rules\n<!-- agents-file end {"name": "docs"} -->\n', encoding="utf-8")
+    out, _ = hook("claude", "SessionStart", "A", "state", source="startup")
+    expect("start_block_freshness_expanded_copy", "the expanded docs rules is out of date with the source" in ctx(out),
+           ctx(out)[-500:])
+    (root / "CLAUDE.md").unlink()
     out, _ = hook("claude", "SessionStart", "A", "rules", source="startup")
     expect("rules_block_runtime_only", "cccccccccccc: Use LF." in ctx(out) and "dddddddddddd" not in ctx(out))
     expect("rules_block_reads_topic_documents", "abababababab: Push nothing." in ctx(out) and "cdcdcdcdcdcd" not in ctx(out)
@@ -643,6 +1093,9 @@ def self_test(work: Path) -> int:
            and ctx(out).index("cccccccccccc") < ctx(out).index("efefefefefef") < ctx(out).index("abababababab"),
            ctx(out)[-300:])
     expect("rules_block_skips_unrouted_documents", "fefefefefefe" not in ctx(out), ctx(out)[-300:])
+    expect("rules_block_sends_safety_first", in_order(ctx(out), SAFETY_HEADING, "5afe5afe0001: Ask before any install.",
+           "5afe5afe0002: Explain the risk first.", "cccccccccccc: Use LF."), ctx(out)[:500])
+    expect("rules_block_sends_safety_once", ctx(out).count("5afe5afe0002") == 1, ctx(out).count("5afe5afe0002"))
     out, _ = hook("claude", "SessionStart", "A", "rules2", source="startup")
     expect("rules2_silent_when_one_block_holds_all", out == {}, out)
     big = work / "big"
@@ -663,8 +1116,274 @@ def self_test(work: Path) -> int:
     expect("rules_split_into_two_blocks", first and second and first + second == ids[:len(first) + len(second)]
            and max(map(len, blocks)) <= BUDGET, [len(first), len(second), [len(block) for block in blocks]])
     expect("rules_overflow_counted", left > 0 and f"- {left} more rules tagged runtime did not fit" in blocks[1], left)
+    expect("rules_block_no_safety_heading_without_safety_rules", SAFETY_HEADING not in blocks[0], blocks[0][:300])
     seen = json.loads(task_list.state_file(big, "claude", "C").read_text(encoding="utf-8"))["seen"]["universal"]
     expect("rules_parts_record_every_rule", sorted(seen) == sorted(ids), len(seen))
+    out, _ = hook("claude", "SessionStart", "A", "state2", source="startup")
+    expect("state2_silent_when_one_block_holds_all", out == {}, out)
+
+    # The shared oversized fixture: 13 owner rules of 300 characters; one task in progress with 6 allowed and 6
+    # excluded items of 300, a next action of 300, 35 pending items and 5 questions of 400, 20 files and 273 steps of
+    # 200. Every text is "<field> <number> " then x up to its length.
+    def pad(field, n, size):
+        return f"{field} {n} ".ljust(size, "x")
+
+    def rules_file(folder, count):
+        (folder / "context").mkdir(parents=True, exist_ok=True)
+        (folder / "context" / "OWNER_DECISIONS.md").write_text("# Owner decisions\n\n## Subject\n\n" + "".join(
+            f"- {pad('rule', n, 300)}\n  ```yaml\n  id: {n:012x}\n  ```\n" for n in range(1, count + 1)),
+            encoding="utf-8")
+
+    over = work / "oversized"
+    rules_file(over, 13)
+    (over / "context" / "UNIVERSAL.md").write_text("# Universal\n\n## Entries\n\n", encoding="utf-8")
+    otl = task_list.TaskList(over)
+    allowed = [pad("allowed", n, 300) for n in range(1, 7)]
+    excluded = [pad("excluded", n, 300) for n in range(1, 7)]
+    big_id = otl.run({"action": "add", "text": "Oversized task", "origin": origin, "target": "docs/a.md",
+                   "allowed": allowed, "excluded": excluded, "check": None, "depends_on": [], "links": []})["id"]
+    import checkpoint as checkpoints  # the sibling script that writes a checkpoint within its budget
+    note_name = "work/task/checkpoint.md"
+    checkpoints.answer(over, {"action": "create", "file": note_name})
+    for kind, text in (("objective", "Finish the oversized task"), ("constraint", "No Git; the owner's line 1"),
+                       ("dead_end", "Editing the list by hand is refused")):
+        checkpoints.answer(over, {"action": "add", "file": note_name, "harness": "claude", "session": "O", "kind": kind,
+                                  "text": text})
+    otl.run({"action": "start", "id": big_id, "harness": "claude", "session": "O", "next": "begin",
+             "checkpoint": note_name, "switch": None})
+    pending = [pad("pending", n, 400) for n in range(1, 36)]
+    questions = [pad("question", n, 400) for n in range(1, 6)]
+    for n in range(1, 274):
+        last = n == 273
+        otl.run({"action": "step", "id": big_id, "harness": "claude", "session": "O", "text": pad("step", n, 200),
+                 "next": pad("next", 1, 300), "files": [f"docs/file_{k}.md" for k in range(1, 21)] if last else None,
+                 "pending": pending if last else None, "questions": questions if last else None})
+
+    def state_parts(folder, session, source):
+        texts = []
+        for part in STATE_PARTS:
+            data = {"hook_event_name": "SessionStart", "session_id": session, "cwd": str(folder), "source": source}
+            output, _ = run_hook(folder, "claude", part, json.dumps(data))
+            texts.append(ctx(output or {}))
+        return texts
+
+    parts = state_parts(over, "O", "compact")
+    both = "\n".join(parts)
+    expect("oversized_blocks_within_budget", 0 < len(parts[0]) <= BUDGET and 0 < len(parts[1]) <= BUDGET,
+           [len(p) for p in parts])
+    whole = allowed + excluded + [pad("next", 1, 300)]
+    expect("oversized_constraints_sent_whole", all(text in parts[0] for text in whole),
+           [text[:20] for text in whole if text not in parts[0]])
+    expect("oversized_owner_rules_all_sent", all(f"- {n:012x}: {pad('rule', n, 300)}" in both for n in range(1, 14)),
+           [n for n in range(1, 14) if f"- {n:012x}:" not in both])
+    ostate = json.loads(task_list.state_file(over, "claude", "O").read_text(encoding="utf-8"))
+    entry = ostate["compactions"][-1]
+    # The task record keeps 12 of the 35 pending items and 20 of the 273 steps; the blocks say where the rest are.
+    cut = entry.get("left", {}).get("pending items", 0)
+    kept_pending = task_list.KEPT["pending"]
+    expect("oversized_pending_sent_or_counted", sum(text in both for text in pending) == kept_pending - cut and
+           all(text in both for text in pending[:kept_pending - cut]), entry.get("left"))
+    expect("oversized_archived_pending_named", f"The task's pending items, and {35 - kept_pending} more in "
+           f"context/TASKS_overflow/{big_id}.jsonl:" in both, [l for l in both.split("\n") if "pending items" in l])
+    lines = parts[0].split("\n")
+    expect("oversized_nothing_cut_silently", (not entry.get("left") and not lines[1].startswith(f"{MARKER} Not sent"))
+           or (lines[1].startswith(f"{MARKER} Not sent") and f'"id": "{big_id}"' in lines[1]), lines[1])
+    expect("oversized_steps_newest_sent", pad("step", 273, 200) in both and pad("step", 268, 200) not in both
+           and "The task's newest steps, of 273:" in both)
+    expect("compaction_entry_records_sizes_not_delivery", "delivered" not in entry and entry.get("event") ==
+           "SessionStart" and entry.get("sent_chars") == [len(parts[0]), len(parts[1])] and entry.get("budget") ==
+           BUDGET, entry)
+    expect("sent_record_kept_per_part", [s["part"] for s in ostate["sent"][-2:]] == ["state", "state2"]
+           and ostate["sent"][-2]["chars"] == len(parts[0]), ostate["sent"][-2:])
+    out, _ = hook("claude", "SessionStart", "A", CHECKPOINT_PART, source="startup")
+    expect("checkpoint_part_silent_without_a_task", out == {}, out)
+    data = {"hook_event_name": "SessionStart", "session_id": "O", "cwd": str(over), "source": "compact"}
+    sent = ctx(run_hook(over, "claude", CHECKPOINT_PART, json.dumps(data))[0] or {})
+    expect("checkpoint_sent_whole", all(text in sent for text in ("Finish the oversized task", "No Git; the owner's "
+           "line 1", "Editing the list by hand is refused", "## Dead ends", note_name)) and "Cut here" not in sent
+           and len(sent) <= BUDGET, sent[:400])
+    (over / note_name).write_text("# Checkpoint\n\n" + "".join(f"- hand line {n} " + "y" * 180 + "\n"
+                                                              for n in range(80)), encoding="utf-8")
+    sent = ctx(run_hook(over, "claude", CHECKPOINT_PART, json.dumps(data))[0] or {})
+    expect("oversized_checkpoint_cut_and_named", len(sent) <= BUDGET and "hand line 0 " in sent and
+           "hand line 79 " not in sent and f"{MARKER} Cut here" in sent, [len(sent), sent[-300:]])
+    (over / note_name).unlink()
+    sent = ctx(run_hook(over, "claude", CHECKPOINT_PART, json.dumps(data))[0] or {})
+    expect("missing_checkpoint_said", "cannot be read" in sent, sent)
+
+    # The held call: session O was compacted above, so its first call that is not a read is refused once.
+    global GATE_ALSO_HELD, REMIND_CALLS, GATE_BUDGET
+    checkpoints.answer(over, {"action": "create", "file": note_name})
+    checkpoints.answer(over, {"action": "add", "file": note_name, "harness": "claude", "session": "O",
+                              "kind": "dead_end", "text": "Tried it by hand"})
+
+    def tool(folder, session, name, harness="claude", **tool_input):
+        data = {"hook_event_name": "PreToolUse", "session_id": session, "cwd": str(folder), "tool_name": name,
+                "tool_input": tool_input}
+        output, _ = run_hook(folder, harness, None, json.dumps(data))
+        special = (output or {}).get("hookSpecificOutput") or {}
+        return special.get("permissionDecision"), special.get("permissionDecisionReason") or "", \
+            special.get("additionalContext") or ""
+
+    def o_state():
+        return json.loads(task_list.state_file(over, "claude", "O").read_text(encoding="utf-8"))
+
+    decision, _, _ = tool(over, "O", "Read", file_path="docs/a.md")
+    expect("gate_lets_reads_through", decision is None and o_state()["gate"].get("armed_at"), decision)
+    passed = [tool(over, "O", name, query="select:Edit")[0] for name in ("Grep", "Glob", "LS", "NotebookRead", "ToolSearch")]
+    expect("gate_lets_every_read_tool_through", passed == [None] * 5 and o_state()["gate"].get("armed_at"), passed)
+    decision, reason, _ = tool(over, "O", "mcp__game__press", key="w")
+    expect("gate_holds_first_call_any_tool", decision == "deny" and "Held once after a compaction, not forbidden"
+           in reason and "No model wrote this text" in reason, reason[:200])
+    expect("gate_reason_within_budget_constraints_then_rules", all(text in reason for text in whole) and
+           all(f"- {n:012x}:" in reason for n in range(1, 14)) and len(reason) <= GATE_BUDGET and
+           reason.index(pad("allowed", 1, 300)) < reason.index("- 000000000001:") and
+           ("Tried it by hand" in reason or f"{MARKER} Cut here at this refusal's limit" in reason), len(reason))
+    saved_budget, GATE_BUDGET = GATE_BUDGET, 20000
+    probe = Hooks(over, "claude", {"session_id": "O", "hook_event_name": "PreToolUse"})
+    roomy = probe.gate_text(probe.mine(probe.tasks()))
+    GATE_BUDGET = 3000
+    short = probe.gate_text(probe.mine(probe.tasks()))
+    GATE_BUDGET = saved_budget
+    expect("gate_reason_cut_to_its_budget", len(short) <= 3000 and short.startswith(f"{MARKER} Held once") and
+           short.endswith("gives the task in full.") and f"{MARKER} Cut here at this refusal's limit" in short,
+           [len(short), short[-200:]])
+    GATE_BUDGET = len(roomy) - 60    # room for everything but the checkpoint's last entry: the cut falls inside it
+    bare = probe.gate_text(probe.mine(probe.tasks())).split("\n")
+    GATE_BUDGET = saved_budget
+    expect("cut_reason_leaves_no_bare_heading", bare[-1].startswith(f"{MARKER} Cut here") and bare[-2].strip() and
+           not bare[-2].startswith(("#", "<!--")) and not bare[-2].endswith(":") and "Tried it by hand" not in
+           "\n".join(bare), bare[-3:])
+    expect("gate_reason_ends_with_the_checkpoint", "Cut here" not in roomy and "## Dead ends" in roomy and
+           roomy.index("- 00000000000d:") < roomy.index("Tried it by hand"), roomy[-300:])
+    decision, reason, _ = tool(over, "O", "Bash", command="ls")
+    expect("gate_holds_parallel_batch_with_pointer", decision == "deny" and "another call was just refused" in reason
+           and len(reason) < 400, reason)
+    decision, _, _ = tool(over, "O", "mcp__game__press", key="w")
+    firing = o_state()["gate_firings"][-1]
+    expect("gate_passes_the_repeated_call", decision is None, decision)
+    expect("gate_firing_logged_with_what_followed", firing["tool"] == "mcp__game__press" and firing["batch"] == 2
+           and firing["chars"] > 4000 and firing["next"] == {"at": firing["next"]["at"], "tool": "mcp__game__press",
+                                                              "same_call": True, "read": False}, firing)
+    decision, _, _ = tool(over, "O", "Bash", command="ls")
+    expect("gate_fires_once_per_compaction", decision is None and len(o_state()["gate_firings"]) == 1)
+
+    def compacted():
+        run_hook(over, "claude", "state", json.dumps({"hook_event_name": "SessionStart", "session_id": "O",
+                                                      "cwd": str(over), "source": "compact"}))
+
+    # The hold does not depend on time: a second call is refused once however late it comes, and the hold ends when
+    # either refused call comes back.
+    compacted()
+    tool(over, "O", "Bash", command="echo a")
+    time.sleep(2.2)
+    late, reason, _ = tool(over, "O", "Bash", command="echo b")
+    back, _, _ = tool(over, "O", "Bash", command="echo b")
+    first_again, _, _ = tool(over, "O", "Bash", command="echo a")
+    firing = o_state()["gate_firings"][-1]
+    expect("hold_refuses_a_late_sibling_once", late == "deny" and "another call was just refused" in reason
+           and firing["also_held"][0]["after_s"] >= 2, [late, firing.get("also_held")])
+    expect("hold_ends_when_any_refused_call_returns", back is None and first_again is None and
+           firing["returned"]["same_call"] is False and o_state()["gate"] is None, firing)
+    compacted()
+    tool(over, "O", "Bash", command="echo a")
+    run_hook(over, "claude", None, json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "O",
+                                               "cwd": str(over), "prompt": "do something else"}))
+    other, _, _ = tool(over, "O", "Bash", command="echo c")
+    expect("hold_ends_with_the_owners_prompt", other is None and o_state()["gate_firings"][-1].get("closed_by") ==
+           "prompt", o_state()["gate_firings"][-1])
+    saved_held, GATE_ALSO_HELD = GATE_ALSO_HELD, 2
+    compacted()
+    got = [tool(over, "O", "Bash", command=f"echo {n}")[0] for n in range(5)]
+    GATE_ALSO_HELD = saved_held
+    expect("hold_gives_up_after_its_limit", got == ["deny", "deny", "deny", None, None] and
+           o_state()["gate_firings"][-1].get("closed_by") == "limit", got)
+    hook("claude", "SessionStart", "C", "state", source="compact")
+    decision, _, _ = tool(root, "C", "Bash", command="ls")
+    expect("gate_off_without_a_task", decision is None and not json.loads(
+        task_list.state_file(root, "claude", "C").read_text(encoding="utf-8")).get("gate"), decision)
+    data = {"hook_event_name": "SessionStart", "session_id": "OX", "cwd": str(over), "source": "compact"}
+    run_hook(over, "codex", "state", json.dumps(data))
+    expect("gate_off_for_codex", "gate" not in json.loads(
+        task_list.state_file(over, "codex", "OX").read_text(encoding="utf-8")))
+    # A failure in the gate lets the call through and is logged.
+    data["session_id"] = "O"
+    run_hook(over, "claude", "state", json.dumps(data))
+    real_text = Hooks.gate_text
+    Hooks.gate_text = lambda self, mine: 1 // 0
+    decision, _, _ = tool(over, "O", "Bash", command="ls")
+    Hooks.gate_text = real_text
+    last_run = json.loads((over / "work" / "hooks" / "runs.log").read_text(encoding="utf-8").splitlines()[-1])
+    expect("gate_failure_lets_the_call_through", decision is None and "let through after gate: ZeroDivisionError"
+           in last_run["result"], last_run)
+    decision, reason, _ = tool(over, "O", "Bash", command="ls")
+    expect("gate_still_armed_after_its_failure", decision == "deny" and "Held once" in reason)
+    # The reminder: after REMIND_CALLS calls with no delivery, the constraints go with the next call, once.
+    saved_calls, REMIND_CALLS = REMIND_CALLS, 5
+    notes = [tool(over, "O", "Read", file_path=f"docs/{n}.md")[2] for n in range(7)]
+    followed = o_state()["gate_firings"][-1].get("next") or {}
+    expect("gate_records_a_different_next_call", followed.get("tool") == "Read" and followed.get("read") is True
+           and followed.get("same_call") is False, followed)
+    told = [n for n, note in enumerate(notes) if note]
+    expect("reminder_sent_once_after_the_count", told == [4] and "tool calls since this session was last sent"
+           in notes[4] and all(text in notes[4] for text in whole[:3]) and len(notes[4]) <= REMIND_BUDGET,
+           [told, len(notes[4])])
+    expect("reminder_recorded", len(o_state().get("reminders", [])) == 1 and o_state()["calls"] == 2, o_state()["calls"])
+    hook_out = run_hook(over, "claude", None, json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "O",
+                                                          "cwd": str(over), "prompt": "go on"}))
+    expect("prompt_restarts_the_reminder_count", hook_out[0] and o_state()["calls"] == 0, o_state()["calls"])
+    # A text is cut only when it does not fit: one that fills its budget exactly is sent whole, without the notice.
+    filler = Hooks(over, "claude", {"session_id": "O"})
+    exact = ["x" * 99] * 10   # 10 lines of 99 characters and 9 newlines: 999 characters
+    expect("text_that_fits_its_budget_is_not_cut", filler.filled(exact, 999, "CUT " * 20) == "\n".join(exact))
+    cut = filler.filled(exact, 998, "CUT " * 20)
+    expect("text_over_its_budget_is_cut_and_says_so", len(cut) <= 998 and cut.endswith("CUT " * 20)
+           and cut.startswith("x" * 99), len(cut))
+    REMIND_CALLS = saved_calls
+    flood = work / "flood"
+    rules_file(flood, 80)
+    (flood / "context" / "UNIVERSAL.md").write_text("# Universal\n\n## Entries\n\n", encoding="utf-8")
+    parts = state_parts(flood, "F", "startup")
+    sent_rules = sum(f"- {n:012x}:" in "\n".join(parts) for n in range(1, 81))
+    lines = parts[0].split("\n")
+    expect("rules_past_both_blocks_are_named", max(map(len, parts)) <= BUDGET and 0 < sent_rules < 80 and
+           f"{80 - sent_rules} owner rules" in lines[1] and "context/OWNER_DECISIONS.md" in lines[1] and
+           "in force whether sent or not" in lines[1] and "NOT COMPLETE" in lines[1] and "Before acting, read" in
+           lines[1], [len(p) for p in parts] + [sent_rules, lines[1]])
+
+    tight = work / "tight"
+    rules_file(tight, 30)
+    (tight / "context" / "UNIVERSAL.md").write_text("# Universal\n\n## Entries\n\n", encoding="utf-8")
+    ttl = task_list.TaskList(tight)
+    tight_id = ttl.run({"action": "add", "text": "Tight task", "origin": origin, "target": "docs/a.md", **base})["id"]
+    ttl.run({"action": "start", "id": tight_id, "harness": "claude", "session": "T", "next": "n", "checkpoint": None,
+             "switch": None})
+    ttl.run({"action": "step", "id": tight_id, "harness": "claude", "session": "T", "text": "s", "next": "n",
+             "files": None, "pending": [pad("pending", n, 400) for n in range(12)],
+             "questions": [pad("question", n, 400) for n in range(8)]})
+    parts = state_parts(tight, "T", "startup")
+    left = json.loads(task_list.state_file(tight, "claude", "T").read_text(encoding="utf-8"))["sent"][-1]["left"]
+    lines = parts[0].split("\n")
+    expect("detail_cut_is_counted_and_named", max(map(len, parts)) <= BUDGET and left.get("pending items", 0) > 0
+           and "owner rules" not in left and f"{left.get('pending items')} pending item" in lines[1]
+           and f'"id": "{tight_id}"' in lines[1] and "in force whether sent or not" not in lines[1]
+           and "NOT COMPLETE" not in lines[1] and "Not sent, because these two blocks were full" in lines[1]
+           and sum(pad("pending", n, 400) in "\n".join(parts) for n in range(12)) == 12 - left.get("pending items", 0),
+           [left, lines[1]])
+
+    # With one entry left out, the notice names it in the singular. Shorten the pending list until exactly one is cut.
+    second_line = None
+    for count in range(11, 0, -1):
+        ttl.run({"action": "step", "id": tight_id, "harness": "claude", "session": "T", "text": "s", "next": "n",
+                 "files": None, "pending": [pad("pending", n, 400) for n in range(count)], "questions": None})
+        parts = state_parts(tight, "T", "startup")
+        left = json.loads(task_list.state_file(tight, "claude", "T").read_text(encoding="utf-8"))["sent"][-1]["left"]
+        if left == {"pending items": 1}:
+            second_line = parts[0].split("\n")[1]
+            break
+    expect("cut_notice_singular_for_one", second_line is not None and "full: 1 pending item. For" in second_line,
+           second_line)
+
     hook("codex", "SessionStart", "B", "state", source="startup")
     tl.run({"action": "start", "id": t1, "harness": "claude", "session": "A", "next": "edit a", "checkpoint": None,
             "switch": None})
@@ -672,6 +1391,9 @@ def self_test(work: Path) -> int:
             "switch": None})
     out, _ = hook("claude", "UserPromptSubmit", "A", prompt="go on")
     expect("prompt_line_names_own_task", f"[{t1}] Task one" in ctx(out) and "Task two" not in ctx(out), ctx(out))
+    expect("prompt_sends_safety_rules_first", in_order(ctx(out), f"{MARKER} {SAFETY_HEADING}",
+           "- 5afe5afe0001: Ask before any install.", "- 5afe5afe0002: Explain the risk first.", f"[{t1}] Task one"),
+           ctx(out))
     out, _ = hook("codex", "UserPromptSubmit", "B", prompt="go on")
     expect("other_session_sees_its_own_task", f"[{t2}] Task two" in ctx(out), ctx(out))
     out, _ = hook("codex", "SessionStart", "B", "state", source="compact")
@@ -735,6 +1457,56 @@ def self_test(work: Path) -> int:
     out, _ = hook("codex", "SessionStart", "B", "state", source="resume")
     out, code = run_hook(root, "claude", None, "{not json")
     expect("bad_input_is_logged_not_raised", code == 0)
+    # Debrief delivery: the entries that name a file arrive with its read or edit, once per session.
+    (root / "src").mkdir()
+    store, other_file = root / "src" / "store.py", root / "src" / "other.py"
+    store.write_bytes(b"STORE = {}\n")
+    other_file.write_bytes(b"OTHER = 1\n")
+    sha = hashlib.sha256(store.read_bytes()).hexdigest()[:16]
+
+    def record(name, kind, entries):
+        lines = [f'- <!-- {json.dumps(meta)} --> {text}' for meta, text in entries]
+        (root / "context" / name).write_text(f'---\nDocument Type: "{kind}"\n---\n\n# {kind}\n\n## Entries\n\n'
+                                             + "\n".join(lines) + "\n", encoding="utf-8")
+    record("DEBRIEF.md", "debrief", [
+        ({"id": "de0000000001", "path": ".", "kind": "root-cause", "status": "current", "date": "2026-12-12",
+          "codebase": ["src/store.py"], "hashes": [sha]}, "The store loses writes without its lock."),
+        ({"id": "de0000000002", "path": ".", "kind": "dead-end", "status": "superseded", "date": "2026-12-12",
+          "codebase": ["src/store.py"], "hashes": [sha]}, "A superseded finding.")])
+    record("GOTCHA.md", "gotcha", [({"id": "90000000000a", "path": ".", "status": "solved", "date": "2026-12-12",
+                                     "codebase": ["src/store.py"]}, "Read the store before editing it.")])
+    record("BLOCKERS.md", "blockers", [
+        ({"id": "b0000000000b", "path": ".", "status": "solved", "date": "2026-12-12", "codebase": ["src/store.py"]},
+         "A solved blocker."),
+        ({"id": "b0000000000c", "path": ".", "status": "open", "date": "2026-12-12", "codebase": ["src/other.py"]},
+         "The other module fails to import.")])
+    record("FEATURES.md", "features", [({"id": "fe0000000001", "path": ".", "status": "done", "date": "2026-12-12",
+                                         "codebase": ["src/store.py"]}, "Not a delivered record.")])
+    out, _ = hook("claude", "PreToolUse", "D", tool_name="Read", tool_input={"file_path": str(store)})
+    first = ctx(out)
+    expect("delivery_sends_entries_for_file", "de0000000001 (root-cause, 2026-12-12): The store loses writes" in first
+           and "gotcha 90000000000a (solved" in first and "src/store.py by earlier AI sessions" in first, first)
+    expect("delivery_skips_other_records", not any(i in first for i in ("de0000000002", "b0000000000b", "b0000000000c",
+                                                                        "fe0000000001", "has changed")), first)
+    out, _ = hook("claude", "PreToolUse", "D", tool_name="Edit", tool_input={"file_path": "src/store.py"})
+    expect("delivery_once_per_session", "de0000000001" not in ctx(out), ctx(out))
+    store.write_bytes(b"STORE = {1: 2}\n")
+    out, _ = hook("claude", "PreToolUse", "D2", tool_name="Read", tool_input={"file_path": str(store)})
+    expect("delivery_warns_changed_file", "de0000000001" in ctx(out) and "src/store.py has changed since" in ctx(out),
+           ctx(out))
+    out, _ = hook("codex", "PreToolUse", "E", tool_name="apply_patch",
+                  tool_input={"command": "*** Begin Patch\n*** Update File: src/other.py\n@@\n-x\n+y\n*** End Patch\n"})
+    expect("delivery_on_codex_patch", "blocker b0000000000c (open" in ctx(out), ctx(out))
+    out, _ = hook("codex", "PreToolUse", "E2", tool_name="Bash", tool_input={"command": "cat src/store.py"})
+    expect("delivery_not_on_shell", "de0000000001" not in ctx(out), ctx(out))
+    hook("claude", "SessionStart", "D", "state", source="compact")
+    out, _ = hook("claude", "PreToolUse", "D", tool_name="Read", tool_input={"file_path": str(store)})
+    expect("delivery_again_after_compaction", "de0000000001" in ctx(out) and not denied(out), ctx(out))
+    (root / "context" / "DEBRIEF.md").write_text('---\nDocument Type: "debrief"\n---\n\n- <!-- {broken --> x\n',
+                                                 encoding="utf-8")
+    out, code = hook("claude", "PreToolUse", "D3", tool_name="Read", tool_input={"file_path": str(store)})
+    expect("delivery_skips_unreadable_line", code == 0 and "gotcha 90000000000a" in ctx(out), ctx(out))
+
     # Parallel runs of one session: thirty PostToolUse processes at once must all be recorded.
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     script = Path(__file__).resolve()
@@ -768,7 +1540,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--harness", choices=task_list.HARNESSES)
     parser.add_argument("--project-root", type=Path)
-    parser.add_argument("--part", choices=("state",) + RULES_PARTS)
+    parser.add_argument("--part", choices=STATE_PARTS + (CHECKPOINT_PART,) + RULES_PARTS)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--work", type=Path)
     args = parser.parse_args()

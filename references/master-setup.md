@@ -13,7 +13,7 @@ One run takes a machine from a downloaded copy of this skill to a project that C
 5. The installed tools' folders on the user PATH.
 6. On Windows, Git Bash named for Claude Code when Claude Code would not find it by itself.
 7. This skill copied into `$DEVSKILLS`, and skills linked into `~/.claude/skills` and `~/.agents/skills` so every project loads them, as [Skill links](skill-links.md) describes.
-8. A project, from a manifest that setup writes from the answers and passes to `scripts/initialize-project.py`, as [Initialization](initialization.md) describes; the manifest stays in the project's `work/<stamp>_context_setup/` folder with the setup report.
+8. A project, from a manifest that setup writes from the answers and passes to `scripts/initialize-project.py`, as [Initialization](initialization.md) describes; the manifest stays in the project's `work/<stamp>_context_setup/` folder with the setup report. Two questions choose the project's own venv, which is never `cm`: `project_venv`, "Do you have an already existing venv you would like to use for this project?", answered with the venv's folder or n, and on n `project_venv_create`, "Would you like to create a new venv for this project at `$DEVROOT/Python/venvs/<project name>`?". Setup makes that venv with `python -m venv` and changes no PATH; n to both leaves the project without one.
 9. The project's hook files, through `check_hooks.py --install`, as [the hooks manual](context_management/hooks.md) describes.
 
 Setup changes no folder permissions and runs no Git command, and the only PATH change it makes is the one its PATH question names.
@@ -33,7 +33,7 @@ An agent's shell takes no input, so an agent never waits on a prompt:
 
 1. Run `setup.cmd -Detect` or `sh setup.sh --detect`. It prints what it found, each question with its id, its suggested answer and when it applies, as JSON, and changes nothing.
 2. Ask the owner those questions in chat, and write the answers as one JSON object keyed by id. A tool answer is `"y"`, `"n"`, `{"folder": "<folder>"}` or `{"existing": "<executable or folder>"}`.
-3. Run with `-Answers <file>` or `--answers <file>` to see the plan, then again with `-Apply` or `--apply`. A question that applies and has no answer stops setup before anything is written, and names the ids it needs.
+3. Run with `-Answers <file>` or `--answers <file>` to see the plan, and show the owner the whole plan. With an answers file, setup does not ask "Apply this plan?", so the owner's yes in chat takes its place: run again with `-Apply` or `--apply` only after it. A question that applies and has no answer stops setup before anything is written, and names the ids it needs.
 
 On Windows, a machine without Python answers in two rounds: the first file holds `setup.ps1`'s questions (`DEVROOT`, `DEVSKILLS`, `DEVTOOLS`, `variable_scope`, `python`), and once the venv exists, `setup.cmd -Detect` prints `setup.py`'s. One file can hold both rounds' answers.
 

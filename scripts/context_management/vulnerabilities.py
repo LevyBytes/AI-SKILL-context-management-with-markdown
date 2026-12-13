@@ -63,6 +63,7 @@ DOCUMENT_TYPE = "vulnerabilities"
 TYPE_FIELD = "Document Type"
 COUNT = "vulnerabilities"
 MAX_LINES = 99
+MAX_CHARS = 48000   # characters: a document that passes either limit breaks out by topic, so it can be read whole
 PATH_LIMIT = 259
 NAME_LIMIT = 255
 LOCK_WAIT = 10.0
@@ -690,6 +691,11 @@ def require(call: dict[str, Any], required: tuple[str, ...], optional: tuple[str
         raise Refusal("missing_field", f"missing field {missing[0]}", missing[0], f"give every one of {', '.join(required)}")
 
 
+def full(lines: list[str]) -> bool:
+    """Whether a document of these lines passes its line limit or its size limit."""
+    return len(lines) > MAX_LINES or sum(len(line) + 1 for line in lines) > MAX_CHARS
+
+
 def one_line(value: Any, field: str) -> str:
     if not isinstance(value, str) or not value.strip() or value != value.strip():
         raise Refusal("invalid_value", f"{field} must be nonempty text without surrounding spaces", field)
@@ -963,7 +969,8 @@ def excerpt_lines(path: Path, words: str, limit: int = 3) -> list[int]:
 def check_source(source: Any, date: str, by_hand: bool = False, copies: Path | None = None) -> dict[str, Any]:
     """The source as it is recorded, once checked against what it cites; by_hand accepts a manual edit, for the lint.
     copies, for the lint, is the session log copies folder: when the live log no longer holds the cited record at its
-    line, because the log was rewritten after the source cited it, the copy of the same name there may hold it."""
+    line, because the log was rewritten after the source cited it, a copy there may hold it: the one of the same name, or
+    one started after a Codex history format change."""
     shared = check_shared(source, source_shape(source), by_hand)
     if shared is not None:
         return shared
@@ -972,17 +979,25 @@ def check_source(source: Any, date: str, by_hand: bool = False, copies: Path | N
     try:
         check_record(path, line, words, date)
     except Refusal:
-        copy = log_copy(path, copies)
-        if copy is None or Path(os.path.realpath(copy)) == path or not copy_holds(copy, line, words, date):
+        if not any(Path(os.path.realpath(copy)) != path and copy_holds(copy, line, words, date)
+                   for copy in log_copies(path, copies)):
             raise
     return {"log": path.as_posix(), "line": line, "words": words}
 
 
-def log_copy(path: Path, copies: Path | None) -> Path | None:
-    """The copy of a session log in the copies folder: the first file of the same name under it, or None."""
+def log_copies(path: Path, copies: Path | None) -> list[Path]:
+    """A session log's copies in the copies folder: the files of the same name under it, then the copies
+    session-log-copy.py starts after a Codex history format change, <stem>.format-<n><suffix>, by number."""
     if copies is None or not copies.is_dir():
-        return None
-    return next(iter(sorted(found for found in copies.rglob(path.name) if found.is_file())), None)
+        return []
+    same = sorted(found for found in copies.rglob(path.name) if found.is_file())
+    pattern = re.compile(re.escape(path.stem) + r"\.format-([2-9]|[1-9][0-9]+)" + re.escape(path.suffix))
+    later = []
+    for found in copies.rglob(f"{path.stem}.format-*{path.suffix}"):
+        match = pattern.fullmatch(found.name)
+        if match and found.is_file():
+            later.append((int(match.group(1)), str(found), found))
+    return same + [found for _, _, found in sorted(later)]
 
 
 def copy_holds(copy: Path, line: int, words: str, date: str) -> bool:
@@ -1044,7 +1059,7 @@ def rebalance(workspace: Workspace, project: Project, tree: dict[str, Doc], star
     queue, created, moved = [start], [], 0
     while queue:
         doc = queue.pop(0)
-        if len(doc.lines) <= MAX_LINES:
+        if not full(doc.lines):
             continue
         chain = parse_name(doc.name)[1]
         depth = len(chain)
@@ -1054,7 +1069,7 @@ def rebalance(workspace: Workspace, project: Project, tree: dict[str, Doc], star
             if len(path) > depth and path[:depth] == chain:
                 groups.setdefault(path[depth], []).append(index)
         if not groups:
-            raise Refusal("document_full", f"{doc.name} would reach 100 lines and its entries go no deeper", "subtopic",
+            raise Refusal("document_full", f"{doc.name} would pass 100 lines or its size limit and its entries go no deeper", "subtopic",
                           "give this entry a deeper subtopic, or work out a new structure with the owner; see the manual")
         lines_by_group = {key: [doc.lines[index] for index in indexes] for key, indexes in groups.items()}
         for index in sorted((index for indexes in groups.values() for index in indexes), reverse=True):
@@ -1072,8 +1087,8 @@ def rebalance(workspace: Workspace, project: Project, tree: dict[str, Doc], star
             queue.append(child)
         drop_empty_section(doc, "## Entries")
         doc.changed = True
-        if len(doc.lines) > MAX_LINES:
-            raise Refusal("document_full", f"{doc.name} would still reach 100 lines with its topics broken out",
+        if full(doc.lines):
+            raise Refusal("document_full", f"{doc.name} would still pass 100 lines or its size limit with its topics broken out",
                           "topic", "work out a new structure with the owner; see the manual")
     return created, moved
 
@@ -1205,8 +1220,8 @@ def do_create(workspace: Workspace, call: dict[str, Any]) -> dict[str, Any]:
     doc = new_document(workspace, project, [])
     home_doc = workspace.doc(home_doc_name)
     append_item(home_doc, "## Projects", f"- [{project.words}]({doc.name}): {trigger(project, [])}")
-    if len(home_doc.lines) > MAX_LINES:
-        raise Refusal("document_full", f"{workspace.home_name()} would reach 100 lines with this project's route", "path",
+    if full(home_doc.lines):
+        raise Refusal("document_full", f"{workspace.home_name()} would pass 100 lines or its size limit with this project's route", "path",
                       "work out a new structure with the owner; see the manual")
     workspace.write()
     return {"ok": True, "action": "create", "document": workspace.relative(doc), "path": project.portable,
@@ -1665,6 +1680,13 @@ def self_test(work: Path) -> int:
             MAX_LINES = saved[0]
             results.append("full document refusal")
 
+            # The size limit counts characters, so a document of long lines is full well under the line limit.
+            long_line, over_limit = "x" * 999, globals()["full"]   # this test has a local named full
+            checks.assertFalse(over_limit([long_line] * (MAX_CHARS // 1000)))
+            checks.assertTrue(over_limit([long_line] * (MAX_CHARS // 1000 + 1)))
+            checks.assertLess(MAX_CHARS // 1000 + 1, MAX_LINES)
+            results.append("full by size under the line limit")
+
             identifier = first["id"]
             updated = call(action="update", path=str(inventory), id=identifier,
                            set={"status": "solved", "codebase": ["src/store.py"], "tests": ["tool -q"]})
@@ -1820,6 +1842,12 @@ def self_test(work: Path) -> int:
             with checks.assertRaises(Refusal) as caught:
                 check_source(cited, day, by_hand=True, copies=copies)
             checks.assertEqual(caught.exception.error, "source_words")
+            (copies / "claude" / f"{moved.stem}.format-02.jsonl").write_bytes(log.read_bytes())  # not a name the copier gives
+            with checks.assertRaises(Refusal) as caught:
+                check_source(cited, day, by_hand=True, copies=copies)
+            checks.assertEqual(caught.exception.error, "source_words")
+            (copies / "claude" / f"{moved.stem}.format-2.jsonl").write_bytes(log.read_bytes())
+            checks.assertEqual(check_source(cited, day, by_hand=True, copies=copies)["line"], 2)
             results.append("hashes, hand edits, adopt and skill defaults")
 
             with contextlib.redirect_stdout(io.StringIO()) as output:

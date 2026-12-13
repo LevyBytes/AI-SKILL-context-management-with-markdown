@@ -2,9 +2,11 @@
 # After changing a tool, rerun: python <tool folder>/tool_map.py write --root <root> --scripts <tool folder> --out <this file>
 maps:
   - references/tools/context_management.yaml
+  - references/tools/context_management_records.yaml
   - references/tools/context_management_lints.yaml
   - references/tools/document_metadata.yaml
   - references/tools/install.yaml
+  - references/tools/lints.yaml
   - references/tools/reference_lints.yaml
   - references/tools/self_improvement.yaml
   - references/tools/testing.yaml
@@ -18,24 +20,6 @@ tools:
     tags: [implementation]
     lint: none
     usage: references/initialization.md
-  - name: custom_lint_recycle
-    path: scripts/custom_lint_recycle.py
-    purpose: "Lint recycled files: every task folder's recycle list still matches what it holds, and no project text still names a recycled path."
-    commands:
-      run: "python scripts/custom_lint_recycle.py [--root <root>] [--work-root <work-root>] [--also-root <also-root>]... [--exclude <exclude>]..."
-      self_test: "python scripts/custom_lint_recycle.py --self-test --work <work>"
-    tags: [implementation]
-    lint: none
-    usage: references/recycling.md
-  - name: custom_lint_tools
-    path: scripts/custom_lint_tools.py
-    purpose: "Lint a tool map: it must match the tools in its folder, and every tool with an entry point must declare TOOL_MAP."
-    commands:
-      run: "python scripts/custom_lint_tools.py [--root <root>] [--scripts <scripts>]... [--map <map>]"
-      self_test: "python scripts/custom_lint_tools.py --self-test --work <work>"
-    tags: [implementation]
-    lint: none
-    usage: references/tool-map.md
   - name: initialize-project
     path: scripts/initialize-project.py
     purpose: "Create or complete a project's context setup from its setup manifest; it prints a plan unless --apply is given."

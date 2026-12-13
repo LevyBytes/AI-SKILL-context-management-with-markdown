@@ -76,6 +76,9 @@ def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[st
         loaded[path.name] = (path, doc, chain)
         if len(doc.lines) > tool.MAX_LINES:
             fail("lines", path, len(doc.lines), f"{len(doc.lines)} lines; a document stays under 100")
+        size = sum(len(line) + 1 for line in doc.lines)
+        if size > tool.MAX_CHARS:
+            fail("chars", path, 0, f"{size} characters; a document stays within {tool.MAX_CHARS}")
         if len(str(path)) > tool.PATH_LIMIT:
             fail("path_limit", path, 0, f"its path passes {tool.PATH_LIMIT} characters")
         for number, line in enumerate(doc.lines, 1):
@@ -262,6 +265,9 @@ def self_test(work: Path) -> int:
             ("name", lambda: typed(docs / "notes.md"), False),
             ("lines", lambda: (docs / alpha).write_bytes(((docs / alpha).read_text(encoding="utf-8")
                                                           + "\n" * 100).encode("utf-8")), False),
+            ("chars", lambda: (docs / alpha).write_bytes(((docs / alpha).read_text(encoding="utf-8")
+                                                          + "x" * (tool.MAX_CHARS + 1) + "\n")
+                                                         .encode("utf-8")), False),
             ("text", lambda: edit(docs / alpha, " holds.", " holds " + tool.EM_DASH + " well."), False),
             ("frontmatter", lambda: edit(docs / alpha, 'topic: "alpha"', 'topic: "notes"'), False),
             ("frontmatter", lambda: edit(docs / main_doc, "---\n", '---\ntopic: "alpha"\n'), False),

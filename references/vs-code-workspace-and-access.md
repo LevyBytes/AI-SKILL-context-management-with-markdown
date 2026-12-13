@@ -25,7 +25,7 @@ Give the window title the project's name, and start the terminal in the declared
 
 Set `files.eol` to `\n` so project text files use LF, while keeping the reviewed bytes of existing files and any stricter rule a repository sets for the files it generates.
 
-Set a Python interpreter and its activation only when the project uses Python; do not require one interpreter for every project.
+Give the project its own venv in `workspace.python_venv`, never the venv that runs the context scripts, and set `null` when the project uses no Python. Setup asks the owner for an existing venv or a new one, can make the new one, and points both the interpreter and the terminal at it, as [Project venv](project-venv.md) describes. A venv written as `${workspaceFolder:Example}/.venv` stays relative to the workspace.
 
 Add search exclusions for caches and project files only when they hide generated clutter and no maintained source.
 
@@ -40,14 +40,13 @@ On Windows, declare `workspace.terminal` so the VS Code terminal opens as a Deve
   "profile_name": "Developer PowerShell",
   "developer_shell": true,
   "architecture": "amd64",
-  "python_venv": "${workspaceFolder:Example}/.venv",
   "environment": {}
 }
 ```
 
-Setup makes that profile the default under `terminal.integrated.profiles.windows` and keeps the standard `PowerShell` profile beside it. In `terminal.integrated.env.windows` it sets `PROJECT_TERMINAL_ROOT` to `terminal_cwd`, `PROJECT_PYTHON_VENV` to `python_venv`, and each `environment` entry.
+Setup makes that profile the default under `terminal.integrated.profiles.windows` and keeps the standard `PowerShell` profile beside it. In `terminal.integrated.env.windows` it sets `PROJECT_TERMINAL_ROOT` to `terminal_cwd`, `PROJECT_PYTHON_VENV` to the folder `workspace.python_venv` names, and each `environment` entry.
 
-When `developer_shell` is true, the profile finds the newest Visual Studio or Build Tools installation with `vswhere -products '*'` and runs its `Launch-VsDevShell.ps1` with `-Arch` and `-HostArch` set to `architecture` (`amd64` or `x86`) and `-SkipAutomaticLocation`, unless `VSCMD_VER` shows that a developer shell is already loaded. It then runs the environment's `Scripts/Activate.ps1` when `python_venv` is set, and changes to `PROJECT_TERMINAL_ROOT`. When the installation or the environment is missing, it prints a warning and the terminal stays open.
+When `developer_shell` is true, the profile finds the newest Visual Studio or Build Tools installation with `vswhere -products '*'` and runs its `Launch-VsDevShell.ps1` with `-Arch` and `-HostArch` set to `architecture` (`amd64` or `x86`) and `-SkipAutomaticLocation`, unless `VSCMD_VER` shows that a developer shell is already loaded. It then runs the venv's `Scripts/Activate.ps1` when the project has one, and changes to `PROJECT_TERMINAL_ROOT`. When the installation or the environment is missing, it prints a warning and the terminal stays open.
 
 `environment` cannot set PATH or the two names setup uses. The Developer Shell adds Visual Studio's tool folders to that terminal's PATH only, and nothing is saved. The validator compares the default profile, the profile and each variable with the declaration.
 

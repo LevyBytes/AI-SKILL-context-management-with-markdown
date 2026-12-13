@@ -2,6 +2,7 @@
 """Append the active session's log to its copy in a session log copies folder once 4 or more hours have passed since the copy was last updated.
 
 Run it whenever context is reconciled so it survives compaction. A copy only grows: it is never deleted, shortened or rewritten, so its lines keep the log's line numbers.
+When Codex rewrites a session's log in another history format, so the log opens with the same session id and opening time as the copy but a different history_mode, the copy is kept as it is and a new copy, <log stem>.format-<n>.jsonl, starts from the log's first line. Later runs append to the newest copy.
 Without --log, the active session is found this way: in Claude Code, CLAUDE_CODE_SESSION_ID names the session, and its log and subagent logs are copied; otherwise, the newest Codex rollout whose working folder is in the project and that is not a subagent's.
 It exits 1 when it reports a problem.
 """
@@ -9,9 +10,11 @@ It exits 1 when it reports a problem.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -30,6 +33,7 @@ TOOL_MAP = {
 
 HOURS = 4.0
 CHUNK = 1 << 20
+PARTIAL = ".partial"  # the name a new copy has while it is being written
 
 
 def absolute(path: Path | str) -> Path:
@@ -66,18 +70,35 @@ def claude_pairs(session: str, projects: Path, dest: Path) -> list[tuple[Path, P
     return None
 
 
-def first_line(path: Path) -> bytes:
+def read_first_line(handle) -> bytes:
+    handle.seek(0)
     parts = []
-    with path.open("rb") as handle:
-        for _ in range(64):
-            block = handle.read(CHUNK)
-            if not block:
-                break
-            end = block.find(b"\n")
-            parts.append(block if end == -1 else block[:end])
-            if end != -1:
-                break
+    for _ in range(64):
+        block = handle.read(CHUNK)
+        if not block:
+            break
+        end = block.find(b"\n")
+        parts.append(block if end == -1 else block[:end])
+        if end != -1:
+            break
     return b"".join(parts)
+
+
+def first_line(path: Path) -> bytes:
+    with path.open("rb") as handle:
+        return read_first_line(handle)
+
+
+def session_meta(line: bytes) -> dict | None:
+    """The payload of a Codex session_meta record, or None when the line holds something else."""
+    try:
+        record = json.loads(line)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    payload = record.get("payload") if isinstance(record, dict) else None
+    if not isinstance(payload, dict) or record.get("type") != "session_meta":
+        return None
+    return payload
 
 
 def codex_log(sessions: Path, project_root: Path) -> Path | None:
@@ -86,11 +107,10 @@ def codex_log(sessions: Path, project_root: Path) -> Path | None:
     logs = sorted((item for item in sessions.rglob("rollout-*.jsonl") if item.is_file()), key=lambda item: item.stat().st_mtime, reverse=True)
     for path in logs:
         try:
-            record = json.loads(first_line(path))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            payload = session_meta(first_line(path))
+        except OSError:
             continue
-        payload = record.get("payload") if isinstance(record, dict) else None
-        if not isinstance(payload, dict) or record.get("type") != "session_meta":
+        if payload is None:
             continue
         cwd = str(payload.get("cwd") or "")
         source = payload.get("source")
@@ -132,13 +152,105 @@ def count_lines(path: Path) -> int:
     return lines
 
 
-def update(source: Path, copy: Path, hours: float, now: float, say: Callable[[str], None]) -> int:
+def format_change(copy: Path, handle) -> tuple[str, str] | None:
+    """The copy's and the log's history modes when both open the same Codex session, by id and opening time, in different
+    history formats; None when the log's first record does not show that."""
+    old, new = session_meta(first_line(copy)), session_meta(read_first_line(handle))
+    if old is None or new is None:
+        return None
+    for key in ("id", "timestamp"):
+        if not isinstance(old.get(key), str) or not old[key] or old[key] != new.get(key):
+            return None
+    modes = old.get("history_mode"), new.get("history_mode")
+    if not all(isinstance(mode, str) and mode for mode in modes) or modes[0] == modes[1]:
+        return None
+    return modes
+
+
+def format_copies(first: Path) -> list[tuple[int, Path]]:
+    """The copies started after history format changes, <stem>.format-<n><suffix> beside the first copy, by number."""
+    if not first.parent.is_dir():
+        return []
+    pattern = re.compile(re.escape(first.stem) + r"\.format-([2-9]|[1-9][0-9]+)" + re.escape(first.suffix))
+    found = []
+    for item in first.parent.iterdir():
+        match = pattern.fullmatch(item.name)
+        if match and item.is_file():
+            found.append((int(match.group(1)), item))
+    return sorted(found)
+
+
+def publish(partial: Path, target: Path) -> None:
+    """Give a finished new copy its name. A file already there under that name is never replaced."""
+    try:
+        os.link(partial, target)
+    except FileExistsError:
+        raise
+    except OSError:  # a file system without hard links; on Windows a rename also refuses a name in use
+        if target.exists():
+            raise FileExistsError(errno.EEXIST, "a file of that name is already there", str(target))
+        os.rename(partial, target)
+        return
+    try:
+        partial.unlink()
+    except OSError:
+        pass  # the next run removes the leftover name
+
+
+def drop_leftover(copy: Path, say: Callable[[str], None]) -> None:
+    """Remove the temporary name a run left when it stopped between naming its new copy and removing that name."""
+    partial = copy.with_name(copy.name + PARTIAL)
+    if partial.is_file() and os.path.samefile(partial, copy):
+        partial.unlink()
+        say(f"Removed {partial.name}, a second name for the copy left by an interrupted run.")
+
+
+def start_over(handle, size: int, previous: Path, target: Path, modes: tuple[str, str], say: Callable[[str], None]) -> int:
+    """Start a new copy from the log's first line after a history format change, keeping the previous copy as it is.
+    The copy is written under a temporary name and named only once complete, so an interrupted run is simply run again."""
+    old, new = (json.dumps(mode) for mode in modes)
+    say(f"Codex rewrote the log in another history format, {old} to {new}; its session id and opening time match the copy's.")
+    say(f"The earlier copy is kept as it was: {previous}")
+    end = end_of_last_line(handle, size, 0)
+    if end == 0:
+        say("The rewritten log has no complete line yet, so no new copy was started. Nothing changed.")
+        return 0
+    partial = target.with_name(target.name + PARTIAL)
+    try:
+        handle.seek(0)
+        with partial.open("wb") as out:
+            remaining = end
+            while remaining:
+                block = handle.read(min(CHUNK, remaining))
+                if not block:
+                    raise OSError("the log got shorter while it was being copied")
+                out.write(block)
+                remaining -= len(block)
+            out.flush()
+            os.fsync(out.fileno())
+        publish(partial, target)
+    except OSError as error:
+        say(f"PROBLEM: the new copy could not be written: {error}. The earlier copy is kept as it was, and no new copy was started.")
+        return 1
+    say(f"Copied {end:,} bytes to a new copy. The copy has {count_lines(target):,} lines, numbered as in the log.")
+    say(f"Active copy: {target}")
+    return 0
+
+
+def update(source: Path, first: Path, hours: float, now: float, say: Callable[[str], None]) -> int:
+    numbered = format_copies(first)
+    copies = [path for path in [first, *(path for _, path in numbered)] if path.is_file()]
+    copy = copies[-1] if copies else first
     say(f"Log:  {source}")
     say(f"Copy: {copy}")
+    for kept in copies[:-1]:
+        say(f"Earlier copy, kept as it was: {kept}")
     exists = copy.is_file()
     if not source.is_file():
         say("PROBLEM: the log is no longer on disk; the copy is kept as it is." if exists else "PROBLEM: the log is not on disk, and there is no copy.")
         return 1
+    if exists:
+        drop_leftover(copy, say)
     copied = copy.stat().st_size if exists else 0
     if exists:
         last = copy.stat().st_mtime
@@ -152,11 +264,16 @@ def update(source: Path, copy: Path, hours: float, now: float, say: Callable[[st
         say("No copy yet: due.")
     with source.open("rb") as handle:
         size = os.fstat(handle.fileno()).st_size
-        if size < copied:
-            say(f"PROBLEM: the log ({size:,} bytes) is shorter than the copy ({copied:,} bytes). Nothing changed.")
-            return 1
-        if exists and not same_prefix(handle, copy, copied):
-            say("PROBLEM: the log no longer starts with the bytes in the copy. Nothing changed.")
+        shorter = size < copied
+        if exists and (shorter or not same_prefix(handle, copy, copied)):
+            modes = format_change(copy, handle)
+            if modes is not None:
+                number = numbered[-1][0] + 1 if numbered else 2
+                return start_over(handle, size, copy, first.with_name(f"{first.stem}.format-{number}{first.suffix}"), modes, say)
+            if shorter:
+                say(f"PROBLEM: the log ({size:,} bytes) is shorter than the copy ({copied:,} bytes). Nothing changed.")
+            else:
+                say("PROBLEM: the log no longer starts with the bytes in the copy. Nothing changed.")
             return 1
         end = end_of_last_line(handle, size, copied)
         if end == copied:
@@ -304,6 +421,136 @@ def run_self_test(work: Path) -> int:
             assert call() == 1 and copy.read_bytes() == before
             return "a log no longer on disk is reported, and the copy is kept"
 
+        rollouts = temporary / "rollouts"
+        rollouts.mkdir()
+
+        def rollout_bytes(ident: str, mode: str | None, texts: list[str], opening: str = "2026-01-02T03:04:05.000Z") -> bytes:
+            """A Codex log: session_meta, then a record per text. The paginated format numbers every record, so from the
+            second record on it differs from the legacy format."""
+            meta = {"id": ident, "timestamp": opening, "cwd": str(project), "source": "cli"}
+            if mode is not None:
+                meta["history_mode"] = mode
+            records = [{"timestamp": opening, "type": "session_meta", "payload": meta}]
+            records += [{"timestamp": opening, "type": "event_msg", "payload": {"type": "note", "text": text}} for text in texts]
+            if mode == "paginated":
+                records = [{"ordinal": number, **record} for number, record in enumerate(records)]
+            return b"".join(json.dumps(record).encode("utf-8") + b"\n" for record in records)
+
+        def call_log(path: Path) -> int:
+            quiet.clear()
+            return run(project, dest, path, HOURS, {}, claude, codex, None, quiet.append)
+
+        def family(path: Path) -> set[str]:
+            """Every name in the copies folder that belongs to this log's copies, temporary names included."""
+            return {item.name for item in dest.iterdir() if item.name.startswith(path.stem + ".")}
+
+        def complete(path: Path) -> bytes:
+            data = path.read_bytes()
+            return data[: data.rindex(b"\n") + 1]
+
+        changed = rollouts / "rollout-2026-01-02T03-04-05-0001.jsonl"
+        changed_first = dest / changed.name
+        changed_next = dest / f"{changed.stem}.format-2.jsonl"
+        changed_legacy = rollout_bytes("0001", "legacy", ["one", "two"])
+
+        def format_change() -> str:
+            changed.write_bytes(changed_legacy)
+            assert call_log(changed) == 0 and changed_first.read_bytes() == changed_legacy
+            age(changed_first, 5)
+            stamp = changed_first.stat().st_mtime_ns
+            changed.write_bytes(rollout_bytes("0001", "paginated", ["one", "two", "three"]) + b'{"n": "four')
+            assert call_log(changed) == 0, quiet
+            assert changed_first.read_bytes() == changed_legacy and changed_first.stat().st_mtime_ns == stamp
+            assert changed_next.read_bytes() == complete(changed)
+            assert f"Active copy: {changed_next}" in quiet, quiet
+            assert family(changed) == {changed_first.name, changed_next.name}
+            return "a legacy to paginated change keeps the earlier copy byte for byte and starts a new one from the log's first line"
+
+        def format_resume() -> str:
+            stamp = changed_first.stat().st_mtime_ns
+            with changed.open("ab") as handle:
+                handle.write(b'th"}\n' + json.dumps({"ordinal": 5, "type": "event_msg"}).encode() + b'\n{"n": "si')
+            before = changed_next.read_bytes()
+            assert call_log(changed) == 0 and changed_next.read_bytes() == before, "appended before 4 hours had passed"
+            age(changed_next, 5)
+            assert call_log(changed) == 0, quiet
+            assert changed_next.read_bytes() == complete(changed) and len(changed_next.read_bytes()) > len(before)
+            assert changed_first.read_bytes() == changed_legacy and changed_first.stat().st_mtime_ns == stamp
+            assert f"Copy: {changed_next}" in quiet and f"Earlier copy, kept as it was: {changed_first}" in quiet, quiet
+            assert family(changed) == {changed_first.name, changed_next.name}
+            return "a later run finds the new copy and appends its complete records on the 4-hour schedule, with no third copy"
+
+        def format_shorter() -> str:
+            shrunk = rollouts / "rollout-2026-01-02T03-04-05-0002.jsonl"
+            legacy = rollout_bytes("0002", "legacy", ["x" * 300, "y" * 300])
+            shrunk.write_bytes(legacy)
+            assert call_log(shrunk) == 0
+            age(dest / shrunk.name, 5)
+            paginated = rollout_bytes("0002", "paginated", ["z"])
+            assert len(paginated) < len(legacy)
+            shrunk.write_bytes(paginated)
+            assert call_log(shrunk) == 0, quiet
+            assert (dest / shrunk.name).read_bytes() == legacy and (dest / f"{shrunk.stem}.format-2.jsonl").read_bytes() == paginated
+            return "a format change that leaves the log shorter than the copy is recovered the same way"
+
+        class Interrupted(Exception):
+            pass
+
+        def format_interrupted() -> str:
+            halted = rollouts / "rollout-2026-01-02T03-04-05-0003.jsonl"
+            first, target = dest / halted.name, dest / f"{halted.stem}.format-2.jsonl"
+            partial = dest / f"{target.name}{PARTIAL}"
+            legacy, paginated = rollout_bytes("0003", "legacy", ["a", "b"]), rollout_bytes("0003", "paginated", ["a", "b", "c"])
+            halted.write_bytes(legacy)
+            assert call_log(halted) == 0
+            age(first, 5)
+            stamp = first.stat().st_mtime_ns
+            halted.write_bytes(paginated)
+
+            def stop(*_: object) -> None:
+                raise Interrupted
+
+            saved = globals()["publish"]
+            globals()["publish"] = stop
+            try:
+                call_log(halted)
+                raise AssertionError("the simulated interruption did not stop the run")
+            except Interrupted:
+                pass
+            finally:
+                globals()["publish"] = saved
+            assert not target.exists() and partial.is_file() and first.read_bytes() == legacy
+            partial.write_bytes(paginated[: paginated.index(b"\n") + 7])  # stopped partway through a record
+            assert call_log(halted) == 0, quiet
+            assert target.read_bytes() == paginated and not partial.exists()
+            os.link(target, partial)  # stopped after naming the new copy, before removing its temporary name
+            assert call_log(halted) == 0, quiet
+            assert not partial.exists() and target.read_bytes() == paginated
+            assert first.read_bytes() == legacy and first.stat().st_mtime_ns == stamp
+            assert family(halted) == {first.name, target.name}
+            return "an interrupted recovery leaves no new copy, and running again finishes it with the earlier copy intact and no third copy"
+
+        def format_unexplained() -> str:
+            drifted = rollouts / "rollout-2026-01-02T03-04-05-0004.jsonl"
+            first = dest / drifted.name
+            legacy = rollout_bytes("0004", "legacy", ["p", "q"])
+            drifted.write_bytes(legacy)
+            assert call_log(drifted) == 0
+            cases = {
+                "same history format": rollout_bytes("0004", "legacy", ["p", "changed", "r"]),
+                "another session id": rollout_bytes("0009", "paginated", ["p", "q", "r"]),
+                "another opening time": rollout_bytes("0004", "paginated", ["p", "q", "r"], "2026-01-02T09:09:09.000Z"),
+                "no history format": rollout_bytes("0004", None, ["p", "q", "r"]),
+            }
+            for label, rewritten in cases.items():
+                assert len(rewritten) > len(legacy), label
+                age(first, 5)
+                drifted.write_bytes(rewritten)
+                assert call_log(drifted) == 1, label
+                assert "PROBLEM: the log no longer starts with the bytes in the copy. Nothing changed." in quiet, (label, quiet)
+                assert first.read_bytes() == legacy and family(drifted) == {first.name}, label
+            return "a rewrite that is not a format change in the same session is still reported, with the copy unchanged and no new copy"
+
         def codex_detection() -> str:
             day = codex / "2026" / "11" / "24"
             day.mkdir(parents=True)
@@ -332,7 +579,9 @@ def run_self_test(work: Path) -> int:
         for name, test in [
             ("first_copy", first_copy), ("subagent_logs", subagent_logs), ("not_due", not_due), ("append_due", append_due),
             ("line_numbers", line_numbers), ("nothing_new", nothing_new), ("log_rewritten", log_rewritten),
-            ("log_shorter", log_shorter), ("log_missing", log_missing), ("codex_detection", codex_detection),
+            ("log_shorter", log_shorter), ("log_missing", log_missing), ("format_change", format_change),
+            ("format_resume", format_resume), ("format_shorter", format_shorter), ("format_interrupted", format_interrupted),
+            ("format_unexplained", format_unexplained), ("codex_detection", codex_detection),
             ("no_session", no_session), ("dest_outside", dest_outside),
         ]:
             check(name, test)

@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""Route other repositories' agent files from a project's routers, and expand one into the routers when asked.
+
+Usage:
+  python agents_files.py --project-root <root> [--input call.json]    one JSON call on stdin or in the file
+  python agents_files.py --schema
+  python agents_files.py --self-test --work <empty folder>
+
+Entries live in the routers' Repository Rules section, the same in CLAUDE.md and AGENTS.md. Collapsed, an entry is one
+route line: `- <name> rules (`<path>`): Open when ...`. The path is written as code, not as a link, because router links
+stay inside the project and a repository's agent file usually sits outside it. Expanded, the route line is replaced by
+the file's full text between two HTML comments that only this script reads: the begin marker holds the source path,
+the SHA-256 of the source and of the copy, the date and the route line to restore. The copy opens with a ### heading
+and a line naming its source, and every heading of the source moves down two levels, so the routers' ## sections stay
+intact. Collapsing puts the route line back. A copy whose text was edited is not collapsed or refreshed, so an edit is
+never lost silently; the source file is the one to edit. Expanding while another entry is expanded is allowed, with a
+warning. The script writes only the routers, starts no process, uses no network and runs no Git.
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+TOOL_MAP = {
+    "tags": ["implementation", "runtime"],
+    "lint": "none",
+    "usage": "references/context_management/agents-files.md",
+    "skill": "context-management-with-markdown",
+    "project": True,
+}
+ROUTERS = ("CLAUDE.md", "AGENTS.md")
+SECTION = "## Repository Rules"
+AFTER = "## When Documentation and Code Disagree"   # the section the Repository Rules section follows when present
+NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
+ROUTE = re.compile(r"^- ([A-Za-z0-9][A-Za-z0-9._-]{0,47}) rules \(`([^`]+)`\): (\S.*)$")
+BEGIN = re.compile(r"^<!-- agents-file begin (\{.*\}) -->$")
+END = re.compile(r'^<!-- agents-file end \{"name": "([^"]+)"\} -->$')
+MARKER = "<!-- agents-file"
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+ATX = re.compile(r"^ {0,3}(#{1,6})(?=[ \t]|$)(.*)$")
+SETEXT = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
+NOT_PARAGRAPH = re.compile(r"^ {0,3}([-*+>|]|\d+[.)]|#|`{3,}|~{3,}|<)")
+SCHEMA = {
+    "add": {"action": "add", "name": "a short name for the repository, letters, digits, '.', '_' or '-'",
+            "source": "the agent file's path, absolute or relative to the project root",
+            "trigger": "one line starting 'Open when' or 'Open before' that says when to read the file"},
+    "expand": {"action": "expand", "name": "an entry's name; replaces its route line with the file's full text"},
+    "collapse": {"action": "collapse", "name": "an expanded entry's name; puts its route line back",
+                 "discard": "optional: true to collapse a copy whose text was edited, dropping the edit"},
+    "refresh": {"action": "refresh", "name": "an expanded entry's name; copies the source's current text again",
+                "discard": "optional: true to refresh a copy whose text was edited, dropping the edit"},
+    "remove": {"action": "remove", "name": "a collapsed entry's name; takes its route line out"},
+    "status": {"action": "status"},
+}
+
+
+class Refusal(Exception):
+    def __init__(self, error, message, fix=None):
+        super().__init__(message)
+        self.error, self.message, self.fix = error, message, fix
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def demote(lines):
+    """The lines with every heading moved down two levels (setext headings become ATX ones), code blocks untouched."""
+    out, fence, index = [], None, 0
+    while index < len(lines):
+        line = lines[index]
+        opened = FENCE.match(line)
+        if fence:
+            out.append(line)
+            if opened and opened.group(1)[0] == fence[0] and len(opened.group(1)) >= len(fence) \
+                    and not line.strip()[len(opened.group(1)):].strip():
+                fence = None
+            index += 1
+            continue
+        if opened:
+            fence = opened.group(1)
+            out.append(line)
+            index += 1
+            continue
+        atx = ATX.match(line)
+        if atx:
+            out.append("#" * min(6, len(atx.group(1)) + 2) + atx.group(2))
+            index += 1
+            continue
+        if (index + 1 < len(lines) and line.strip() and not NOT_PARAGRAPH.match(line) and not line.startswith(("    ", "\t"))
+                and SETEXT.match(lines[index + 1]) and (index == 0 or not lines[index - 1].strip())):
+            level = 1 if lines[index + 1].strip()[0] == "=" else 2
+            out.append("#" * (level + 2) + " " + line.strip())
+            index += 2
+            continue
+        out.append(line)
+        index += 1
+    return out
+
+
+class Router:
+    """One router file split into the lines before, inside and after its Repository Rules section."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        raw = path.read_bytes().decode("utf-8")
+        self.newline = "\r\n" if "\r\n" in raw else "\n"
+        self.lines = raw.splitlines()
+        self.start = self.end = None   # the section's heading line and the line after its last line
+        index, inside = 0, None
+        while index < len(self.lines):
+            line = self.lines[index]
+            if inside is None and line.strip() == SECTION:
+                if self.start is not None:
+                    raise Refusal("two_sections", f"{path.name} has two {SECTION} sections", "keep one of them")
+                self.start, inside = index, False
+            elif inside is False and BEGIN.match(line):
+                inside = True
+            elif inside is True and END.match(line):
+                inside = False
+            elif inside is False and line.startswith("## "):
+                self.end, inside = index, None
+            index += 1
+        if self.start is not None and self.end is None:
+            self.end = len(self.lines)
+        self.entries = self.parse() if self.start is not None else []
+
+    def parse(self):
+        """The section's items in order: route lines, expanded blocks and other lines, which are kept as written."""
+        items, index = [], self.start + 1
+        while index < self.end:
+            line = self.lines[index]
+            route = ROUTE.match(line)
+            begin = BEGIN.match(line)
+            if route:
+                items.append({"kind": "route", "name": route.group(1), "path": route.group(2), "lines": [line]})
+            elif begin:
+                try:
+                    meta = json.loads(begin.group(1))
+                except ValueError:
+                    raise Refusal("bad_marker", f"{self.path.name}:{index + 1}: an agents-file marker is not JSON",
+                                  "restore the marker from the other router") from None
+                last = next((i for i in range(index + 1, self.end) if END.match(self.lines[i])), None)
+                if last is None or END.match(self.lines[last]).group(1) != meta.get("name"):
+                    raise Refusal("bad_block", f"{self.path.name}:{index + 1}: the expanded {meta.get('name')} block "
+                                  "has no matching end marker", "restore the block from the other router")
+                items.append({"kind": "block", "name": meta["name"], "path": meta["source"], "meta": meta,
+                              "lines": self.lines[index:last + 1]})
+                index = last
+            elif line.strip():
+                items.append({"kind": "text", "name": None, "lines": [line]})
+            index += 1
+        return items
+
+    def render(self, items):
+        """Write the section back: route lines and text together, each expanded block between blank lines."""
+        body, group = [], []
+        for item in items:
+            if item["kind"] == "block":
+                if group:
+                    body.append(group)
+                    group = []
+                body.append(item["lines"])
+            else:
+                group += item["lines"]
+        if group:
+            body.append(group)
+        section = [SECTION, ""]
+        for number, chunk in enumerate(body):
+            section += ([""] if number else []) + chunk
+        if self.start is None:
+            anchor = next((i for i, l in enumerate(self.lines) if l.strip() == AFTER), None)
+            if anchor is not None:
+                after = next((i for i in range(anchor + 1, len(self.lines)) if self.lines[i].startswith("## ")),
+                             len(self.lines))
+            else:
+                after = next((i for i, l in enumerate(self.lines) if l.startswith("## ")), len(self.lines))
+            head, tail = self.lines[:after], self.lines[after:]
+        else:
+            head, tail = self.lines[:self.start], self.lines[self.end:]
+        while head and not head[-1].strip():
+            head = head[:-1]
+        lines = head + [""] + section + ([""] + tail if tail else [])
+        text = self.newline.join(lines) + self.newline
+        return text
+
+
+def copy_hash(lines):
+    """The SHA-256 of an expanded block's text between its markers."""
+    return sha256("\n".join(lines).encode("utf-8"))
+
+
+def block(name, stored, source, route, today):
+    """The expanded block's lines for one source file."""
+    data = source.read_bytes()
+    text = data.decode("utf-8")
+    if MARKER in text:
+        raise Refusal("source_has_marker", f"{stored} itself holds an agents-file marker", "expand another file")
+    lines = text.splitlines()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    copy = [f"### {name} rules", "",
+            f"Copied from `{stored}` by agents_files.py. Do not edit this copy: edit that file, then refresh this copy.",
+            "", *demote(lines)]
+    meta = {"name": name, "source": stored, "sha256": sha256(data), "copy_sha256": copy_hash(copy),
+            "expanded": today, "route": route}
+    return [f"<!-- agents-file begin {json.dumps(meta, ensure_ascii=False)} -->", *copy,
+            f'<!-- agents-file end {{"name": "{name}"}} -->']
+
+
+def routers(root: Path):
+    found = [Router(root / name) for name in ROUTERS if (root / name).is_file()]
+    if not found:
+        raise Refusal("no_router", f"no {' or '.join(ROUTERS)} at {root}", "run it from the project root")
+    return found
+
+
+def find(routers_found, name, kinds):
+    """The entry named in each router, which must agree; refuses when it is missing or not of the kinds given."""
+    hits = []
+    for router in routers_found:
+        hit = [item for item in router.entries if item["name"] == name]
+        if not hit:
+            raise Refusal("unknown_name", f"{router.path.name} has no {name} entry",
+                          "send {\"action\": \"status\"} for the entries")
+        hits.append(hit[0])
+    if len({item["kind"] for item in hits}) != 1:
+        raise Refusal("routers_differ", f"{name} is collapsed in one router and expanded in the other",
+                      "restore the routers so both hold the same entry")
+    if hits[0]["kind"] not in kinds:
+        state = "expanded" if hits[0]["kind"] == "block" else "collapsed"
+        raise Refusal("wrong_state", f"{name} is {state}", f"this call works on {' or '.join(kinds)} entries")
+    return hits
+
+
+def edited(item):
+    lines = item["lines"][1:-1]
+    return copy_hash(lines) != item["meta"].get("copy_sha256")
+
+
+def replace(router, name, new_item):
+    return [new_item if item["name"] == name else item for item in router.entries]
+
+
+def answer(root: Path, call) -> dict:
+    try:
+        return run_call(root, call)
+    except Refusal as refusal:
+        reply = {"ok": False, "action": (call or {}).get("action") if isinstance(call, dict) else None,
+                 "error": refusal.error, "message": refusal.message}
+        if refusal.fix:
+            reply["fix"] = refusal.fix
+        return reply
+
+
+def run_call(root: Path, call) -> dict:
+    if not isinstance(call, dict) or call.get("action") not in SCHEMA:
+        raise Refusal("bad_call", "the call must be a JSON object whose action is one of " + ", ".join(SCHEMA),
+                      "run --schema")
+    action = call["action"]
+    extra = sorted(set(call) - set(SCHEMA[action]))
+    if extra:
+        raise Refusal("extra_field", f"{action} takes no field {extra[0]}", "run --schema")
+    found = routers(root)
+    today = datetime.date.today().isoformat()
+    if action == "status":
+        entries = []
+        for item in found[0].entries:
+            if item["kind"] == "text":
+                continue
+            source = (root / item["path"]).resolve()
+            entry = {"name": item["name"], "state": "expanded" if item["kind"] == "block" else "collapsed",
+                     "source": item["path"], "source_exists": source.is_file()}
+            if item["kind"] == "block":
+                entry["source_changed"] = (not source.is_file() or sha256(source.read_bytes()) != item["meta"]["sha256"])
+                entry["copy_edited"] = edited(item)
+                entry["expanded"] = item["meta"].get("expanded")
+            entries.append(entry)
+        same = len({tuple(tuple(i["lines"]) for i in r.entries) for r in found}) == 1
+        return {"ok": True, "action": action, "entries": entries, "routers_agree": same}
+    name = call.get("name")
+    if not isinstance(name, str) or not NAME.match(name):
+        raise Refusal("bad_name", "name must be 1 to 48 letters, digits, '.', '_' or '-', starting with a letter or digit")
+    warnings = []
+    if action == "add":
+        trigger, source_text = call.get("trigger"), call.get("source")
+        if not isinstance(trigger, str) or "\n" in trigger or not trigger.startswith(("Open when", "Open before")):
+            raise Refusal("bad_trigger", "trigger must be one line starting 'Open when' or 'Open before'")
+        if not isinstance(source_text, str) or not source_text.strip():
+            raise Refusal("bad_source", "source must name the agent file")
+        source = Path(os.path.expandvars(source_text.strip()))
+        source = (source if source.is_absolute() else root / source).resolve()
+        if not source.is_file():
+            raise Refusal("missing_source", f"{source} is not a file")
+        stored = Path(os.path.relpath(source, root.resolve())).as_posix()
+        for router in found:
+            if any(item["name"] == name for item in router.entries):
+                raise Refusal("name_taken", f"{router.path.name} already has a {name} entry", "pick another name")
+            if any(item.get("path") == stored for item in router.entries):
+                raise Refusal("source_taken", f"{router.path.name} already routes {stored}")
+        route = f"- {name} rules (`{stored}`): {trigger.strip()}"
+        texts = {r.path: r.render(r.entries + [{"kind": "route", "name": name, "path": stored, "lines": [route]}])
+                 for r in found}
+    elif action == "remove":
+        find(found, name, ("route",))
+        texts = {r.path: r.render([i for i in r.entries if i["name"] != name]) for r in found}
+    elif action == "expand":
+        hits = find(found, name, ("route",))
+        source = (root / hits[0]["path"]).resolve()
+        if not source.is_file():
+            raise Refusal("missing_source", f"{hits[0]['path']} is no longer a file", "fix the route's path first")
+        others = [i for i in found[0].entries if i["kind"] == "block"]
+        new = {"kind": "block", "name": name, "path": hits[0]["path"],
+               "lines": block(name, hits[0]["path"], source, hits[0]["lines"][0], today)}
+        if others:
+            size = sum(len("\n".join(i["lines"])) for i in others) + len("\n".join(new["lines"]))
+            warnings.append(f"{', '.join(i['name'] for i in others)} {'is' if len(others) == 1 else 'are'} already "
+                            f"expanded; the expanded entries now hold {size:,} characters in each router, loaded at "
+                            "every session start. Expand one repository at a time where you can.")
+        texts = {r.path: r.render(replace(r, name, new)) for r in found}
+    else:   # collapse or refresh
+        hits = find(found, name, ("block",))
+        if any(edited(item) for item in hits) and call.get("discard") is not True:
+            raise Refusal("copy_edited", f"the expanded {name} text was edited in a router; {action} would lose the edit",
+                          f"move the edit into {hits[0]['path']} and send {action} with \"discard\": true")
+        meta = hits[0]["meta"]
+        if action == "collapse":
+            new = {"kind": "route", "name": name, "path": meta["source"], "lines": [meta["route"]]}
+        else:
+            source = (root / meta["source"]).resolve()
+            if not source.is_file():
+                raise Refusal("missing_source", f"{meta['source']} is no longer a file",
+                              "collapse the entry and fix its path")
+            new = {"kind": "block", "name": name, "path": meta["source"],
+                   "lines": block(name, meta["source"], source, meta["route"], today)}
+        texts = {r.path: r.render(replace(r, name, new)) for r in found}
+    for path, text in texts.items():
+        path.write_bytes(text.encode("utf-8"))
+    reply = {"ok": True, "action": action, "name": name, "routers": [p.name for p in texts]}
+    if warnings:
+        reply["warnings"] = warnings
+    return reply
+
+
+def self_test(work: Path) -> int:
+    if work.exists() and any(work.iterdir()):
+        print(json.dumps({"ok": False, "error": "work_not_empty"}))
+        return 1
+    root = work / "project"
+    repo = work / "repos" / "alpha"
+    repo.mkdir(parents=True)
+    (work / "repos" / "beta").mkdir()
+    root.mkdir()
+    router = ("# Project instructions\n\n## When Documentation and Code Disagree\n\nFollow the code.\n\n"
+              "## Context Documents\n\n- [Brief](brief.md): Open before work.\n")
+    for name in ROUTERS:
+        (root / name).write_text(router, encoding="utf-8", newline="\n")
+    (repo / "AGENTS.md").write_text(
+        "# Alpha rules\n\nIntro.\n\n## Tests\n\n- Run the tests.\n\n```sh\n# not a heading\n## nor this\n```\n\n"
+        "Setext title\n============\n\nText.\n\n###### Deep\n", encoding="utf-8", newline="\n")
+    (work / "repos" / "beta" / "AGENTS.md").write_text("# Beta\n\nBeta rules.\n", encoding="utf-8", newline="\n")
+    results = []
+
+    def call(passes, case, **fields):
+        reply = answer(root, fields)
+        results.append({"case": case, "passed": reply["ok"] == passes, "detail": None if reply["ok"] == passes else reply})
+        return reply
+
+    def expect(case, passed, detail=None):
+        results.append({"case": case, "passed": bool(passed), "detail": None if passed else detail})
+
+    def text(name="CLAUDE.md"):
+        return (root / name).read_text(encoding="utf-8")
+
+    def sections_of(body):
+        """The ## headings outside code blocks, as the validator reads them."""
+        return re.findall(r"^## (.+)$", re.sub(r"^```.*?^```", "", body, flags=re.M | re.S), re.M)
+
+    call(False, "bad_trigger", action="add", name="alpha", source="../repos/alpha/AGENTS.md", trigger="Read it")
+    call(False, "missing_source", action="add", name="alpha", source="../repos/none/AGENTS.md",
+         trigger="Open before changing alpha.")
+    call(True, "add", action="add", name="alpha", source="../repos/alpha/AGENTS.md",
+         trigger="Open before reading or changing code in alpha; it holds alpha's agent rules.")
+    sections = re.findall(r"^## (.+)$", text(), re.M)
+    expect("section_after_precedence", sections == ["When Documentation and Code Disagree", "Repository Rules",
+                                                     "Context Documents"], sections)
+    expect("route_line", "- alpha rules (`../repos/alpha/AGENTS.md`): Open before reading" in text(), text())
+    expect("routers_identical", text() == text("AGENTS.md"))
+    call(False, "name_taken", action="add", name="alpha", source="../repos/beta/AGENTS.md", trigger="Open when x.")
+    call(True, "add_second", action="add", name="beta", source="../repos/beta/AGENTS.md", trigger="Open when beta.")
+    before = text()
+    call(True, "expand", action="expand", name="alpha")
+    expanded = text()
+    sections = sections_of(expanded)
+    expect("expand_keeps_sections", sections == ["When Documentation and Code Disagree", "Repository Rules",
+                                                  "Context Documents"], sections)
+    expect("headings_moved_down", "### Alpha rules" in expanded and "#### Tests" in expanded
+           and "### Setext title" in expanded and "###### Deep" in expanded and "\n## Tests" not in expanded, expanded)
+    expect("code_left_alone", "# not a heading\n## nor this\n```" in expanded, expanded)
+    expect("copy_header", "### alpha rules\n\nCopied from `../repos/alpha/AGENTS.md`" in expanded, expanded)
+    expect("blank_lines_around_block", "\n\n<!-- agents-file begin" in expanded
+           and '<!-- agents-file end {"name": "alpha"} -->\n\n' in expanded, expanded)
+    expect("both_routers_expanded", expanded == text("AGENTS.md"))
+    status = call(True, "status", action="status")
+    alpha = next(e for e in status["entries"] if e["name"] == "alpha")
+    expect("status_fresh", alpha["state"] == "expanded" and not alpha["source_changed"] and not alpha["copy_edited"]
+           and status["routers_agree"], status)
+    second = call(True, "expand_second_warns", action="expand", name="beta")
+    expect("warning_names_other", any("alpha is already expanded" in w for w in second.get("warnings", [])), second)
+    call(True, "collapse_second", action="collapse", name="beta")
+    for name in ROUTERS:
+        path = root / name
+        path.write_text(path.read_text(encoding="utf-8").replace("- Run the tests.", "- Run the tests twice."),
+                        encoding="utf-8", newline="\n")
+    call(False, "edited_copy_refused", action="collapse", name="alpha")
+    call(False, "edited_refresh_refused", action="refresh", name="alpha")
+    (repo / "AGENTS.md").write_text("# Alpha rules\n\nNew text.\n", encoding="utf-8", newline="\n")
+    call(True, "refresh_discarding_edit", action="refresh", name="alpha", discard=True)
+    expect("refresh_copies_new_text", "New text." in text() and "twice" not in text(), text())
+    status = call(True, "status_after_refresh", action="status")
+    expect("refresh_restamps", not next(e for e in status["entries"] if e["name"] == "alpha")["source_changed"], status)
+    (repo / "AGENTS.md").write_text("# Alpha rules\n\nNewer text.\n", encoding="utf-8", newline="\n")
+    status = call(True, "status_source_changed", action="status")
+    expect("source_change_seen", next(e for e in status["entries"] if e["name"] == "alpha")["source_changed"], status)
+    call(True, "collapse", action="collapse", name="alpha")
+    expect("collapse_restores", text() == before and text("AGENTS.md") == before, text())
+    call(False, "remove_expanded_refused_first", action="collapse", name="alpha")
+    call(True, "remove", action="remove", name="beta")
+    expect("remove_takes_line_out", "beta rules" not in text() and "alpha rules" in text(), text())
+    (repo / "AGENTS.md").write_text(f"# Alpha\n\n{MARKER} begin {{}} -->\n", encoding="utf-8", newline="\n")
+    call(False, "source_with_marker_refused", action="expand", name="alpha")
+    call(False, "extra_field", action="status", name="alpha")
+    lone = work / "lone"
+    lone.mkdir()
+    (lone / "CLAUDE.md").write_text("# Lone\n\n## Context Documents\n\n- x\n", encoding="utf-8", newline="\n")
+    reply = answer(lone, {"action": "add", "name": "alpha", "source": str(work / "repos" / "beta" / "AGENTS.md"),
+                          "trigger": "Open when beta."})
+    lone_text = (lone / "CLAUDE.md").read_text(encoding="utf-8")
+    expect("section_first_without_precedence", reply["ok"] and re.findall(r"^## (.+)$", lone_text, re.M)
+           == ["Repository Rules", "Context Documents"], (reply, lone_text))
+    failed = [r for r in results if not r["passed"]]
+    print(json.dumps({"ok": not failed, "cases": len(results), "failed": failed}, indent=1, ensure_ascii=False))
+    return 1 if failed else 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--project-root", type=Path)
+    parser.add_argument("--input", type=Path)
+    parser.add_argument("--schema", action="store_true")
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--work", type=Path)
+    args = parser.parse_args()
+    if args.schema:
+        print(json.dumps(SCHEMA, indent=1, ensure_ascii=False))
+        return 0
+    if args.self_test:
+        if not args.work:
+            parser.error("--self-test needs --work")
+        return self_test(args.work.resolve())
+    if not args.project_root:
+        parser.error("--project-root is required")
+    raw = args.input.read_text(encoding="utf-8") if args.input else sys.stdin.buffer.read().decode("utf-8")
+    try:
+        call = json.loads(raw)
+    except ValueError:
+        call = None
+    reply = answer(args.project_root.resolve(), call)
+    print(json.dumps(reply, ensure_ascii=False))
+    return 0 if reply["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -59,22 +59,32 @@ Entries are added at the end in the order they arrive; the script never sorts th
 
 ## Breakouts
 
-No document reaches 100 lines: the script moves entries into topic and subtopic documents, and refuses with `document_full` or `path_limit`, as [the features manual](features.md#breakouts) describes. A new document's description, which its route repeats, is `Open when an agent finds any structural, environmental, or dependency issue with the codebase that blocks progress, even where a workaround lets work continue, or prevents safely reading, changing, or testing code.` Every other document's description starts `Open when working on <project> <topic> <subtopic> and an agent finds`, naming the project everywhere but in the home project, so no two routes share a sentence.
+No document reaches 100 lines or passes 48,000 characters: the script moves entries into topic and subtopic documents, and refuses with `document_full` or `path_limit`, as [the features manual](features.md#breakouts) describes. A new document's description, which its route repeats, is `Open when an agent finds any structural, environmental, or dependency issue with the codebase that blocks progress, even where a workaround lets work continue, or prevents safely reading, changing, or testing code.` Every other document's description starts `Open when working on <project> <topic> <subtopic> and an agent finds`, naming the project everywhere but in the home project, so no two routes share a sentence.
 
 ## Lint
 
-Hand edits follow [the features manual's rules](features.md#by-hand), and this lint checks them. Each document's count is `blockers`.
+Hand edits follow [the features manual's rules](features-hand-edits.md#by-hand), and this lint checks them. Each document's count is `blockers`.
 
 [`custom_lint_blockers.py`](../../scripts/context_management/custom_lint_blockers.py) checks every Markdown file in the docs folder whose frontmatter says `Document Type: "blockers"`, whatever the file is called, and leaves files of other types to their own lints. It reads the documents with the script's own parser and checks.
 
 - It reports `name`, `lines`, `path_limit`, `text`, `frontmatter`, `entry`, `entry_path`, `placement`, `subtopic` for a shared topic without a subtopic, `duplicate_id`, `route` and `route_trigger` findings, and a `codebase` finding for a related file that has moved or gone since the entry named it.
-- It also reports the `edited`, `count` and `unrecorded` findings that [the features manual](features.md#lint) describes.
+- It also reports the `edited`, `count` and `unrecorded` findings that [the features manual](features-hand-edits.md#lint) describes.
 - Each finding is one `FAILED` line, followed by a `SUMMARY`, and the lint exits with status 1 when it finds anything.
 
-`--verify-sources` checks each source against its log, and the session log copies, as [the features manual](features.md#lint) describes.
+`--verify-sources` checks each source against its log, and the session log copies, as [the features manual](features-hand-edits.md#lint) describes.
 
 ```sh
 python context/scripts/custom_lint_blockers.py --project-root . --verify-sources
 ```
 
 Each script has `--self-test --work <approved folder>`, which builds its samples in a temporary folder there.
+
+## Related studies
+
+These studies informed this feature's development:
+
+- Christoph Treude and Sebastian Baltes. 2026. Context Rot in AI-Assisted Software Development: Repurposing Documentation Consistency for AI Configuration Artifacts. *arXiv preprint* arXiv:2606.09090. [https://arxiv.org/abs/2606.09090](https://arxiv.org/abs/2606.09090). A documentation checker run unchanged on AI configuration files found stale code references in 23.0% of 356 repositories. One check, and 24% of a sample of its hits were false. This is why an entry lists its files in `codebase`, and the lint reports one that has moved or gone.
+- Hongming Xu, Le Zhou, ZhongHe Jin, Xiang Zhang, Bo Tang, Zhiyu Li, Xuanhe Zhou, and Juncheng Zhang. 2026. MemTrace: State-Consistent Memory for Long-Horizon Coding Agents. *arXiv preprint* arXiv:2610.04838. [https://arxiv.org/abs/2610.04838](https://arxiv.org/abs/2610.04838). Records bound to the files they reference and checked against the current repository raised DeepSWE pass@1 to 56.6% against 35.4%, and 57.0% of file-bound records later saw a bound file change. One model, benchmark tasks. This is the same reason: an entry about code is anchored to its files.
+- Dylan Zhang, Yanshan Lin, Zhengkun Wu, Yihang Sun, Bingxuan Li, Dianqi Li, and Hao Peng. 2026. Useful Memories Become Faulty When Continuously Updated by LLMs. *arXiv preprint* arXiv:2605.12978. [https://arxiv.org/abs/2605.12978](https://arxiv.org/abs/2605.12978). Accuracy was 43.2% when memory was rewritten in place and 64.0% when entries were added and deleted but never rewritten. Benchmarks of agent memory. This is why entries are added and updated by id through the script.
+- Junyu Guo, Yuchen Fang, Shangding Gu, Costas Spanos, James Demmel, and Javad Lavaei. 2026. When Context Changes: Understanding Update Failures in LLMs. *arXiv preprint* arXiv:2609.38866. [https://arxiv.org/abs/2609.38866](https://arxiv.org/abs/2609.38866). With an old value mentioned again near the question, models returned it 75.5% to 94.5% of the time. Constructed dialogues and logs. This is why an entry's status is changed in place, not restated in a new entry.
+- Hanxiang Chao, Yihan Bai, Rui Sheng, Tianle Li, and Yushi Sun. 2026. STALE: Can LLM Agents Know When Their Memories Are No Longer Valid? *arXiv preprint* arXiv:2605.06527. [https://arxiv.org/abs/2605.06527](https://arxiv.org/abs/2605.06527). Deciding at write time whether an older memory stays current raised one system from 8.7% to 68.0%. Synthetic scenarios and a model judge. This is why the script settles an entry's status when it writes it.

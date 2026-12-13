@@ -84,9 +84,11 @@ def expected(harness: str, root: Path) -> dict:
             return hook
         edits = "Edit|Write|MultiEdit|NotebookEdit"
         return {"hooks": {
-            "SessionStart": [{"hooks": [handler("state"), handler("rules"), handler("rules2")]}],
+            "SessionStart": [{"hooks": [handler("state"), handler("state2"), handler("checkpoint"), handler("rules"),
+                                        handler("rules2")]}],
             "UserPromptSubmit": [{"hooks": [handler()]}],
-            "PreToolUse": [{"matcher": edits + "|Bash|PowerShell", "hooks": [handler(block=True)]}],
+            # Every tool, MCP tools included: the call held after a compaction and the reminder count need them all.
+            "PreToolUse": [{"matcher": "*", "hooks": [handler(block=True)]}],
             "PostToolUse": [{"matcher": edits, "hooks": [handler()]}],
             "Stop": [{"hooks": [handler()]}],
             "PreCompact": [{"hooks": [handler()]}],
@@ -104,10 +106,14 @@ def expected(harness: str, root: Path) -> dict:
     return {"description": "Project context hooks: context/scripts/context_hooks.py answers every event from the "
                            "project records; see context/manuals/hooks.md.",
             "hooks": {
-                "SessionStart": [{"hooks": [command("state", message="Loading owner rules and tasks", limit=3000),
+                "SessionStart": [{"hooks": [command("state", message="Loading the task and owner rules", limit=3000),
+                                            command("state2", message="Loading more of the task and owner rules",
+                                                    limit=3000),
+                                            command("checkpoint", message="Loading the checkpoint", limit=3000),
                                             command("rules", message="Loading universal rules", limit=3000),
                                             command("rules2", message="Loading more universal rules", limit=3000)]}],
-                "UserPromptSubmit": [{"hooks": [command(limit=1000)]}],
+                # 3000, as for SessionStart: the safety rules go with every prompt and are never cut.
+                "UserPromptSubmit": [{"hooks": [command(limit=3000)]}],
                 "PreToolUse": [{"matcher": "apply_patch|Bash", "hooks": [command(limit=1000)]}],
                 "PostToolUse": [{"matcher": "apply_patch", "hooks": [command()]}],
                 "Stop": [{"hooks": [command()]}],
@@ -501,6 +507,17 @@ def run_self_test(work: Path) -> int:
         claude_file, codex_file = root / HOOK_FILES["claude"], root / HOOK_FILES["codex"]
         wanted = {harness: expected(harness, root) for harness in HOOK_FILES}
         written = {harness: file_bytes(value) for harness, value in wanted.items()}
+
+        def parts(harness):
+            start = wanted[harness]["hooks"]["SessionStart"][0]["hooks"]
+            texts = [" ".join(h.get("args", [])) if "args" in h else h["command"] for h in start]
+            return [text.rsplit("--part ", 1)[1] for text in texts if "--part " in text]
+        order = ["state", "state2", "checkpoint", "rules", "rules2"]
+        expect("expected_session_start_parts", parts("claude") == order and parts("codex") == order,
+               f"both harnesses send the parts {order} at session start (claude {parts('claude')}, codex "
+               f"{parts('codex')})")
+        expect("expected_claude_matcher_every_tool", wanted["claude"]["hooks"]["PreToolUse"][0]["matcher"] == "*",
+               "Claude Code's PreToolUse hook sees every tool, so the held call and the reminder count cover MCP tools")
 
         status = install("claude", root, False, False, quiet)
         expect("install_dry_run", status == 0 and not claude_file.exists(), "without --apply nothing is written")

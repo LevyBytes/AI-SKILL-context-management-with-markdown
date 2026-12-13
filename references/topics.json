@@ -5,8 +5,8 @@
     {
       "topic": "Context management",
       "file": "references/context-management.md",
-      "summary": "Open when writing a project's AGENTS.md and CLAUDE.md routers, placing its definition, universal rule, feature, blocker, gotcha and vulnerability documents, or keeping checkpoints, resuming after compaction and finding stale context.",
-      "keywords": ["progressive disclosure", "AGENTS.md", "CLAUDE.md", "without plugins", "compaction recovery", "FEATURES.md", "BLOCKERS.md", "GOTCHA.md", "VULNERABILITIES.md", "UNIVERSAL.md", "docs_folder", "stale context", "project decisions"]
+      "summary": "Open when writing a project's AGENTS.md and CLAUDE.md routers, placing its definition, universal rule, feature, blocker, gotcha, debrief and vulnerability documents, or keeping checkpoints, resuming after compaction and finding stale context.",
+      "keywords": ["progressive disclosure", "AGENTS.md", "CLAUDE.md", "without plugins", "compaction recovery", "FEATURES.md", "BLOCKERS.md", "GOTCHA.md", "DEBRIEF.md", "VULNERABILITIES.md", "UNIVERSAL.md", "docs_folder", "stale context", "project decisions"]
     },
     {
       "topic": "Owner decisions",
@@ -21,16 +21,34 @@
       "keywords": ["TASKS.json", "tasks.py", "task list", "task state", "task claim", "handover", "verification evidence", "ready list migration"]
     },
     {
+      "topic": "Checkpoints",
+      "file": "references/context_management/checkpoint.md",
+      "summary": "Open when keeping a task's checkpoint with checkpoint.py as single dated entries inside a size limit, so the hooks can send it whole after a compaction, or when a checkpoint call is refused.",
+      "keywords": ["checkpoint.py", "checkpoint entries", "checkpoint archive", "character budget", "supersede", "resolve", "not_claimed", "dead ends"]
+    },
+    {
+      "topic": "Freshness",
+      "file": "references/context_management/freshness.md",
+      "summary": "Open when checking that the file paths, functions and commands named in CLAUDE.md, AGENTS.md and similar instruction files still exist with freshness.py, or when the session-start freshness line names a stale one.",
+      "keywords": ["freshness.py", "stale instruction files", "context rot", "stale paths", "missing functions", "broken commands", "session start"]
+    },
+    {
+      "topic": "Repository agent files",
+      "file": "references/context_management/agents-files.md",
+      "summary": "Open when routing another repository's AGENTS.md or CLAUDE.md from the routers with agents_files.py, or when the owner asks to expand one into the routers or collapse it back to its route.",
+      "keywords": ["agents_files.py", "repository rules", "expand", "collapse", "refresh", "multi-repository projects", "AGENTS.md of another repository", "heading levels"]
+    },
+    {
       "topic": "Hooks",
       "file": "references/context_management/hooks.md",
-      "summary": "Open when installing, checking or explaining the Claude Code and Codex hooks that give each session the owner's rules, its task in progress and the runtime universal rules when it starts and after compaction, or when a hook refuses an edit or keeps a turn from ending.",
-      "keywords": ["context_hooks.py", "check_hooks.py", "SessionStart", "compaction recovery", "Stop hook", "settings.local.json", "hooks.json", "compact_prompt"]
+      "summary": "Open when installing, checking or explaining the Claude Code and Codex hooks that give each session the owner's rules, its task in progress and the runtime universal rules when it starts and after compaction, hold the first call after a compaction once and remind a long session of its task, or when a hook refuses an edit or a call or keeps a turn from ending.",
+      "keywords": ["context_hooks.py", "check_hooks.py", "SessionStart", "compaction recovery", "Stop hook", "held call", "reminder", "settings.local.json", "hooks.json", "compact_prompt"]
     },
     {
       "topic": "Context metadata",
       "file": "references/metadata-topics.json",
-      "summary": "Open when looking up the fields and tools for project document headers, the owner's rules, or the definition, universal rule, feature, blocker, gotcha and vulnerability entries.",
-      "keywords": ["document frontmatter", "rule metadata", "last_modified", "origin", "features.py", "blockers.py", "gotcha.py", "vulnerabilities.py", "universal.py", "definitions.py", "MAST failure modes"]
+      "summary": "Open when looking up the fields and tools for project document headers, the owner's rules, or the definition, universal rule, feature, blocker, gotcha, debrief and vulnerability entries.",
+      "keywords": ["document frontmatter", "rule metadata", "last_modified", "origin", "features.py", "blockers.py", "gotcha.py", "debrief.py", "vulnerabilities.py", "universal.py", "definitions.py", "MAST failure modes"]
     },
     {
       "topic": "Machine and project setup",
@@ -65,8 +83,8 @@
     {
       "topic": "Research",
       "file": "references/topics-research.json",
-      "summary": "Open when researching talks, articles or studies to improve a project's context, or keeping studies, opinions, documentation and transcripts in the project's research store and naming its folders.",
-      "keywords": ["research", "self-improvement", "research store", "studies", "transcripts", "folder names"]
+      "summary": "Open when researching talks, articles or studies to improve a project's context, keeping studies, opinions, documentation and transcripts in the project's research store and naming its folders, or reading the text shown in a video's frames.",
+      "keywords": ["research", "self-improvement", "research store", "studies", "transcripts", "folder names", "text from video"]
     },
     {
       "topic": "Technical documentation",

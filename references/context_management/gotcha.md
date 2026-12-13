@@ -62,7 +62,7 @@ Entries are added at the end in the order they arrive; the script never sorts th
 
 ## Failure modes
 
-The names are those of MAST, the Multi-Agent System Failure Taxonomy of [Why Do Multi-Agent LLM Systems Fail?](https://arxiv.org/html/2503.13657v3) (Cemri et al.), whose Appendix A defines each mode. A mistake by a single agent uses the same names; a mode from Inter-agent misalignment then names a failure between the model and the owner, a tool or another session.
+The names are those of MAST, the Multi-Agent System Failure Taxonomy of [Why Do Multi-Agent LLM Systems Fail?](https://neurips.cc/virtual/2025/poster/121528) (Cemri et al., NeurIPS 2025), whose Appendix A defines each mode. A mistake by a single agent uses the same names; a mode from Inter-agent misalignment then names a failure between the model and the owner, a tool or another session.
 
 - System design issues: `Disobey Task Specification`, not meeting a task's stated constraints or requirements. `Disobey Role Specification`, acting outside the responsibilities of an assigned role. `Step Repetition`, redoing a step already completed. `Loss of Conversation History`, losing recent context and going back to an earlier state. `Unaware of Termination Conditions`, going on past the point where the work should stop.
 - Inter-agent misalignment: `Conversation Reset`, restarting and losing the progress made. `Fail to Ask for Clarification`, acting on unclear or incomplete information instead of asking. `Task Derailment`, drifting from the task's objective. `Information Withholding`, not sharing what others need for their decisions. `Ignored Other Agent's Input`, disregarding another's input or recommendation. `Reasoning-Action Mismatch`, acting differently from the stated reasoning.
@@ -70,22 +70,31 @@ The names are those of MAST, the Multi-Agent System Failure Taxonomy of [Why Do 
 
 ## Breakouts
 
-No document reaches 100 lines: the script moves entries into topic and subtopic documents, and refuses with `document_full` or `path_limit`, as [the features manual](features.md#breakouts) describes. A new document's description, which its route repeats, is `Open when an agent breaks an instruction or rule, takes a logical shortcut, acts on an unverified assumption, or contradicts its own plan.` Every other document's description starts `Open when working on <project> <topic> <subtopic> and an agent breaks`, naming the project everywhere but in the home project, so no two routes share a sentence.
+No document reaches 100 lines or passes 48,000 characters: the script moves entries into topic and subtopic documents, and refuses with `document_full` or `path_limit`, as [the features manual](features.md#breakouts) describes. A new document's description, which its route repeats, is `Open when an agent breaks an instruction or rule, takes a logical shortcut, acts on an unverified assumption, or contradicts its own plan.` Every other document's description starts `Open when working on <project> <topic> <subtopic> and an agent breaks`, naming the project everywhere but in the home project, so no two routes share a sentence.
 
 ## Lint
 
-Hand edits follow [the features manual's rules](features.md#by-hand), and this lint checks them. Each document's count is `gotchas`.
+Hand edits follow [the features manual's rules](features-hand-edits.md#by-hand), and this lint checks them. Each document's count is `gotchas`.
 
 [`custom_lint_gotcha.py`](../../scripts/context_management/custom_lint_gotcha.py) checks every Markdown file in the docs folder whose frontmatter says `Document Type: "gotcha"`, whatever the file is called, and leaves files of other types to their own lints. It reads the documents with the script's own parser and checks.
 
 - It reports `name`, `lines`, `path_limit`, `text`, `frontmatter`, `entry` (an unknown or repeated failure mode among them), `entry_path`, `placement`, `subtopic` for a shared topic without a subtopic, `duplicate_id`, `route` and `route_trigger` findings, and a `codebase` finding for a related file that has moved or gone since the entry named it.
-- It also reports the `edited`, `count` and `unrecorded` findings that [the features manual](features.md#lint) describes.
+- It also reports the `edited`, `count` and `unrecorded` findings that [the features manual](features-hand-edits.md#lint) describes.
 - Each finding is one `FAILED` line, followed by a `SUMMARY`, and the lint exits with status 1 when it finds anything.
 
-`--verify-sources` checks each source against its log, and the session log copies, as [the features manual](features.md#lint) describes.
+`--verify-sources` checks each source against its log, and the session log copies, as [the features manual](features-hand-edits.md#lint) describes.
 
 ```sh
 python context/scripts/custom_lint_gotcha.py --project-root . --verify-sources
 ```
 
 Each script has `--self-test --work <approved folder>`, which builds its samples in a temporary folder there.
+
+## Related studies
+
+These studies informed this feature's development:
+
+- Mert Cemri, Melissa Pan, Shuyi Yang, Lakshya A Agrawal, Bhavya Chopra, Rishabh Tiwari, Kurt Keutzer, Aditya Parameswaran, Dan Klein, Kannan Ramchandran, Matei Zaharia, Joseph Gonzalez, and Ion Gabriel Stoica. 2025. Why Do Multi-Agent LLM Systems Fail? In *Advances in Neural Information Processing Systems 38 (NeurIPS 2025), Datasets and Benchmarks Track*. [https://neurips.cc/virtual/2025/poster/121528](https://neurips.cc/virtual/2025/poster/121528). Fourteen failure modes were found by grounded theory in 150 traces from five frameworks, with annotator agreement of kappa 0.88, then applied to 1,642 traces by a model judge at 94% accuracy. Multi-agent systems and older models; it has no mode for scope overreach or a false claim of completion. This is why `failure` takes its mode names.
+- Ningzhi Tang, Chaoran Chen, Gelei Xu, Yiyu Shi, Yu Huang, Collin McMillan, Tao Dong, and Toby Jia-Jun Li. 2026. How Coding Agents Fail Their Users: A Large-Scale Analysis of Developer-Agent Misalignment in 20,574 Real-World Sessions. In *Proceedings of the 2026 Conference on Empirical Methods in Natural Language Processing (EMNLP 2026)*. [https://doi.org/10.18653/2026.emnlp-main.1011](https://doi.org/10.18653/2026.emnlp-main.1011). Across 20,574 real sessions, a session with a misalignment raised the chance of one in the next session from 0.336 to 0.519, and violations of the developer's constraints were 38.33% of episodes. The episodes were found and labeled by a model pipeline. This is why an entry counts its `repeats`.
+- Yujun Zhou, Kehan Guo, Haomin Zhuang, Xiangqi Wang, Yue Huang, Zhenwen Liang, Pin-Yu Chen, Tian Gao, Nuno Moniz, Nitesh V. Chawla, and Xiangliang Zhang. 2026. TellOnce: Correcting Coding Agents Once, Improving Their Future Actions. *arXiv preprint* arXiv:2606.13174. [https://arxiv.org/abs/2606.13174](https://arxiv.org/abs/2606.13174). Rules given as text reached 54% to 55% compliance, and the same rules scoped with their conditions and a check 70.1%; checks cut violations a further 15 to 16 points. Simulated users. This is why a gotcha is a step toward a rule or a check, not only a record.
+- Aditya Aggarwal and Nahid Farhady Ghalaty. 2026. Self-Improving AI Coding Agents Through Accumulated Behavioral Rules: A Closed-Loop Framework. *arXiv preprint* arXiv:2607.13091. [https://arxiv.org/abs/2607.13091](https://arxiv.org/abs/2607.13091). Each accepted review comment became a rule citing where it came from, and across 9 error classes and 74 later exposures none recurred. One team over 11 sessions. This is why each entry cites the record where the mistake shows.
