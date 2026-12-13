@@ -238,6 +238,15 @@ def child_header(text: str) -> str:
     return text.replace("--out <this file>", "--out <the main map, which lists this file under maps:>", 1)
 
 
+def declared_lint(path: Path) -> str | None:
+    """The lint a tool's TOOL_MAP names, or None when it names none or cannot be read; build() reports why."""
+    try:
+        lint = (declaration(path)[0] or {}).get("lint")
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return None
+    return lint if isinstance(lint, str) else None
+
+
 def build_maps(root: Path, items: list[tuple[Path, str]], scripts_rel: str, map_path: Path, in_skill: bool) -> tuple[dict[Path, str], list[str]]:
     """Split the map by context: the tools directly in the tool folder go in the map itself, and each subfolder's tools in
     <map folder>/<map stem>/<subfolder>.yaml, which the map lists under maps:, so no file grows past a reference's line limit.
@@ -263,7 +272,7 @@ def build_maps(root: Path, items: list[tuple[Path, str]], scripts_rel: str, map_
             parts = {name: rest, f"{name}_lints": lints}
             if build(rest, in_skill)[0].count("\n") > LINE_LIMIT:
                 linted = {Path(rel).stem for _, rel in lints}
-                records = [item for item in rest if (declaration(item[0])[0] or {}).get("lint") in linted]
+                records = [item for item in rest if declared_lint(item[0]) in linted]
                 if records and len(records) < len(rest):
                     parts = {name: [item for item in rest if item not in records], f"{name}_records": records,
                              f"{name}_lints": lints}
@@ -505,6 +514,22 @@ def run_self_test(work: Path) -> int:
         and "  - references/tools/kept.yaml\n  - references/tools/kept_records.yaml\n  - references/tools/kept_lints.yaml\n"
         in maps[big_map],
         f"a subfolder still past {LINE_LIMIT} lines without its lints keeps the tools that name those lints in a records map",
+    )
+    # A file that does not parse, and a lint given as a list, stay reported problems while the records map is chosen.
+    (big_scripts / "kept" / "broken.py").write_text("def broken(:\n", encoding="utf-8")
+    (big_scripts / "kept" / "listed.py").write_bytes(FIXTURE_TOOL.replace('"lint": "none"', '"lint": []').encode("utf-8"))
+    try:
+        maps, problems = build_maps(big, folder_items(big, big_scripts), "scripts", big_map, True)
+        stopped = None
+    except Exception as error:   # noqa: BLE001  what the case checks is that nothing escapes
+        maps, problems, stopped = {}, [], error
+    (big_scripts / "kept" / "broken.py").unlink()
+    (big_scripts / "kept" / "listed.py").unlink()
+    expect(
+        "map_split_records_keeps_problems",
+        stopped is None and any("kept/broken.py" in problem for problem in problems)
+        and any("kept/listed.py" in problem for problem in problems),
+        f"a file that does not parse and a lint given as a list are reported, not raised ({stopped!r}, {problems})",
     )
     # Too many tools directly in the tool folder: a skill's main map is reported, and a project's is not held to the limit.
     outcomes = {}

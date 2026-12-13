@@ -10,7 +10,7 @@ A checkpoint is one Markdown file of sections, each a list of entries, one line 
 a comment before its text. Entries are added, superseded and resolved singly; the file is never rewritten as prose.
 The whole file stays within BUDGET characters, so the hooks can send it in one block after a compaction. When an add
 would pass the budget, the oldest entries of the kinds that record what was seen (observations, facts, dead ends,
-checks, paths) move word for word to the archive beside the file, <name>_archive.md, which only grows. Entries of the
+checks, paths) move word for word to the archive beside the file, <name>_archive.md, which keeps every entry that left. Entries of the
 kinds that steer the work (objective, constraints, subgoals, first command, processes) are never moved on their own:
 when they alone fill the file the add is refused, and one of them is superseded or resolved first. A superseded or
 resolved entry goes to the archive with the reason, so nothing is lost. It writes only the checkpoint, its archive and
@@ -90,11 +90,14 @@ class Checkpoint:
 
     # ---- the file ----------------------------------------------------------------------------------------------
     def read(self):
-        """[(kind, meta, text)] in file order, and the problems a hand edit left."""
+        """[(kind, meta, text)] in file order, the problems a hand edit left, and the size of the text they come from,
+        all from one read."""
         entries, problems, kind = [], [], None
         if not self.path.exists():
             raise Refusal("missing", f"{self.path.name} does not exist", "file", "send the create call first")
-        lines = self.path.read_text(encoding="utf-8").splitlines()
+        whole = self.path.read_text(encoding="utf-8")
+        self.size = len(whole)
+        lines = whole.splitlines()
         if NOTE not in lines:   # the note only create writes; a hand-written file, such as setup's checkpoint, lacks it
             raise Refusal("hand_written", f"{self.path.name} is a hand-written checkpoint, which this script does not "
                           "keep", "file", "edit it by hand, or send create for a checkpoint of the task's own")
@@ -127,27 +130,33 @@ class Checkpoint:
         return "\n".join(lines) + "\n"
 
     def to_archive(self, moved):
-        """Append entries to the archive, word for word, each with why it left the checkpoint. An entry the archive
-        already holds for the same reason, left by a call whose checkpoint write then failed, is not added again."""
-        held = set()
-        if self.archive.exists():
-            for line in self.archive.read_text(encoding="utf-8").splitlines():
-                found = ENTRY.match(line)
-                if found:
-                    try:
-                        meta = json.loads(found.group(1))
-                    except ValueError:
-                        continue
-                    held.add((meta.get("id"), meta.get("why")))
-        moved = [m for m in moved if (m[1].get("id"), m[3]) not in held]
+        """Add entries to the archive, word for word, each with why it left the checkpoint, by writing the whole archive
+        beside it and replacing it, so a failed write never leaves part of a row. An entry still in the checkpoint was
+        never moved out: a row the archive holds for it was left by a call whose checkpoint write then failed, and this
+        call's row replaces it, so the archive names only the move that took effect."""
         if not moved:
             return
-        head = "" if self.archive.exists() else (f"# Checkpoint archive\n\n<!-- Entries moved out of "
-                                                  f"{self.path.name}, oldest first. This file only grows. -->\n\n")
-        with self.archive.open("a", encoding="utf-8", newline="\n") as handle:
-            handle.write(head + "".join(
-                f"- <!-- {json.dumps({**meta, 'kind': kind, 'archived': task_list.now(), 'why': why}, ensure_ascii=False)}"
-                f" --> {text}\n" for kind, meta, text, why in moved))
+        ids = {m[1].get("id") for m in moved}
+        if self.archive.exists():
+            whole = self.archive.read_text(encoding="utf-8")
+            if not whole.endswith("\n"):   # a row cut short by an append before this script wrote whole archives
+                whole = whole[:whole.rfind("\n") + 1]
+            kept = []
+            for line in whole.splitlines(keepends=True):
+                found = ENTRY.match(line.rstrip("\n"))
+                try:
+                    earlier = json.loads(found.group(1)).get("id") if found else None
+                except ValueError:
+                    earlier = None
+                if earlier not in ids:
+                    kept.append(line)
+            whole = "".join(kept)
+        else:
+            whole = (f"# Checkpoint archive\n\n<!-- Entries moved out of {self.path.name}, oldest first. A move "
+                     "retried after a failed checkpoint write replaces its earlier row. -->\n\n")
+        task_list.write_atomic(self.archive, whole + "".join(
+            f"- <!-- {json.dumps({**meta, 'kind': kind, 'archived': task_list.now(), 'why': why}, ensure_ascii=False)}"
+            f" --> {text}\n" for kind, meta, text, why in moved))
 
     def save(self, entries, moved, keep=None):
         """Fit the entries in the budget by archiving the oldest that only record what was seen, then write. The entry
@@ -180,6 +189,10 @@ class Checkpoint:
             name = item.get("checkpoint")
             if item.get("state") != "in progress" or not name or not task_list.same_file(self.root / name, self.path):
                 continue
+            if (self.root / name).resolve() != self.path:
+                # A write would replace only this name, and the task and the hooks read the other.
+                raise Refusal("other_name", f"{self.path.name} is another name for {name}, the checkpoint of task "
+                              f"{item['id']}", "file", f"send the call with file {name}")
             claim = item.get("claim") or {}
             if claim.get("harness") != who["harness"] or claim.get("session") != who["session"]:
                 raise Refusal("not_claimed", f"{self.path.name} is the checkpoint of task {item['id']}, which "
@@ -200,10 +213,10 @@ class Checkpoint:
         if action == "show":
             entries, problems = self.read()
             return {"entries": [{"kind": k, **meta, "text": text} for k, meta, text in entries],
-                    "chars": len(self.path.read_text(encoding="utf-8")), "budget": BUDGET, "problems": problems}
+                    "chars": self.size, "budget": BUDGET, "problems": problems}
         if action == "check":
             entries, problems = self.read()
-            size = len(self.path.read_text(encoding="utf-8"))
+            size = self.size
             if size > BUDGET:
                 problems.append(f"{size} characters, over the budget of {BUDGET}")
             for kind, (heading, single, _) in KINDS.items():
@@ -365,7 +378,9 @@ def self_test(work: Path) -> int:
     gone = call(True, "add_retry", action="add", file=retry, kind="subgoal", text="finish the retry case")
     real_write = task_list.write_atomic
 
-    def fail_once(*args, **kwargs):
+    def fail_once(target, text):   # the archive is written; the checkpoint's own write fails once
+        if target.name.endswith("_archive.md"):
+            return real_write(target, text)
         task_list.write_atomic = real_write
         raise OSError("the disk is full")
     task_list.write_atomic = fail_once
@@ -379,6 +394,44 @@ def self_test(work: Path) -> int:
     call(True, "resolve_retried", action="resolve", file=retry, id=gone["id"], reason="done")
     rows = (root / "work/retry/checkpoint_archive.md").read_text(encoding="utf-8").count(gone["id"])
     expect("retry_archives_once", rows == 1, rows)
+    # A supersede retried after a failed checkpoint write: the archive names only the replacement that took effect.
+    old = call(True, "add_for_supersede", action="add", file=retry, kind="subgoal", text="first wording")
+    task_list.write_atomic = fail_once
+    try:
+        answer(root, {"action": "supersede", "file": retry, "harness": "claude", "session": "A", "id": old["id"],
+                      "text": "second wording"})
+    finally:
+        task_list.write_atomic = real_write
+    __import__("time").sleep(0.002)   # the retry's replacement gets a later time, so another id
+    took = call(True, "supersede_retried", action="supersede", file=retry, id=old["id"], text="second wording")
+    archived = [line for line in (root / "work/retry/checkpoint_archive.md").read_text(encoding="utf-8").splitlines()
+                if old["id"] in line]
+    expect("retried_supersede_names_the_replacement_that_took_effect",
+           len(archived) == 1 and f"superseded by {took['id']}" in archived[0], archived)
+    # An archive cut short by an older append loses only the partial row; every row written is whole.
+    archive = root / "work/retry/checkpoint_archive.md"
+    whole_rows = archive.read_text(encoding="utf-8")
+    archive.write_text(whole_rows + '- <!-- {"id": "partial', encoding="utf-8", newline="\n")
+    call(True, "resolve_after_partial", action="resolve", file=retry, id=took["id"], reason="done")
+    repaired = archive.read_text(encoding="utf-8")
+    expect("partial_archive_row_dropped", repaired.startswith(whole_rows) and "partial" not in repaired
+           and repaired.endswith("\n") and took["id"] in repaired.split(whole_rows, 1)[1], repaired[-300:])
+    # show and check describe one read of the file.
+    reads = []
+    real_read = Path.read_text
+
+    def counted(self, *args, **kwargs):
+        if self.name == "checkpoint.md" and "retry" in self.parts:
+            reads.append(1)
+        return real_read(self, *args, **kwargs)
+    Path.read_text = counted
+    try:
+        shown = call(True, "show_one_read", action="show", file=retry)
+        checked = call(True, "check_one_read", action="check", file=retry)
+    finally:
+        Path.read_text = real_read
+    expect("show_and_check_read_once", len(reads) == 2 and shown["chars"] == len(real_read(root / retry))
+           and checked["chars"] == shown["chars"], [len(reads), shown.get("chars"), checked.get("chars")])
     # A hand edit is found, and stops further writes until removed.
     with path.open("a", encoding="utf-8", newline="\n") as handle:
         handle.write("\n## Addition 2026-01-01\n\n- free prose\n")
@@ -422,6 +475,10 @@ def self_test(work: Path) -> int:
     alias = Path(held).with_name("alias_checkpoint.md").as_posix()
     os.link(root / held, root / alias)
     call(False, "hard_link_alias_refused", action="add", file=alias, session="B", kind="observation", text="via alias")
+    # Even the holder writes only through the task's own name: a write through the other would replace only that name.
+    through = call(False, "holder_alias_refused", action="add", file=alias, kind="observation", text="via alias")
+    expect("alias_names_the_path_to_use", through.get("error") == "other_name" and held in (through.get("fix") or "")
+           and "via alias" not in (root / held).read_text(encoding="utf-8"), through)
     (root / alias).unlink()
     call(True, "create_free", action="create", file="work/free/checkpoint.md")
     call(True, "a_checkpoint_no_task_names_stays_open", action="add", file="work/free/checkpoint.md", session="B",

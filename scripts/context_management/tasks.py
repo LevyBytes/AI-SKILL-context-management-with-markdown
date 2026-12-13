@@ -196,10 +196,41 @@ def process_alive(pid: int) -> bool:
     return True
 
 
+@contextlib.contextmanager
+def takeover(lock: Path):
+    """Hold <lock>.takeover with a lock the operating system keeps for this process alone and drops when the process
+    ends, so it never goes stale. Yields whether this call holds it: only that caller may remove a stale lock."""
+    path = lock.with_name(lock.name + ".takeover")
+    try:
+        handle = os.open(path, os.O_RDWR | os.O_CREAT)
+    except OSError:
+        yield False
+        return
+    held = False
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = True
+        except OSError:
+            pass
+        yield held
+    finally:
+        if held and os.name == "nt":
+            with contextlib.suppress(OSError):
+                os.lseek(handle, 0, os.SEEK_SET)
+                msvcrt.locking(handle, msvcrt.LK_UNLCK, 1)
+        os.close(handle)
+
+
 def take_stale(lock: Path, stale: float) -> bool:
     """Remove a lock left by a call that stopped: older than `stale` seconds, and the process id it starts with no
-    longer runs. The lock is first renamed to a name of this call's own, so of two callers only one takes it; a lock
-    that changed in the meantime is put back. True when this call removed it."""
+    longer runs. Only the caller holding the takeover lock checks and removes it, in place: a live call never finds its
+    lock moved, and the name is never empty while a live call could own it. True when this call removed it."""
     try:   # the age first: reading opens the file, and on Windows an open file cannot be removed by its holder
         if time.time() - lock.stat().st_mtime <= stale:
             return False
@@ -212,20 +243,32 @@ def take_stale(lock: Path, stale: float) -> bool:
         holder = 0
     if process_alive(holder):
         return False
-    private = lock.with_name(f"{lock.name}.{os.getpid()}.{time.time_ns()}.stale")
-    try:
-        os.replace(lock, private)
-    except OSError:
-        return False
-    try:
-        if private.read_bytes() != seen:   # another call took the lock meanwhile: it is that call's, put it back
-            with contextlib.suppress(OSError):
-                os.link(private, lock)
+    with takeover(lock) as held:
+        if not held:   # another caller is taking it over now
+            return False
+        try:
+            # Only a takeover holder removes another call's lock, and a live call never rewrites its own, so a lock
+            # still holding what was read is the stopped call's.
+            if lock.read_bytes() != seen:
+                return False
+            lock.unlink()
+        except OSError:
             return False
         return True
-    finally:
+
+
+def write_mark(lock: Path, handle: int, mark: bytes) -> bool:
+    """Write a new lock's mark and close it; a lock whose mark could not be written is removed, so no caller waits on
+    an empty lock. True when the mark is written."""
+    try:
+        written = os.write(handle, mark) == len(mark)
+    except OSError:
+        written = False
+    os.close(handle)
+    if not written:
         with contextlib.suppress(OSError):
-            private.unlink()
+            lock.unlink()
+    return written
 
 
 @contextlib.contextmanager
@@ -238,8 +281,8 @@ def locked(path: Path, wait=10.0, stale=30.0):
         try:
             handle = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             mark = f"{os.getpid()} {now()} {time.time_ns()}".encode()   # this call's own
-            os.write(handle, mark)
-            os.close(handle)
+            if not write_mark(path, handle, mark):
+                raise Refusal("busy", f"{path.name} could not be written, and was removed", None, "send the call again")
             break
         except (FileExistsError, PermissionError):
             # On Windows, creating the lock while another process is deleting it fails with PermissionError
@@ -527,7 +570,10 @@ class TaskList:
             # The check can run for minutes, so it runs before the lock is taken; the claim is checked again under it.
             # The debrief is checked first, so a missing one is refused before a long check runs.
             call = {**call, "_debrief": self.debrief_of(call["debrief"], call.get("id"))}
-            call["_evidence"] = self.gather_evidence(read_list(self.path), call)
+            before = read_list(self.path)
+            # The claim this check is for: a restart of the task while the check runs makes a new one.
+            call["_claim_at"] = (self.find(before, call["id"]).get("claim") or {}).get("at")
+            call["_evidence"] = self.gather_evidence(before, call)
         with locked(self.lock):
             items = read_list(self.path)
             reply = getattr(self, "do_" + name)(items, call)
@@ -702,8 +748,13 @@ class TaskList:
         if item.get("state") != "in progress":
             raise Refusal("state", f"task {item['id']} is {item.get('state')}", "id", "verify a started task")
         self.holds(item, who)
+        if (item.get("claim") or {}).get("at") != call.get("_claim_at"):
+            raise Refusal("claim_changed", f"task {item['id']} was started again while its evidence was checked, so "
+                          "that evidence and debrief belong to the earlier claim", "id",
+                          "send verify again for the claim the task holds now")
+        debrief = self.debrief_of(call["debrief"], call.get("id"))   # again: an entry may have gone while the check ran
         item["evidence"] = call["_evidence"]
-        item["debrief"] = call["_debrief"]
+        item["debrief"] = debrief
         item["claim"] = None
         self.mark(item, "verified", who)
         return {"id": item["id"], "state": "verified", "evidence": item["evidence"]}
@@ -1131,6 +1182,47 @@ def self_test(work: Path) -> int:
         raise AssertionError(f"verify must record the debrief ids: {recorded.get('debrief')}")
     expect("verify_check", {"action": "verify", "id": second, **b, "evidence": None,
                             "debrief": "the check covers it; nothing beyond the code"})
+    # A restart of the task while its check runs makes a new claim: the earlier call's verdict is refused.
+    restarted = expect("add_restarted", {"action": "add", "text": "Restarted while checked", "origin": {"parent": first},
+                                         **{**base, "check": check_ok}})["id"]
+    expect("start_restarted", {"action": "start", "id": restarted, **b, "next": "run", "checkpoint": None,
+                               "switch": None})
+    real_gather = TaskList.gather_evidence
+
+    def restarted_meanwhile(self, items, call):
+        evidence = real_gather(self, items, call)
+        with locked(self.lock):
+            now_items = read_list(self.path)
+            next(i for i in now_items if i["id"] == call["id"])["claim"]["at"] = "2000-01-01T00:00:00.000+00:00"
+            write_atomic(self.path, dump(now_items))
+        return evidence
+    TaskList.gather_evidence = restarted_meanwhile
+    try:
+        expect("verify_refused_after_a_restart", {"action": "verify", "id": restarted, **b, "evidence": None,
+                                                  "debrief": "nothing beyond the code"}, False, "claim_changed")
+    finally:
+        TaskList.gather_evidence = real_gather
+    expect("verify_for_the_claim_held_now", {"action": "verify", "id": restarted, **b, "evidence": None,
+                                             "debrief": "nothing beyond the code"})
+    # A debrief entry removed while the check runs is refused at commit, never recorded.
+    gone = expect("add_debrief_gone", {"action": "add", "text": "Debrief removed while checked", "origin": {"parent": first},
+                                       **{**base, "check": check_ok}})["id"]
+    expect("start_debrief_gone", {"action": "start", "id": gone, **b, "next": "run", "checkpoint": None, "switch": None})
+    debrief_doc = root / "context" / "DEBRIEF.md"
+    kept_debrief = debrief_doc.read_text(encoding="utf-8")
+
+    def removed_meanwhile(self, items, call):
+        evidence = real_gather(self, items, call)
+        debrief_doc.write_text(kept_debrief.replace('"id": "abcdefabcdef"', '"id": "abcdef000000"'), encoding="utf-8")
+        return evidence
+    TaskList.gather_evidence = removed_meanwhile
+    try:
+        expect("verify_refused_when_its_debrief_went", {"action": "verify", "id": gone, **b, "evidence": None,
+                                                        "debrief": ["abcdefabcdef"]}, False, "debrief")
+    finally:
+        TaskList.gather_evidence = real_gather
+        debrief_doc.write_text(kept_debrief, encoding="utf-8")
+    expect("verify_debrief_back", {"action": "verify", "id": gone, **b, "evidence": None, "debrief": ["abcdefabcdef"]})
     third = expect("add_failing_check", {"action": "add", "text": "Fourth", "origin": {"parent": first},
                                          **{**base, "check": [sys.executable, "-c", "raise SystemExit(3)"]}})["id"]
     expect("start_failing", {"action": "start", "id": third, **b, "next": "run", "checkpoint": None, "switch": None})
@@ -1212,6 +1304,26 @@ def self_test(work: Path) -> int:
         probe.write_text("another call's lock", encoding="utf-8")   # taken over while this call held it
     kept = probe.is_file() and probe.read_text(encoding="utf-8") == "another call's lock"
     probe.unlink(missing_ok=True)
+    # Only the caller holding the takeover removes a stale lock, in place; a lock whose mark cannot be written goes.
+    probe.write_text(f"{ended.stdout.strip()} held", encoding="utf-8")
+    os.utime(probe, (time.time() - 120,) * 2)
+    with takeover(probe) as guard:
+        during = take_stale(probe, 30.0)
+        untouched = probe.read_text(encoding="utf-8") == f"{ended.stdout.strip()} held"
+    after = take_stale(probe, 30.0)
+    real_write = os.write
+    os.write = lambda handle, data: (_ for _ in ()).throw(OSError("the disk is full"))
+    try:
+        with locked(probe, wait=0.2):
+            unwritten = "entered"
+    except Refusal:
+        unwritten = "refused"
+    finally:
+        os.write = real_write
+    results.append({"case": "stale_lock_taken_only_under_the_takeover",
+                    "passed": guard and not during and untouched and after and unwritten == "refused"
+                    and not probe.exists(),
+                    "reply": {"guard": guard, "during": during, "after": after, "unwritten": unwritten}})
     results.append({"case": "lock_taken_only_from_a_stopped_holder",
                     "passed": not live_taken and first and not second and kept,
                     "reply": {"live_taken": live_taken, "first": first, "second": second, "kept": kept}})

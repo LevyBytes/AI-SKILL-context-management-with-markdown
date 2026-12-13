@@ -132,12 +132,13 @@ def escaped(text: str, shell: str) -> str:
     return re.sub(r'([\\`$"])', r"\\\1", text)
 
 
-def portable(path: Path, form: CommandForm) -> str:
+def portable(path: Path, form: CommandForm, follow_links: bool = True) -> str:
     """The path as one double-quoted word for form.shell. Under the longest folder a path variable holds it starts with
     the variable, $env:NAME in PowerShell and $NAME in a POSIX shell; otherwise it is the absolute path. The written path
-    is compared first, then the one its links resolve to. PowerShell keeps this system's separator; a POSIX shell gets /."""
+    is compared first, then, with follow_links, the one its links resolve to. PowerShell keeps this system's separator;
+    a POSIX shell gets /."""
     separator = os.sep if form.shell == "powershell" else "/"
-    for resolve in (os.path.abspath, os.path.realpath):
+    for resolve in (os.path.abspath, os.path.realpath) if follow_links else (os.path.abspath,):
         target = resolve(path)
         for name, folder in form.variables.items():
             base = resolve(folder)
@@ -158,7 +159,8 @@ def shell_word(text: str, form: CommandForm) -> str:
 def tool_command(script: Path, form: CommandForm) -> str:
     """Run the project's copy of a skill script with the interpreter that runs this setup. PowerShell reads a line that
     starts with a quoted path as a string, so its form starts with the call operator, as in & "<python>" ..."""
-    run = f"{portable(Path(sys.executable), form)} -X utf8 -I -B {portable(script, form)}"
+    # A venv's python is often a link to the base interpreter, which runs without the venv: keep the path as given.
+    run = f"{portable(Path(sys.executable), form, follow_links=False)} -X utf8 -I -B {portable(script, form)}"
     return f"& {run}" if form.shell == "powershell" else run
 
 
@@ -1918,6 +1920,30 @@ def run_self_test(work: Path) -> int:
             f"the terminal answers give an existing venv, a new one under DEVROOT, the tools' venv shared, or none "
             f"when the tools run from no venv, and the plan saves the "
             f"answer and makes the venv only with --apply ({answers}, {default}, exit {status})",
+        )
+
+        # The interpreter in a router command keeps the path it was given, even when it links into a folder a path
+        # variable names: written as that base interpreter, the command would run without the venv.
+        devtools = temporary / "devtools-form"
+        devtools.mkdir()
+        form = CommandForm("powershell", {"DEVTOOLS": devtools})
+        outside_python = temporary / "outside-venv" / "Scripts" / "python.exe"
+        real_realpath, real_executable = os.path.realpath, sys.executable
+
+        def linked_into_devtools(path: Any, *args: Any, **kwargs: Any) -> str:
+            if os.path.abspath(path) == str(outside_python):
+                return str(devtools / "Python" / "python.exe")
+            return real_realpath(path, *args, **kwargs)
+        os.path.realpath, sys.executable = linked_into_devtools, str(outside_python)
+        try:
+            command = tool_command(temporary / "tool.py", form)
+            followed = portable(outside_python, form)
+        finally:
+            os.path.realpath, sys.executable = real_realpath, real_executable
+        expect(
+            "init_interpreter_path_kept_as_written",
+            command.startswith(f'& "{outside_python}" -X utf8') and followed.startswith('"$env:DEVTOOLS'),
+            f"the router command runs the venv's own python, not the base one it links to ({command}, {followed})",
         )
 
         # setup takes the venv's folder when it applies: a file put there after the plan stops it before writing, and

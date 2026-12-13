@@ -232,16 +232,21 @@ def found_functions(roots: list, wanted: set):
     patterns = {name: re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])") for name in wanted}
     left, listed = set(wanted), 0
     for root in roots:
-        skip = ignored_folders(root)
+        skips = {str(root): ignored_folders(root)}
         for folder, folders, files in os.walk(root):
+            skip = skips.pop(folder, None) or ignored_folders(root)
+            if folder != str(root) and os.path.exists(Path(folder) / ".git"):   # a repository's own exclusions hold
+                skip = skip | ignored_folders(Path(folder))
             folders[:] = [name for name in folders if name not in skip and not os.path.islink(Path(folder) / name)
                           and not os.path.isjunction(Path(folder) / name)]
+            for name in folders:
+                skips[os.path.join(folder, name)] = skip
             listed += len(files)
             if listed > LISTED_BUDGET:
                 return set(wanted) - left, False
             for name in files:
                 path = Path(folder) / name
-                if path.suffix.lower() not in SOURCE_SUFFIXES:
+                if path.suffix.lower() not in SOURCE_SUFFIXES or os.path.islink(path):   # links are not followed
                     continue
                 try:
                     info = path.stat()
@@ -322,6 +327,10 @@ def expansions(root: Path) -> list:
                 found.append({"file": relative, "line": number, "name": "?", "why": "its marker cannot be read"})
                 continue
             try:
+                if source.exists() and not stat.S_ISREG(source.stat().st_mode):   # a FIFO's read would block
+                    found.append({"file": relative, "line": number, "name": meta.get("name", "?"),
+                                  "why": f"its source {meta['source']} is not a regular file"})
+                    continue
                 current = hashlib.sha256(source.read_bytes()).hexdigest()
             except OSError:
                 found.append({"file": relative, "line": number, "name": meta.get("name", "?"),
@@ -449,6 +458,42 @@ def self_test(work: Path) -> int:
     results.append(("expanded_copy_stale_when_source_changes", len(changed) == 2 and all(
         item["name"] == "repo" and "changed since it was expanded" in item["why"] for item in changed), changed))
     results.append(("exit_one_when_copy_stale", run(root) == 1, None))
+    rules.unlink()
+    rules.mkdir()   # not a regular file; a FIFO, where one can be made, would block a read
+    folder_source = check(root)["expansions"]
+    results.append(("expanded_source_not_regular_reported", len(folder_source) == 2 and all(
+        "is not a regular file" in item["why"] for item in folder_source), folder_source))
+    if hasattr(os, "mkfifo"):
+        rules.rmdir()
+        os.mkfifo(rules)
+        fifo_source = check(root)["expansions"]
+        results.append(("expanded_source_fifo_not_read", len(fifo_source) == 2 and all(
+            "is not a regular file" in item["why"] for item in fifo_source), fifo_source))
+    # A repository inside a scanned folder keeps its own exclusions, and a linked source file is not read.
+    programs = work / "nested" / "programs"
+    (programs / "repo" / ".git").mkdir(parents=True)
+    (programs / "repo" / ".gitignore").write_text("generated/\n", encoding="utf-8")
+    (programs / "repo" / "generated").mkdir()
+    (programs / "repo" / "generated" / "stale.py").write_text("def gen_only():\n    pass\n", encoding="utf-8")
+    (programs / "repo" / "src").mkdir()
+    (programs / "repo" / "src" / "real.py").write_text("def real_fn():\n    pass\n", encoding="utf-8")
+    outside = work / "nested" / "outside.py"
+    outside.write_text("def link_only():\n    pass\n", encoding="utf-8")
+    linked = programs / "repo" / "src" / "linked.py"
+    try:
+        os.symlink(outside, linked)
+        stub = None
+    except OSError:   # Windows without the symbolic-link privilege: a stand-in file the check is told is a link
+        linked.write_text("def link_only():\n    pass\n", encoding="utf-8")
+        stub, real_islink = linked, os.path.islink
+        os.path.islink = lambda path: os.path.normcase(str(path)) == os.path.normcase(str(stub)) or real_islink(path)
+    try:
+        nested_found, nested_complete = found_functions([programs], {"gen_only", "real_fn", "link_only"})
+    finally:
+        if stub is not None:
+            os.path.islink = real_islink
+    results.append(("child_repository_exclusions_and_links", nested_found == {"real_fn"} and nested_complete,
+                    sorted(nested_found)))
     failed = [case for case in results if not case[1]]
     for name, passed, detail in results:
         print(("PASS     " if passed else "FAIL     ") + name + ("" if passed else f": {detail}"))

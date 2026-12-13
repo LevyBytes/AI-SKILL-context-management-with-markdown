@@ -72,7 +72,7 @@ def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[st
             continue
         try:
             doc = tool.read_doc(path)
-        except (tool.Refusal, UnicodeDecodeError) as exc:
+        except (tool.Refusal, UnicodeDecodeError, OSError) as exc:   # OSError: a folder with the name, or no access
             fail("text", path, 0, getattr(exc, "message", str(exc)))
             continue
         loaded[path.name] = (path, doc, chain)
@@ -254,6 +254,20 @@ def self_test(work: Path) -> int:
                                      f"{copied_status}):\n" + "\n".join(lines[-5:]))
         finally:
             live.write_bytes(kept)
+        # A folder with the home document's name is reported, and the other documents are still checked.
+        home_doc = docs / tool.doc_name([])
+        aside = base / "home-document-aside"
+        home_doc.rename(aside)
+        home_doc.mkdir()
+        try:
+            lines = []
+            status = lint(home, docs, False, lines.append)
+        finally:
+            home_doc.rmdir()
+            aside.rename(home_doc)
+        if status != 1 or not any(line.startswith(f"FAILED   text: ") and home_doc.name in line for line in lines) \
+                or not lines[-1].startswith("SUMMARY"):
+            raise AssertionError("a home document that cannot be read must be reported:\n" + "\n".join(lines[-5:]))
         clean = base / "clean"
         shutil.copytree(docs, clean)
         main_doc = f"{tool.KIND}.md"

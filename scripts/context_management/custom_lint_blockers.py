@@ -72,7 +72,7 @@ def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[st
             continue
         try:
             doc = tool.read_doc(path)
-        except (tool.Refusal, UnicodeDecodeError) as exc:
+        except (tool.Refusal, UnicodeDecodeError, OSError) as exc:   # OSError: a folder with the name, or no access
             fail("text", path, 0, getattr(exc, "message", str(exc)))
             continue
         loaded[path.name] = (path, doc, *parsed)
@@ -107,7 +107,7 @@ def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[st
         if not prefix and value != ".":
             fail("frontmatter", path, 1, f"the home project's path is '.', found {value!r}")
         try:
-            tool.expand(value, home, "path")
+            tool.expand(value, home, "path", literal=True)
         except tool.Refusal as refusal:
             fail("frontmatter", path, 1, refusal.message)
         if not chain:
@@ -115,7 +115,7 @@ def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[st
     seen_paths: dict[str, str] = {}
     for prefix, value in sorted(roots.items()):
         try:
-            key = os.path.normcase(str(tool.expand(value, home, "path")))
+            key = os.path.normcase(str(tool.expand(value, home, "path", literal=True)))
         except tool.Refusal:
             continue
         if key in seen_paths:
@@ -163,7 +163,7 @@ def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[st
                 ids.setdefault((prefix, meta["id"]), (path, index + 1))
             if value:
                 with contextlib.suppress(tool.Refusal):
-                    for detail in tool.live_problems(meta, tool.expand(value, home, "path")):
+                    for detail in tool.live_problems(meta, tool.expand(value, home, "path", literal=True)):
                         fail("codebase", path, index + 1, detail)
             if verify_sources:
                 try:
@@ -293,6 +293,20 @@ def self_test(work: Path) -> int:
                                      f"{copied_status}):\n" + "\n".join(lines[-5:]))
         finally:
             live.write_bytes(kept)
+        # A folder with the home document's name is reported, and the other documents are still checked.
+        home_doc = docs / tool.doc_name("", [])
+        aside = base / "home-document-aside"
+        home_doc.rename(aside)
+        home_doc.mkdir()
+        try:
+            lines = []
+            status = lint(home, docs, False, lines.append)
+        finally:
+            home_doc.rmdir()
+            aside.rename(home_doc)
+        if status != 1 or not any(line.startswith(f"FAILED   text: ") and home_doc.name in line for line in lines) \
+                or not lines[-1].startswith("SUMMARY"):
+            raise AssertionError("a home document that cannot be read must be reported:\n" + "\n".join(lines[-5:]))
         clean = base / "clean"
         shutil.copytree(docs, clean)
         project_doc = f"Inventory_Tracking_Sqlite_{tool.KIND}.md"
@@ -387,6 +401,21 @@ def self_test(work: Path) -> int:
             status = main(["--project-root", str(base / "missing")])
         if status != 2:
             raise AssertionError("a missing docs folder must be refused")
+        # A project reached through a link is saved by its real folder's name, read as written: a $ in it is no variable.
+        dollar_real = base / "real$nosuchvariable"
+        (dollar_real / ".git").mkdir(parents=True)
+        dollar_link = base / "dollar-link"
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(dollar_real), str(dollar_link))
+        else:
+            dollar_link.symlink_to(dollar_real, target_is_directory=True)
+        created = tool.run({"action": "create", "path": str(dollar_link)}, home, docs)
+        if not created.get("ok") or not created["path"].endswith("real$nosuchvariable"):
+            raise AssertionError(f"a project reached through a link must be created: {created}")
+        status, lines = run_lint(home, docs)
+        if status != 0:
+            raise AssertionError("a saved path holding $ must lint clean:\n" + "\n".join(lines))
     print(f"PASS clean tree, {len(cases)} hand edits reported, command line")
     return 0
 

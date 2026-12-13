@@ -367,10 +367,11 @@ def check(root: Path):
         if errors:
             row("FAIL", f"{harness} hook errors", f"{len(errors)} since install; last: {errors[-1]['result'][:120]}",
                 "read work/hooks/runs.log and fix the script")
-        let_through = [r for r in mine if ", let through after " in str(r.get("result", ""))]
-        if let_through:   # a gate, delivery or reminder failure: the call ran, but that step did not
+        step = re.compile(r", (?:let through after|step failed:) ")   # whether the call ran or a guard denied it
+        let_through = [r for r in mine if step.search(str(r.get("result", "")))]
+        if let_through:   # a gate, delivery or reminder failure: the decision stood, but that step did not run
             row("WARN", f"{harness} hook steps failed", f"{len(let_through)} since install; last: "
-                f"{let_through[-1]['result'].split(', let through after ', 1)[1][:120]}",
+                f"{step.split(let_through[-1]['result'], 1)[1][:120]}",
                 "read work/hooks/runs.log and fix the script")
         missing_turn = [e for e in EVERY_TURN if e not in fired]
         if not fired:
@@ -579,6 +580,14 @@ def run_self_test(work: Path) -> int:
         expect("install_codex_replace", refused == 1 and replaced == 0 and codex_file.read_bytes() == written["codex"],
                f"a different Codex file is refused, then replaced with --replace (exits {refused} and {replaced})")
         expect("install_no_leftovers", not list(root.rglob("*.writing")), "no partly written file is left behind")
+        # A failed step is warned about whether the call ran or a guard denied it.
+        (root / "work" / "hooks").mkdir(parents=True, exist_ok=True)
+        (root / "work" / "hooks" / "runs.log").write_text("".join(json.dumps(
+            {"at": task_list.now(), "harness": "claude", "event": "PreToolUse", "result": result}) + "\n" for result in (
+            "sent, let through after delivery: OSError", "deny, step failed: gate: ZeroDivisionError")), encoding="utf-8")
+        steps = [r for r in check(root) if r[1] == "claude hook steps failed"]
+        expect("failed_steps_counted_for_denied_calls", steps and steps[0][2].startswith("2 since install; last: gate: "
+               "ZeroDivisionError"), f"a failed step is counted whether the call ran or was denied ({steps})")
 
         report_path = temporary / "report.txt"
         with contextlib.redirect_stdout(io.StringIO()):

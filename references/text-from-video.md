@@ -52,7 +52,7 @@ Several videos can be read in one run, each with its own part of the log. `--sta
 | File | What it holds |
 | --- | --- |
 | `text_from_video.log` | Every line once, in order of appearance, after its time in `<>` and one space; lines that start with `#` are the script's notes |
-| `text_from_video_lines.jsonl` | One record per line: its first and last frames and times, the frames that showed it, its place, confidence and up to three readings |
+| `text_from_video_lines.jsonl` | One record per line: its video's name and `videoNumber`, the video's place on the command line, which tells apart two videos of one name; its first and last frames and times, the frames that showed it, its place, confidence and up to three readings |
 | `text_from_video_frames.jsonl` | What was read in each frame Tesseract read, for text that changes in place, such as a counter |
 | `text_from_video_report.md` | What was run, what was found and what needs a look |
 | `text_from_video_result.json` | The same for a program, with the requirements found |
@@ -60,7 +60,7 @@ Several videos can be read in one run, each with its own part of the log. `--sta
 A time is `+hours:minutes:seconds.milliseconds` from the video's start, taken from the time stamps of the video's packets, or a clock time with `--start`.
 
 ```text
-# ==== proportional.mp4, area 0,0,1280,720 (x,y,width,height), 360 frames at 30 a second, one in 1 analyzed ====
+# ==== proportional.mp4 (video 1), area 0,0,1280,720 (x,y,width,height), 360 frames at 30 a second, one in 1 analyzed ====
 <+00:00:00.000> The quick brown fox jumps over the lazy dog
 <+00:00:00.000> Waltz, bad nymph, for quick jigs vex
 <+00:00:02.233> Pack my box with five dozen liquor jugs

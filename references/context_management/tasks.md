@@ -65,7 +65,7 @@ A task's record stays small enough to read whole and to send in the hooks' block
 | `questions` | The first 8 | The questions after them |
 | `files` | Every file | Nothing: the warning before another session's edit checks each one, and the hooks' blocks name the first 30 and count the rest |
 
-What leaves goes, word for word, to `context/TASKS_overflow/<task id>.jsonl`, one JSON object a line with its field and the time it moved. That file only grows, and an entry of a list is written to it once however often the list is sent again. The task's `archived` counts what the file holds of each field, a `step` reply repeats those counts with the file's path, and the hooks' blocks name the count beside each list, so nothing leaves unseen.
+What leaves goes, word for word, to `context/TASKS_overflow/<task id>.jsonl`, one JSON object a line with its field and the time it moved. That file only grows, and an entry of a list is written to it once however often the list is sent again. The task's `archived` counts, for steps and history, every entry ever moved; for a list, how many entries of the list as last sent are past the ones kept. The file also holds the entries of earlier lists, so it can hold more of a list's entries than that count. A `step` reply repeats those counts with the file's path, and the hooks' blocks name the count beside each list, so nothing leaves unseen.
 
 Put the pending items and questions that matter most first: a list keeps its first entries. A pending item is not a task. Work that needs its own approval becomes a task only when the owner asks for it.
 

@@ -8,6 +8,7 @@ record that add names.
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import json
 import os
@@ -103,6 +104,7 @@ class Source:
     gone: bool = False
     path: Path | None = None
     edited: str | None = None
+    matched: Path | None = None   # the copy that holds the cited message, when the live log no longer does
 
     @property
     def log(self) -> Path | None:
@@ -738,10 +740,10 @@ def copies_of(log: Path, copies: Path | None) -> list[Path]:
     starts after a Codex history format change, <stem>.format-<n><suffix>, by number."""
     if copies is None or not copies.is_dir():
         return []
-    same = sorted(path for path in copies.rglob(log.name) if path.is_file())
+    same = sorted(path for path in copies.rglob(glob.escape(log.name)) if path.is_file())   # [ ] * ? as written
     pattern = re.compile(re.escape(log.stem) + r"\.format-([2-9]|[1-9][0-9]+)" + re.escape(log.suffix))
     later = []
-    for path in copies.rglob(f"{log.stem}.format-*{log.suffix}"):
+    for path in copies.rglob(f"{glob.escape(log.stem)}.format-*{glob.escape(log.suffix)}"):
         match = pattern.fullmatch(path.name)
         if match and path.is_file():
             later.append((int(match.group(1)), str(path), path))
@@ -774,6 +776,8 @@ def check_against_logs(sources: list[Source], tz: tzinfo | None, cache: dict[str
                 break
             if canonical(copy) != canonical(log) and not message_problems(item, copy, where, kind, tz, cache):
                 found = []
+                if log == item.log:   # the live log has another message at this line, which this source does not cover
+                    item.matched = copy
         problems.extend(found)
     return problems
 
@@ -782,7 +786,10 @@ def message_problems(item: Source, log: Path, where: str, kind: str, tz: tzinfo 
     """Problems with the message one source cites, read from one log on disk."""
     problems: list[Problem] = []
     if canonical(log) not in cache:
-        cache[canonical(log)] = {message.line: message for message in messages_in(log)}
+        try:
+            cache[canonical(log)] = {message.line: message for message in messages_in(log)}
+        except OSError as error:   # reported, and the next copy is still read
+            return [Problem(f"{kind}_log_unreadable", where, f"{log} cannot be read: {error.strerror or error}")]
     lines = cache[canonical(log)]
     message = lines.get(item.anchor)
     if message is None:
@@ -834,8 +841,8 @@ def check_files(
     }
     if index is not None:
         indexed = json.loads(index.read_text(encoding="utf-8")).get("messages") or []
-        in_record = {(canonical(item.log), item.anchor) for item in record_sources if item.log is not None}
-        in_other = {(canonical(item.log), item.anchor) for item in entries if item.log is not None}
+        in_record = {(canonical(item.matched or item.log), item.anchor) for item in record_sources if item.log is not None}
+        in_other = {(canonical(item.matched or item.log), item.anchor) for item in entries if item.log is not None}
         for entry in indexed:
             key = (canonical(entry["log"]), int(entry["line"]))
             where = f"{Path(entry['log']).name}:{entry['line']}"
@@ -1189,7 +1196,8 @@ def run_self_test(work: Path) -> int:
         claude = claude_messages(logs["session"])
         codex_new = codex_messages(logs["new"])
 
-        def problem_codes(record: str, other: str | None = None, draft: bool = False, index: bool = True, copies: Path | None = None, second: str | None = None) -> set[str]:
+        def problem_codes(record: str, other: str | None = None, draft: bool = False, index: bool = True, copies: Path | None = None, second: str | None = None,
+                          extra: list[dict] | None = None) -> set[str]:
             folder = Path(tempfile.mkdtemp(prefix="case-", dir=temporary))
             (folder / "OWNER_DECISIONS.md").write_text(record, encoding="utf-8", newline="\n")
             records = [folder / "OWNER_DECISIONS.md"]
@@ -1201,7 +1209,7 @@ def run_self_test(work: Path) -> int:
             other_path.write_text(not_carried_text(logs) if other is None else other, encoding="utf-8", newline="\n")
             index_path = folder / "index.json"
             messages = all_messages(logs["claude"], logs["codex"])
-            index_path.write_text(json.dumps({"messages": [index_entry(item, FIXED_TZ) for item in messages]}), encoding="utf-8")
+            index_path.write_text(json.dumps({"messages": [index_entry(item, FIXED_TZ) for item in messages] + (extra or [])}), encoding="utf-8")
             found, _ = check_files(records, other_path, index_path if index else None, draft, FIXED_TZ, copies)
             return {item.code for item in found}
 
@@ -1341,6 +1349,56 @@ def run_self_test(work: Path) -> int:
             observed = problem_codes(record, copies=copies)
             assert observed == moved, f"observed {sorted(observed)}"
             return "an origin log rewritten after the rule cited it is read from its copy with --copies"
+
+        def rewritten_other_message_uncovered() -> str:
+            copies = temporary / "replaced_copies"
+            live = temporary / "replaced" / "55555555-replaced.jsonl"   # outside the indexed log folders
+            live.parent.mkdir(parents=True, exist_ok=True)
+            original = logs["session"].read_bytes()
+            (copies / "sub").mkdir(parents=True, exist_ok=True)
+            (copies / "sub" / live.name).write_bytes(original)
+            lines = original.split(b"\n")
+            assert b"Use tabs in Makefiles please," in lines[2]
+            lines[2] = lines[2].replace(b"Use tabs in Makefiles please,", b"Keep the README short please,")
+            live.write_bytes(b"\n".join(lines))
+            record = record_text(logs, tail=f"- Tabs in all Makefiles.\n{meta(live, 3, 'Use tabs in Makefiles please,', 'fffffffffff7')}")
+            assert problem_codes(record, copies=copies) == set()
+            observed = problem_codes(record, copies=copies, extra=[{"log": str(live), "line": 3}])
+            assert observed == {"coverage_missing"}, f"observed {sorted(observed)}"
+            return "a rule held through a copy does not cover the other message now at its line in the live log"
+
+        def copies_named_literally() -> str:
+            folder = temporary / "bracket_copies"
+            (folder / "sub").mkdir(parents=True)
+            for name in ("rollout-run[1].jsonl", "rollout-run[1].format-2.jsonl", "rollout-run1.jsonl"):
+                (folder / "sub" / name).write_bytes(b"")
+            found = [path.name for path in copies_of(temporary / "rollout-run[1].jsonl", folder)]
+            assert found == ["rollout-run[1].jsonl", "rollout-run[1].format-2.jsonl"], found
+            return "a log name with brackets finds its copies, matched as written"
+
+        def unreadable_copy_skipped() -> str:
+            copies = temporary / "unreadable_copies"
+            gone = temporary / "gone-unreadable" / "66666666-unreadable.jsonl"   # never on disk
+            (copies / "sub").mkdir(parents=True)
+            (copies / "sub" / gone.name).write_bytes(logs["session"].read_bytes())
+            later = copies / "sub" / f"{gone.stem}.format-2.jsonl"
+            later.write_bytes(logs["session"].read_bytes())
+            record = record_text(logs, tail=f"- Tabs in Makefiles.\n{meta(gone, 3, 'Use tabs in Makefiles please,', 'fffffffffff8')}")
+            real = globals()["messages_in"]
+
+            def failing(path: Path) -> list[Message]:
+                if path.name == gone.name:
+                    raise PermissionError(13, "Permission denied")
+                return real(path)
+            globals()["messages_in"] = failing
+            try:
+                held = problem_codes(record, copies=copies)
+                later.unlink()
+                alone = problem_codes(record, copies=copies)
+            finally:
+                globals()["messages_in"] = real
+            assert held == set() and alone == {"origin_log_unreadable"}, (held, alone)
+            return "a copy that cannot be read is reported, and a later copy that holds the message still clears it"
 
         def format_copy_fallback() -> str:
             gone = logs["new"].with_name("rollout-2026-11-24T12-30-00-formatted.jsonl")
@@ -1561,6 +1619,8 @@ def run_self_test(work: Path) -> int:
             ("codex_subagents_skipped", codex_subagent), ("harness_markup", harness_markup), ("session_folder", session_folder), ("local_dates", local_dates), ("source_round_trip", source_round_trip),
             ("url_round_trip", url_round_trip), ("valid_record", valid_record), ("wrong_line", wrong_line), ("wrong_words", wrong_words),
             ("edited_before_origin", edited_early), ("missing_log", missing_log), ("copy_fallback", copy_fallback), ("rewritten_fallback", rewritten_fallback),
+            ("copies_named_literally", copies_named_literally), ("unreadable_copy_skipped", unreadable_copy_skipped),
+            ("rewritten_other_message_uncovered", rewritten_other_message_uncovered),
             ("format_copy_fallback", format_copy_fallback), ("quotation", quotation),
             ("rule_without_metadata", no_metadata), ("duplicate_id", duplicate_id), ("bad_metadata", bad_metadata), ("untyped_rule", untyped_rule), ("old_source_line", old_source_line),
             ("metadata_command", metadata_command), ("add_command", add_command), ("flow_round_trip", flow_round_trip), ("review_note", review_note),

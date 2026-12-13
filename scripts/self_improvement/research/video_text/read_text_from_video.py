@@ -535,6 +535,9 @@ def time_of(rec, frame: int) -> str:
 
 def resolve_region(s, video, wanted) -> dict:
     if not wanted:
+        if video.width < 8 or video.height < 8:   # a smaller picture would be cut to no pixels at all
+            raise UsageError("%s is %dx%d pixels; text is read from pictures of at least 8x8."
+                             % (video.file, video.width, video.height))
         return {"x": 0, "y": 0, "w": video.width, "h": video.height}
     size = [video.width, video.height, video.width, video.height]
     measured = [s.region_resolution["w"], s.region_resolution["h"]] * 2 if s.region_resolution else size
@@ -908,6 +911,7 @@ def read_video_text(s, say) -> dict:
                 area = "%d,%d,%d,%d" % (region["x"], region["y"], region["w"], region["h"])
                 file = os.path.basename(video.file)
                 rec = SimpleNamespace(video=video, region=region, area=area, file=file, fps=video.fps,
+                                      number=video_index + 1,   # its place on the command line: names can repeat
                                       start=s.starts[video_index] if s.starts else None,
                                       name=file + (" area " + area if len(s.regions) > 1 else ""))
                 job = {"video": video, "region": region, "step": s.step, "from_": s.from_, "to": s.to}
@@ -949,8 +953,8 @@ def write_results(s, check, recordings, out_dir: Path, warnings: list) -> dict:
     number = 0
     doubtful = 0
     for rec in recordings:
-        log.append("# ==== %s, area %s (x,y,width,height), %d frames at %s a second, one in %d analyzed ===="
-                   % (rec.file, rec.area, rec.video.frames, js_str(jsround(rec.fps * 1000) / 1000), s.step))
+        log.append("# ==== %s (video %d), area %s (x,y,width,height), %d frames at %s a second, one in %d analyzed ===="
+                   % (rec.file, rec.number, rec.area, rec.video.frames, js_str(jsround(rec.fps * 1000) / 1000), s.step))
         items = []
         for q in rec.read["quiet"]:
             if seconds_at(rec.video, q["until"]) - seconds_at(rec.video, q["from"]) >= 2:
@@ -968,7 +972,8 @@ def write_results(s, check, recordings, out_dir: Path, warnings: list) -> dict:
             if len(line["readings"]) > 1 and line["readings"][1]["frames"] * 2 >= line["readings"][0]["frames"]:
                 doubtful += 1
             log.append("<%s> %s" % (time_of(rec, line["first"]), line["text"]))
-            side.append({"number": number, "video": rec.file, "area": rec.area, "firstFrame": line["first"],
+            side.append({"number": number, "video": rec.file, "videoNumber": rec.number, "area": rec.area,
+                         "firstFrame": line["first"],
                          "lastFrame": line["last"], "firstSeen": time_of(rec, line["first"]),
                          "seconds": jsround(seconds_at(rec.video, line["first"]) * 1000) / 1000,
                          "lastSeen": time_of(rec, line["last"]), "framesSeen": line["seen"], "place": line["box"],
@@ -976,15 +981,16 @@ def write_results(s, check, recordings, out_dir: Path, warnings: list) -> dict:
     files = ["text_from_video.log", "text_from_video_lines.jsonl", "text_from_video_frames.jsonl",
              "text_from_video_report.md", "text_from_video_result.json"]
     write_text(out_dir / "text_from_video.log", "\n".join(log) + "\n")
-    write_text(out_dir / "text_from_video_lines.jsonl", "\n".join(dump_json(record) for record in side) + "\n")
-    frames = [dump_json({"video": rec.file, "area": rec.area, "frame": f["n"], "time": time_of(rec, f["n"]), "lines": f["lines"]})
+    write_text(out_dir / "text_from_video_lines.jsonl", "".join(dump_json(record) + "\n" for record in side))
+    frames = [dump_json({"video": rec.file, "videoNumber": rec.number, "area": rec.area, "frame": f["n"],
+                         "time": time_of(rec, f["n"]), "lines": f["lines"]})
               for rec in recordings for f in rec.read["frames"] if "same" not in f]
-    write_text(out_dir / "text_from_video_frames.jsonl", "\n".join(frames) + "\n")
+    write_text(out_dir / "text_from_video_frames.jsonl", "".join(frame + "\n" for frame in frames))   # empty: no record
 
     result = {
         "ok": True, "tool": TOOL, "madeAt": iso_from_ms(int(time.time() * 1000)), "output": str(out_dir), "files": files,
         "lines": number, "linesToDoubt": doubtful,
-        "videos": [{"file": r.video.file, "width": r.video.width, "height": r.video.height, "framesPerSecond": r.fps,
+        "videos": [{"number": r.number, "file": r.video.file, "width": r.video.width, "height": r.video.height, "framesPerSecond": r.fps,
                     "frames": r.video.frames, "area": r.region, "textIs": r.text_is,
                     "analyzedFrames": r.read["stats"]["analyzed"],
                     "picturesReadByTesseract": r.read["stats"]["picturesRead"]} for r in recordings],
@@ -1010,7 +1016,7 @@ def write_results(s, check, recordings, out_dir: Path, warnings: list) -> dict:
     for rec in recordings:
         st = rec.read["stats"]
         report += [
-            "### " + rec.name, "",
+            "### Video %d: %s" % (rec.number, rec.name), "",
             "- **Frames:** %d analyzed; Tesseract read %d, and %d showed the same picture as the frame before."
             % (st["analyzed"], st["picturesRead"], st["unchanged"]),
             "- **Lines:** %d. Enlarged %s times before reading; layout `%s`; lines under confidence %s dropped%s."
@@ -1194,7 +1200,42 @@ def run_self_test(work: Path) -> int:
         except UsageError:
             small = True
         whole = resolve_region(s, video, None) == {"x": 0, "y": 0, "w": 1920, "h": 1080}
-        return scaled and share and cut and small and whole
+        try:   # a whole picture under 8 by 8 pixels is refused too, before any frame is read
+            resolve_region(s, SimpleNamespace(width=1, height=16, file="thin.mp4"), None)
+            thin = False
+        except UsageError:
+            thin = True
+        return scaled and share and cut and small and whole and thin
+
+    @check("results_tell_videos_apart", "two videos of one name are told apart by their number in the log, both JSONL "
+                                        "files and the result; a run with no line writes empty JSONL files")
+    def _():
+        def recording(number: int, path: str):
+            video = SimpleNamespace(file=path, width=64, height=32, frames=10, fps=10.0, times=None)
+            line = {"first": 0, "last": 2, "seen": 3, "box": [0, 0, 10, 10], "confidence": 90.0,
+                    "readings": [{"text": "Hi", "frames": 3}], "text": "Hi"}
+            read = {"lines": [line], "quiet": [], "frames": [{"n": 0, "lines": ["Hi"]}],
+                    "stats": {"analyzed": 3, "picturesRead": 1, "unchanged": 2, "scale": 1}}
+            return SimpleNamespace(video=video, region={"x": 0, "y": 0, "w": 64, "h": 32}, area="0,0,64,32",
+                                   file=os.path.basename(path), fps=10.0, start=None, name=os.path.basename(path),
+                                   number=number, read=read, text_is="dark")
+        s = read_command_line(["a.mp4", "-o", "o"])
+        two = temporary / "results-two"
+        two.mkdir()
+        result = write_results(s, {"items": []}, [recording(1, "a/recording.mp4"), recording(2, "b/recording.mp4")], two, [])
+        lines = [json.loads(text) for text in (two / "text_from_video_lines.jsonl").read_text(encoding="utf-8").splitlines()]
+        frames = [json.loads(text) for text in (two / "text_from_video_frames.jsonl").read_text(encoding="utf-8").splitlines()]
+        log = (two / "text_from_video.log").read_text(encoding="utf-8")
+        apart = ([r["videoNumber"] for r in lines] == [r["videoNumber"] for r in frames] == [1, 2]
+                 and {r["video"] for r in lines} == {"recording.mp4"} and [v["number"] for v in result["videos"]] == [1, 2]
+                 and "# ==== recording.mp4 (video 1), area" in log and "# ==== recording.mp4 (video 2), area" in log)
+        none = temporary / "results-none"
+        none.mkdir()
+        quiet = recording(1, "a/recording.mp4")
+        quiet.read = dict(quiet.read, lines=[], frames=[])
+        write_results(s, {"items": []}, [quiet], none, [])
+        empty = all((none / name).read_bytes() == b"" for name in ("text_from_video_lines.jsonl", "text_from_video_frames.jsonl"))
+        return apart and empty
 
     @check("frame_times", "frame times come from the packets, decode-only packets left out, and from the frame rate "
                           "without them; times print as +h:m:s.ms or as clock times")

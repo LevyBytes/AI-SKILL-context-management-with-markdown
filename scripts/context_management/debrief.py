@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import glob
 import hashlib
 import io
 import json
@@ -219,11 +220,12 @@ def expand_text(value: str, field: str) -> Path:
     return Path(os.path.expanduser(text))
 
 
-def expand(value: Any, home: Path, field: str = "path") -> Path:
-    """A path value as an existing folder: variables expanded, relative paths read against home, links resolved."""
+def expand(value: Any, home: Path, field: str = "path", literal: bool = False) -> Path:
+    """A path value as an existing folder: variables expanded, relative paths read against home, links resolved.
+    literal reads a saved path, which holds the real folder's name, as written, with no variables."""
     if not isinstance(value, str) or not value.strip() or "\n" in value:
         raise Refusal("invalid_value", f"{field} must be a folder path on one line", field)
-    path = expand_text(value, field)
+    path = Path(value) if literal else expand_text(value, field)
     if not path.is_absolute():
         path = home / path
     real = Path(os.path.realpath(path))
@@ -557,51 +559,96 @@ def new_file_mode() -> int:
     return 0o666 & ~umask
 
 
-JOURNAL = ".write-journal.json"   # in the documents' folder while a write swaps its documents in
+# In the documents' folder while a write swaps its documents in. Each script has its own, as it has its own lock, so
+# no script ever undoes another's write while that write runs.
+JOURNAL = f".{LABEL}.write-journal.json"
+OLD_JOURNAL = ".write-journal.json"   # the name all seven scripts once shared: recovered only for this kind's documents
+
+
+def sync_file(path: Path) -> None:
+    with open(path, "r+b") as handle:   # Windows flushes a file only through a handle that may write it
+        os.fsync(handle.fileno())
+
+
+def sync_folder(folder: Path) -> None:
+    """Make the folder's new, renamed and removed entries durable. Windows gives no handle to a folder to sync, and
+    NTFS logs its own folder changes."""
+    if os.name == "nt":
+        return
+    handle = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
 
 
 def write_journal(docs: Path, plan: list[tuple[Path, Path, Path | None]]) -> None:
-    """Name each document a write is about to replace, its staged text and the copy of its original, durably, before
-    the first swap."""
+    """Name each document a write is about to replace, its staged text and the copy of its original, durably, with
+    the folder entries of all three, before the first swap."""
     entries = [{"target": target.name, "staged": temporary.name, "backup": backup.name if backup else None}
                for temporary, target, backup in plan]
     with open(docs / JOURNAL, "x", encoding="utf-8") as out:
         out.write(json.dumps({"documents": entries}) + "\n")
         out.flush()
         os.fsync(out.fileno())
+    sync_folder(docs)
 
 
 def recover(docs: Path) -> list[str]:
-    """Undo a write that stopped between its swaps, before anything else reads the documents: each document goes back
-    to its copy, one that was new is removed, and the staged texts, the copies and the journal go. Returns the names
-    of the documents put back. A journal that is not whole was being written before any swap, so it is only removed."""
-    journal = docs / JOURNAL
+    """Undo a write of this script's that stopped between its swaps, before anything else reads the documents, from
+    its journal and then from the former shared one: each document goes back to its copy, one that was new is removed,
+    and the staged texts, the copies and the journal go. Returns the names of the documents put back."""
+    return replay(docs, JOURNAL) + replay(docs, OLD_JOURNAL)
+
+
+def replay(docs: Path, name: str) -> list[str]:
+    journal = docs / name
+    keep = f"{name} holds the plan for undoing a write that stopped, so it is kept"
     try:
-        data = json.loads(journal.read_text(encoding="utf-8"))
-        entries = data["documents"]
-        names = [(entry["target"], entry["staged"], entry["backup"]) for entry in entries]
+        text = journal.read_text(encoding="utf-8")
     except FileNotFoundError:
         return []
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError) as error:   # ValueError: bytes that are not UTF-8
+        raise Refusal("write_journal", f"{name} cannot be read ({error}); {keep}",
+                      fix=f"make {name} readable, then send the call again") from None
+    try:
+        entries = json.loads(text)["documents"]
+        names = [(entry["target"], entry["staged"], entry["backup"]) for entry in entries]
+    except json.JSONDecodeError:
+        # Cut short while it was written: no swap starts before the journal is whole and synced, so no document
+        # changed and there is nothing to undo.
         journal.unlink()
         return []
+    except (KeyError, TypeError):
+        raise Refusal("write_journal", f"{name} is not a write plan; {keep}",
+                      fix=f"read {name} and the documents it names, put each right by hand, then remove it") from None
     for target, staged, backup in names:
-        # Only names in this folder: a document, and the short temporary names write gives its staged text and copy.
-        if not (isinstance(target, str) and Path(target).name == target and target.endswith(".md")
-                and isinstance(staged, str) and re.fullmatch(r"\.w[^/\\]*\.tmp", staged)
-                and (backup is None or (isinstance(backup, str) and re.fullmatch(r"\.b[^/\\]*\.tmp", backup)))):
-            raise Refusal("write_journal", f"{JOURNAL} names a file other than a document and its temporary files",
-                          fix=f"read {JOURNAL} and the documents it names, put each right by hand, then remove it")
+        # Only names in this folder: one of this script's documents, and the short temporary names write gives its
+        # staged text and copy.
+        allowed = (isinstance(target, str) and Path(target).name == target and parse_name(target) is not None
+                   and isinstance(staged, str) and re.fullmatch(r"\.w[^/\\]*\.tmp", staged)
+                   and (backup is None or (isinstance(backup, str) and re.fullmatch(r"\.b[^/\\]*\.tmp", backup))))
+        if not allowed and name == OLD_JOURNAL:
+            return []   # another script's write: that script recovers it
+        if not allowed:
+            raise Refusal("write_journal", f"{name} names a file other than a {LABEL} document and its temporary "
+                          f"files; {keep}",
+                          fix=f"read {name} and the documents it names, put each right by hand, then remove it")
     restored = []
-    for target, staged, backup in names:
-        if backup is not None and (docs / backup).exists():
-            os.replace(docs / backup, docs / target)
-            restored.append(target)
-        elif backup is None and (docs / target).exists() and not (docs / staged).exists():
-            (docs / target).unlink()   # new in that write, and swapped in before it stopped
-            restored.append(target)
-        with contextlib.suppress(OSError):
-            (docs / staged).unlink()
+    try:
+        for target, staged, backup in names:
+            if backup is not None and (docs / backup).exists():
+                os.replace(docs / backup, docs / target)
+                restored.append(target)
+            elif backup is None and (docs / target).exists() and not (docs / staged).exists():
+                (docs / target).unlink()   # new in that write, and swapped in before it stopped
+                restored.append(target)
+            with contextlib.suppress(FileNotFoundError):
+                (docs / staged).unlink()
+        sync_folder(docs)   # the documents are back before the plan goes
+    except OSError as error:
+        raise Refusal("write_journal", f"putting back the documents {name} names failed ({error}); {keep}",
+                      fix="make the documents and their temporary files writable, then send the call again") from None
     journal.unlink()
     return restored
 
@@ -648,7 +695,7 @@ class Workspace:
             if not value:
                 raise Refusal("malformed_document", f"{path.name} has no path in its frontmatter",
                               fix="restore the path field by hand; see the manual")
-            real = expand(value, self.home, f"{path.name} path")
+            real = expand(value, self.home, f"{path.name} path", literal=True)
             found.append(Project(parsed[0], real, value, parsed[0].replace("_", " ")))
         return found
 
@@ -690,6 +737,8 @@ class Workspace:
                 staged.append((Path(name), doc.path))
                 with os.fdopen(handle, "wb") as out:
                     out.write(text.encode("utf-8"))
+                    out.flush()
+                    os.fsync(out.fileno())
                 # An existing document keeps its mode; a new one gets the mode the caller's umask gives a new file.
                 os.chmod(name, doc.path.stat().st_mode & 0o7777 if doc.path.exists() else new_file_mode())
         except BaseException:
@@ -712,6 +761,7 @@ class Workspace:
                     backup = Path(name)
                     copies.append(backup)
                     shutil.copy2(target, backup)
+                    sync_file(backup)
                 plan.append((temporary, target, backup))
             write_journal(self.docs, plan)
         except BaseException:
@@ -737,20 +787,23 @@ class Workspace:
                     else:
                         os.replace(backup, target)
                 except OSError:
-                    if backup is not None:
-                        kept.append(f"{backup.name} for {target.name}")
+                    kept.append(f"{backup.name} for {target.name}" if backup is not None
+                                else f"{target.name}, new in this write")
             done = {target for target, _ in swapped}
             unswapped = [backup for _, target, backup in plan if target not in done and backup is not None]
             for leftover in [temporary for temporary, _ in staged] + unswapped:
                 with contextlib.suppress(OSError):
                     leftover.unlink()
-            with contextlib.suppress(OSError):   # what was swapped is put back or named: nothing is left to undo
-                (self.docs / JOURNAL).unlink()
             if kept:
+                # The journal stays: it is the plan the next call follows to put these back.
                 raise Refusal("rollback_incomplete", "a document could not be replaced, and putting back the ones "
-                              f"already replaced failed too; their originals are kept as {', '.join(kept)}",
-                              fix="move each kept file back over its document by hand") from None
+                              f"already replaced failed too: {', '.join(kept)}; {JOURNAL} keeps the plan, and the "
+                              "next call puts them back",
+                              fix="make the documents writable, then send any call again") from None
+            with contextlib.suppress(OSError):   # everything swapped is back: nothing is left to undo
+                (self.docs / JOURNAL).unlink()
             raise
+        sync_folder(self.docs)   # the swaps are durable before the plan goes
         (self.docs / JOURNAL).unlink()
         for _, backup in swapped:
             if backup is not None:
@@ -844,6 +897,8 @@ def one_line(value: Any, field: str) -> str:
         raise Refusal("invalid_value", f"{field} must be nonempty text without surrounding spaces", field)
     if len(f"x{value}x".splitlines()) > 1:   # every separator read_doc's line split would split at
         raise Refusal("invalid_value", f"{field} must be one line", field)
+    if "\0" in value:   # no file system holds it in a path, and realpath raises on it
+        raise Refusal("invalid_value", f"{field} must not hold a NUL character", field)
     if EM_DASH in value:
         raise Refusal("invalid_value", f"{field} has an em dash, which the project's text rules forbid", field,
                       "use a comma, colon, semicolon or parentheses instead")
@@ -949,7 +1004,7 @@ def source_shape(value: Any, field: str = "source") -> str:
             or len(words) > EXCERPT_LIMIT:
         raise Refusal("invalid_value", f"{field}.words must be an exact excerpt of one line of the record, without "
                       f"surrounding spaces, of at most {EXCERPT_LIMIT} characters", f"{field}.words")
-    if not isinstance(value[place], str) or not value[place].strip() or "\n" in value[place]:
+    if not isinstance(value[place], str) or not value[place].strip() or "\n" in value[place] or "\0" in value[place]:
         what = "the session log's path" if place == "log" else "the defaults file's path"
         raise Refusal("invalid_value", f"{field}.{place} must be {what}", f"{field}.{place}")
     return "session" if place == "log" else "default"
@@ -1002,7 +1057,14 @@ def live_problems(meta: dict[str, Any], project: Path) -> list[str]:
     files = meta.get("codebase")
     if not isinstance(files, list) or not all(isinstance(item, str) for item in files):
         return []
-    return [problem for _, problem in missing_files(files, project)]
+    valid = []
+    for item in files:   # a path that fails its shape check is reported by meta_problems, never looked up
+        try:
+            codebase_shape([item])
+        except Refusal:
+            continue
+        valid.append(item)
+    return [problem for _, problem in missing_files(valid, project)]
 
 
 VALIDATORS: dict[str, Callable[[Any, str], Any]] = {
@@ -1065,8 +1127,10 @@ def opening(text: str, words: int = 6) -> str:
     return first[: runs[min(words, len(runs)) - 1].end()] if runs else ""
 
 
-def check_default(source: dict[str, Any]) -> dict[str, Any]:
-    path = expand_text(source["path"], "source.path")
+def check_default(source: dict[str, Any], by_hand: bool = False) -> dict[str, Any]:
+    """A skill default's citation, checked against the defaults file. A saved one (by_hand) holds when an update of the
+    skill moved the default: its words open exactly one line of the file, which it then cites."""
+    path = Path(source["path"]) if by_hand else expand_text(source["path"], "source.path")
     if not path.is_absolute():
         raise Refusal("invalid_value", "source.path must be an absolute path to the defaults file", "source.path")
     if not path.is_file():
@@ -1074,6 +1138,9 @@ def check_default(source: dict[str, Any]) -> dict[str, Any]:
                       "cite the skill's defaults file on disk")
     lines = path.read_text(encoding="utf-8").split("\n")
     line = source["line"]
+    if by_hand and (line > len(lines) or opening(lines[line - 1]) != source["words"]):
+        moved = [number for number, text in enumerate(lines, 1) if text.strip() and opening(text) == source["words"]]
+        line = moved[0] if len(moved) == 1 else line
     if line > len(lines) or not lines[line - 1].strip():
         raise Refusal("source_line", f"line {line} of {path.name} holds no default", "source.line",
                       "cite the line the default is written on")
@@ -1092,7 +1159,7 @@ def check_shared(source: Any, kind: str, by_hand: bool) -> dict[str, Any] | None
                           "given in a call", "source", "give the session record or the skill default it comes from")
         return json.loads(json.dumps(MANUAL_EDIT))
     if kind == "default":
-        return check_default(source)
+        return check_default(source, by_hand)
     return None
 
 
@@ -1149,7 +1216,7 @@ def excerpt_lines(path: Path, words: str, limit: int = 3) -> list[int]:
     found = []
     with path.open("rb") as handle:
         for number, raw in enumerate(handle, 1):
-            if len(probe) >= 4 and probe not in raw:
+            if len(probe) >= 4 and probe not in raw and b"\\u" not in raw:   # an escape can hide the probe's characters
                 continue
             try:
                 record = json.loads(raw)
@@ -1174,21 +1241,23 @@ def check_source(source: Any, date: str, by_hand: bool = False, copies: Path | N
     # A saved citation holds the real path, read as written; a new one may use variables and ~, expanded once.
     literal = Path(log) if by_hand and isinstance(log, str) else None
     try:
-        path = log_path(log) if literal is None or not literal.is_file() else log_path(str(literal), expand=False)
+        path = log_path(log) if literal is None else log_path(str(literal), expand=False)
     except Refusal as refusal:
         # The live log is gone: a copy kept for the lint may still hold the record.
         if refusal.error != "source_missing" or copies is None:
             raise
         path = Path(os.path.realpath(literal if literal is not None else expand_text(log, "source.log")))
-        if any(copy_holds(copy, line, words, date) for copy in log_copies(path, copies)):
+        unreadable: list[str] = []
+        if any(copy_holds(copy, line, words, date, unreadable) for copy in log_copies(path, copies)):
             return {"log": path.as_posix(), "line": line, "words": words}
-        raise
+        raise unread(refusal, unreadable)
     try:
         check_record(path, line, words, date)
-    except Refusal:
-        if not any(Path(os.path.realpath(copy)) != path and copy_holds(copy, line, words, date)
+    except Refusal as refusal:
+        unreadable = []
+        if not any(Path(os.path.realpath(copy)) != path and copy_holds(copy, line, words, date, unreadable)
                    for copy in log_copies(path, copies)):
-            raise
+            raise unread(refusal, unreadable)
     return {"log": path.as_posix(), "line": line, "words": words}
 
 
@@ -1197,21 +1266,32 @@ def log_copies(path: Path, copies: Path | None) -> list[Path]:
     session-log-copy.py starts after a Codex history format change, <stem>.format-<n><suffix>, by number."""
     if copies is None or not copies.is_dir():
         return []
-    same = sorted(found for found in copies.rglob(path.name) if found.is_file())
+    same = sorted(found for found in copies.rglob(glob.escape(path.name)) if found.is_file())   # [ ] * ? as written
     pattern = re.compile(re.escape(path.stem) + r"\.format-([2-9]|[1-9][0-9]+)" + re.escape(path.suffix))
     later = []
-    for found in copies.rglob(f"{path.stem}.format-*{path.suffix}"):
+    for found in copies.rglob(f"{glob.escape(path.stem)}.format-*{glob.escape(path.suffix)}"):
         match = pattern.fullmatch(found.name)
         if match and found.is_file():
             later.append((int(match.group(1)), str(found), found))
     return same + [found for _, _, found in sorted(later)]
 
 
-def copy_holds(copy: Path, line: int, words: str, date: str) -> bool:
+def unread(refusal: Refusal, unreadable: list[str]) -> Refusal:
+    """The refusal, naming the session log copies that could not be read, when there were any."""
+    if unreadable:
+        refusal.message += "; copies that could not be read: " + ", ".join(unreadable)
+    return refusal
+
+
+def copy_holds(copy: Path, line: int, words: str, date: str, unreadable: list[str] | None = None) -> bool:
     """Whether a session log copy holds the cited record where the source says."""
     try:
         check_record(copy, line, words, date)
     except Refusal:
+        return False
+    except OSError as error:   # one copy that cannot be read never hides a later one that holds the citation
+        if unreadable is not None:
+            unreadable.append(f"{copy.name} ({error.strerror or error})")
         return False
     return True
 
@@ -1319,6 +1399,7 @@ def record_hand_edits(workspace: Workspace) -> list[dict[str, Any]]:
             continue
         report: dict[str, Any] = {"document": workspace.relative(doc), "count": [recorded_count(doc), entry_count(doc)],
                                   "edited": [], "added": [], "malformed": []}
+        as_found = list(doc.lines)
         for index in section_items(doc, "## Entries"):
             line = doc.lines[index]
             if not is_entry(line):
@@ -1336,7 +1417,11 @@ def record_hand_edits(workspace: Workspace) -> list[dict[str, Any]]:
                 report["edited"].append(meta["id"])
             doc.lines[index] = entry_line(meta, text)
         doc.changed = True
-        if recorded is not None:
+        if full(doc.lines):   # written now, it would pass its limit: left as found, and the report says so
+            doc.lines[:] = as_found
+            doc.changed = False
+            report["not_recorded"] = "recording these edits would take the document past its line or size limit, so it is left as found; move entries out of it by hand, then send a call again"
+        if recorded is not None or "not_recorded" in report:
             found.append(report)
     if any(doc.changed for doc in workspace.cache.values()):
         workspace.write()
@@ -1620,10 +1705,41 @@ def process_alive(pid: int) -> bool:
     return True
 
 
+@contextlib.contextmanager
+def takeover(lock: Path) -> Iterator[bool]:
+    """Hold <lock>.takeover with a lock the operating system keeps for this process alone and drops when the process
+    ends, so it never goes stale. Yields whether this call holds it: only that caller may remove a stale lock."""
+    path = lock.with_name(lock.name + ".takeover")
+    try:
+        handle = os.open(path, os.O_RDWR | os.O_CREAT)
+    except OSError:
+        yield False
+        return
+    held = False
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = True
+        except OSError:
+            pass
+        yield held
+    finally:
+        if held and os.name == "nt":
+            with contextlib.suppress(OSError):
+                os.lseek(handle, 0, os.SEEK_SET)
+                msvcrt.locking(handle, msvcrt.LK_UNLCK, 1)
+        os.close(handle)
+
+
 def take_stale(lock: Path, stale: float) -> bool:
     """Remove a lock left by a call that stopped: older than `stale` seconds, and the process id it starts with no
-    longer runs. The lock is first renamed to a name of this call's own, so of two callers only one takes it; a lock
-    that changed in the meantime is put back. True when this call removed it."""
+    longer runs. Only the caller holding the takeover lock checks and removes it, in place: a live call never finds its
+    lock moved, and the name is never empty while a live call could own it. True when this call removed it."""
     try:   # the age first: reading opens the file, and on Windows an open file cannot be removed by its holder
         if time.time() - lock.stat().st_mtime <= stale:
             return False
@@ -1636,20 +1752,32 @@ def take_stale(lock: Path, stale: float) -> bool:
         holder = 0
     if process_alive(holder):
         return False
-    private = lock.with_name(f"{lock.name}.{os.getpid()}.{time.time_ns()}.stale")
-    try:
-        os.replace(lock, private)
-    except OSError:
-        return False
-    try:
-        if private.read_bytes() != seen:   # another call took the lock meanwhile: it is that call's, put it back
-            with contextlib.suppress(OSError):
-                os.link(private, lock)
+    with takeover(lock) as held:
+        if not held:   # another caller is taking it over now
+            return False
+        try:
+            # Only a takeover holder removes another call's lock, and a live call never rewrites its own, so a lock
+            # still holding what was read is the stopped call's.
+            if lock.read_bytes() != seen:
+                return False
+            lock.unlink()
+        except OSError:
             return False
         return True
-    finally:
+
+
+def write_mark(lock: Path, handle: int, mark: bytes) -> bool:
+    """Write a new lock's mark and close it; a lock whose mark could not be written is removed, so no caller waits on
+    an empty lock. True when the mark is written."""
+    try:
+        written = os.write(handle, mark) == len(mark)
+    except OSError:
+        written = False
+    os.close(handle)
+    if not written:
         with contextlib.suppress(OSError):
-            private.unlink()
+            lock.unlink()
+    return written
 
 
 @contextlib.contextmanager
@@ -1668,9 +1796,9 @@ def locked(docs: Path) -> Iterator[None]:
                 raise Refusal("busy", f"another call is writing these {LABEL} documents", fix="send the call again") from None
             time.sleep(0.1)
     mark = f"{os.getpid()} {time.time_ns()}".encode()   # this call's own, so it never removes another call's lock
+    if not write_mark(lock, handle, mark):
+        raise Refusal("busy", f"the lock {lock.name} could not be written, and was removed", fix="send the call again")
     try:
-        os.write(handle, mark)
-        os.close(handle)
         yield
     finally:
         with contextlib.suppress(OSError):
@@ -1855,6 +1983,21 @@ def self_test(work: Path) -> int:
             # The document kind is never a project noun: a name made with it could not be read back.
             refused(call(action="create", path=str(ledger), nouns=[KIND]), "invalid_value")
             checks.assertTrue(call(action="create", path=str(ledger), nouns=["Ledger"])["ok"])
+            # A project reached through a link is saved by its real folder's name, read back as written: a $ in it is
+            # no variable, and later calls, which read every project's path, still work.
+            dollar_real = base / "real$nosuchvariable"
+            dollar_real.mkdir()
+            (dollar_real / "a.py").write_text("A = 1\n", encoding="utf-8")
+            dollar_link = base / "dollar-link"
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(dollar_real), str(dollar_link))
+            else:
+                dollar_link.symlink_to(dollar_real, target_is_directory=True)
+            dollar_reply = call(action="create", path=str(dollar_link))
+            checks.assertTrue(dollar_reply["ok"], dollar_reply)
+            checks.assertTrue(dollar_reply["path"].endswith("real$nosuchvariable"), dollar_reply)
+            refused(call(action="create", path=str(ledger), nouns=["Ledger"]), "exists")
             results.append("create, project roots and names")
 
             first = entry(str(inventory / "scripts" / "deep"), 10, "store", ["keys"], ["src/store.py", "tests/test_store.py"])
@@ -1891,6 +2034,7 @@ def self_test(work: Path) -> int:
                                   ({"codebase": ["src/store.py", "src/store.py"]}, "invalid_value"),
                                   ({"codebase": ["src/missing.py"]}, "codebase_missing"),
                                   ({"codebase": ["src"]}, "codebase_missing"),
+                                  ({"codebase": ["src/nul\u0000.py"]}, "invalid_value"),
                                   ({"source": {**bad["source"], "words": "E43"}}, "source_words"),
                                   ({"source": {**bad["source"], "words": "x" * (EXCERPT_LIMIT + 1)}}, "invalid_value"),
                                   ({"source": {**bad["source"], "words": " error E42"}}, "invalid_value"),
@@ -1905,6 +2049,9 @@ def self_test(work: Path) -> int:
             moved = run({**bad, "source": {**bad["source"], "line": 7}}, home, docs)
             refused(moved, "source_words")
             checks.assertTrue(moved["fix"].startswith("the excerpt is at line 2;"), moved)
+            # A hand-edited related path with a NUL is skipped by the live check, which still reports the others.
+            checks.assertEqual(live_problems({"codebase": ["src/nul\u0000.py", "src/gone.py"]}, base),
+                               ["src/gone.py is not a file in the project folder"])
             missing = dict(bad)
             del missing["codebase"]
             refused(run(missing, home, docs), "missing_field")
@@ -2017,11 +2164,60 @@ def self_test(work: Path) -> int:
                 checks.assertIn(kept[0].name, refusal.message)
                 checks.assertEqual(kept[0].read_bytes(), before[swaps[0].name])
                 checks.assertEqual(swaps[0].read_bytes().decode("utf-8")[-1:], "\n")   # whole, ending as written
-                real_replace(kept[0], swaps[0])
+                checks.assertTrue((docs / JOURNAL).is_file())   # the plan stays for the next call
             finally:
                 os.replace = real_replace
+            checks.assertEqual(recover(docs), [swaps[0].name])
+            checks.assertEqual({name: (docs / name).read_bytes() for name in names}, before)
             checks.assertEqual(sorted(path.name for path in docs.glob(".[wb]*.tmp")), [])
+            checks.assertFalse((docs / JOURNAL).exists())
             results.append("a failed restore keeps the original whole and names it")
+            # A new document that cannot be removed again keeps the plan too, and the next call removes it.
+            fresh_name = f"{KIND}_journaltest.md"
+            checks.assertIsNotNone(parse_name(fresh_name))
+            failing = Workspace(home, docs)
+            failing.new_doc(fresh_name, (docs / names[0]).read_text(encoding="utf-8").splitlines())   # swapped first
+            failing.doc(names[0]).changed = True
+            swaps.clear()
+            real_unlink = Path.unlink
+
+            def fresh_stays(path, *args, **kwargs):
+                if path.name == fresh_name:
+                    raise OSError("the file is in use")
+                return real_unlink(path, *args, **kwargs)
+            os.replace, Path.unlink = everything_fails_after_one, fresh_stays
+            try:
+                failing.write()
+                checks.fail("a failed swap was reported as written")
+            except Refusal as refusal:
+                checks.assertEqual(refusal.error, "rollback_incomplete")
+                checks.assertIn(fresh_name, refusal.message)
+                checks.assertTrue((docs / JOURNAL).is_file() and (docs / fresh_name).is_file())
+            finally:
+                os.replace, Path.unlink = real_replace, real_unlink
+            checks.assertEqual(recover(docs), [fresh_name])
+            checks.assertFalse((docs / fresh_name).exists() or (docs / JOURNAL).exists())
+            checks.assertEqual({name: (docs / name).read_bytes() for name in names}, before)
+            results.append("a new document that cannot be removed again is removed by the next call")
+            # A journal that cannot be read is kept and refused; one cut short before any swap is removed; another
+            # kind's plan in the former shared journal is left for its own script.
+            (docs / JOURNAL).write_bytes(b"\xff\xfe not UTF-8")
+            try:
+                recover(docs)
+                checks.fail("an unreadable journal was passed over")
+            except Refusal as refusal:
+                checks.assertEqual(refusal.error, "write_journal")
+            checks.assertTrue((docs / JOURNAL).is_file())
+            (docs / JOURNAL).write_text('{"documents": [{"tar', encoding="utf-8")
+            checks.assertEqual(recover(docs), [])
+            checks.assertFalse((docs / JOURNAL).exists())
+            foreign_doc = "OTHERKIND_x.md" if parse_name("OTHERKIND_x.md") is None else "zz_OTHER_x.md"
+            (docs / OLD_JOURNAL).write_text(json.dumps({"documents": [
+                {"target": foreign_doc, "staged": ".wother.tmp", "backup": None}]}), encoding="utf-8")
+            checks.assertEqual(recover(docs), [])
+            checks.assertTrue((docs / OLD_JOURNAL).is_file())
+            (docs / OLD_JOURNAL).unlink()
+            results.append("a journal is kept when unreadable, removed when cut short, and left to its own script")
             # A write stopped between two swaps, as a killed process stops, is undone by the next call.
             import subprocess
             stopper = (
@@ -2094,6 +2290,31 @@ def self_test(work: Path) -> int:
                 LOCK_WAIT = saved_wait
             checks.assertEqual(held.read_bytes(), f"{os.getpid()} running".encode())
             (docs / f".{LABEL}.lock").unlink()
+            # A stale lock is removed only by the caller holding the takeover, in place; while another holds it, the
+            # lock stays exactly as it is.
+            import subprocess
+            ended = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True,
+                                   text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            held.write_bytes(f"{ended.stdout.strip()} stopped".encode())
+            os.utime(held, (time.time() - LOCK_STALE - 5,) * 2)
+            with takeover(held) as guard:
+                during = take_stale(held, LOCK_STALE)
+                checks.assertTrue(guard)
+                checks.assertFalse(during)
+                checks.assertEqual(held.read_bytes(), f"{ended.stdout.strip()} stopped".encode())
+            checks.assertTrue(take_stale(held, LOCK_STALE))
+            checks.assertFalse(held.exists())
+            # A lock whose mark cannot be written is removed, and the call is refused.
+            real_write = os.write
+            os.write = lambda handle, data: (_ for _ in ()).throw(OSError("the disk is full"))
+            try:
+                with checks.assertRaises(Refusal):
+                    with locked(docs):
+                        pass
+            finally:
+                os.write = real_write
+            checks.assertFalse(held.exists())
+            results.append("a stale lock taken only under the takeover, and an unwritten lock removed")
             # The path saved for a log is its real one, so a .jsonl name leading to another file is refused.
             real_realpath = os.path.realpath
             os.path.realpath = lambda value, *args, **kwargs: str(Path(str(value)).with_suffix(".txt"))
@@ -2231,6 +2452,24 @@ def self_test(work: Path) -> int:
 
             rewrite(" --> An entry to edit by hand.", " --> An entry edited by hand.")
             checks.assertEqual(codes(), ["edited", "edited"])
+            # Recording the edit would pass the size limit: the document is left as found and the report says so; a
+            # finished document of exactly the limit is written.
+            as_found = hand_doc.read_bytes()
+            touch()
+            finished = sum(len(line) + 1 for line in read_doc(hand_doc).lines)
+            hand_doc.write_bytes(as_found)
+            saved_chars = globals()["MAX_CHARS"]
+            try:
+                globals()["MAX_CHARS"] = finished - 1
+                over = touch()["hand_edits"][0]
+                checks.assertEqual((over["edited"], hand_doc.read_bytes()), ([hand["id"]], as_found))
+                checks.assertIn("past its line or size limit", over["not_recorded"])
+                globals()["MAX_CHARS"] = finished
+                checks.assertNotIn("not_recorded", touch()["hand_edits"][0])
+                checks.assertNotEqual(hand_doc.read_bytes(), as_found)
+            finally:
+                globals()["MAX_CHARS"] = saved_chars
+            hand_doc.write_bytes(as_found)
             noted = touch()
             refused(noted, "missing_field")
             checks.assertEqual(noted["hand_edits"], [{"document": hand["document"], "count": [held, held],
@@ -2290,6 +2529,21 @@ def self_test(work: Path) -> int:
             refused(run({**bad, "source": {"manual edit": {"time stamp": "2026-11-28T12:00:00Z"}}, "text": "A manual entry."},
                         home, docs), "invalid_value")
             checks.assertEqual(check_source(MANUAL_EDIT, day, by_hand=True), MANUAL_EDIT)
+            # An update of the skill that moves a cited default keeps a saved citation, whose words open one line.
+            default_lines = defaults.read_text(encoding="utf-8").split("\n")
+            moved_defaults = base / "moved-defaults.md"
+            moved_defaults.write_text("\n".join(default_lines[:default["line"] - 1] + ["- A rule added above."]
+                                                + default_lines[default["line"] - 1:]), encoding="utf-8", newline="\n")
+            moved_cite = {**default, "path": Path(os.path.realpath(moved_defaults)).as_posix()}
+            checks.assertEqual(check_source(moved_cite, day, by_hand=True)["line"], default["line"] + 1)
+            with checks.assertRaises(Refusal) as caught:
+                check_source(moved_cite, day)   # a new call names the line
+            checks.assertEqual(caught.exception.error, "source_words")
+            with moved_defaults.open("a", encoding="utf-8", newline="\n") as handle:
+                handle.write("\n" + default_lines[default["line"] - 1] + "\n")
+            with checks.assertRaises(Refusal) as caught:
+                check_source(moved_cite, day, by_hand=True)   # words that open two lines name no one default
+            checks.assertEqual(caught.exception.error, "source_words")
             moved = base / "moved.jsonl"
             cited = {"log": moved.as_posix(), "line": 2, "words": "error E42 in store.py"}
             copies = base / "log_copies"
@@ -2323,6 +2577,41 @@ def self_test(work: Path) -> int:
             dollar = base / "run$nosuchvariable.jsonl"
             dollar.write_bytes(log.read_bytes())
             checks.assertEqual(check_source({**cited, "log": dollar.as_posix()}, day, by_hand=True)["line"], 2)
+            # It is read as written once the live log is gone too, so its copy is found.
+            (copies / "claude" / dollar.name).write_bytes(dollar.read_bytes())
+            dollar.unlink()
+            checks.assertEqual(check_source({**cited, "log": dollar.as_posix()}, day, by_hand=True, copies=copies)["line"], 2)
+            # A log name with brackets finds its copies: the name is matched as written, not as a pattern.
+            bracket_copies = base / "bracket_copies"
+            (bracket_copies / "claude").mkdir(parents=True)
+            for name in ("run[1].jsonl", "run[1].format-2.jsonl", "run1.jsonl"):
+                (bracket_copies / "claude" / name).write_bytes(log.read_bytes())
+            checks.assertEqual([found.name for found in log_copies(base / "run[1].jsonl", bracket_copies)],
+                               ["run[1].jsonl", "run[1].format-2.jsonl"])
+            # A copy that cannot be read is skipped for a later one that holds the record, and named when none does.
+            unreadable_copy, real_record_at = copies / "claude" / dollar.name, record_at
+
+            def failing_record_at(path: Path, line: int) -> dict[str, Any] | None:
+                if Path(path) == unreadable_copy:
+                    raise PermissionError(13, "Permission denied")
+                return real_record_at(path, line)
+            globals()["record_at"] = failing_record_at
+            try:
+                later_copy = copies / "claude" / f"{dollar.stem}.format-2.jsonl"
+                later_copy.write_bytes(unreadable_copy.read_bytes())
+                checks.assertEqual(check_source({**cited, "log": dollar.as_posix()}, day, by_hand=True, copies=copies)["line"], 2)
+                later_copy.unlink()
+                with checks.assertRaises(Refusal) as caught:
+                    check_source({**cited, "log": dollar.as_posix()}, day, by_hand=True, copies=copies)
+                checks.assertIn(f"copies that could not be read: {dollar.name} (Permission denied)", caught.exception.message)
+            finally:
+                globals()["record_at"] = real_record_at
+            # A moved record whose serializer escaped the excerpt's letters is still found by the relocation search.
+            lines = log.read_bytes().split(b"\n")
+            checks.assertIn(b"error E42", lines[1])
+            escaped = base / "escaped.jsonl"
+            escaped.write_bytes(b"\n".join([lines[0], inserted, lines[1].replace(b"error E42", b"\\u0065rror E42"), *lines[2:]]))
+            checks.assertEqual(excerpt_lines(escaped, cited["words"]), [3])
             # Line separators in metadata are escaped, so an entry stays on one line; a count int() refuses is no count.
             one = entry_line({"id": "0" * 12, "words": "first\u2028second\u2029third\x85fourth"}, "A prose line.")
             checks.assertEqual(len(one.splitlines()), 1)

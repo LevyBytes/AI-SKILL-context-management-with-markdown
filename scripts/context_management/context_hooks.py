@@ -92,6 +92,7 @@ CODEX_CALL_LIMIT = 1000
 TOO_LONG_NAMED = 4       # entries too long for the call named in one closing line; the rest wait for a later call
 TOO_LONG_ROOM = 120      # room kept for that line: four ids of 12 characters and its words
 MIN_ROOM = 400          # characters a delivery or reminder needs left in the call's block to be sent with it
+FRESHNESS_NAME = 120      # characters of a name the freshness line shows; the command it names lists it whole
 DELIVERED_KEPT = 500     # entry ids a session's state keeps as sent
 # The records sent with a file: Document Type, the label each line starts with, and the statuses that are sent.
 DELIVERED_RECORDS = {"debrief": ("debrief", {"current"}), "gotcha": ("gotcha", {"open", "solved", "deferred"}),
@@ -119,6 +120,14 @@ def short_time(text):
 
 def digest(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def resolved_key(path):
+    """A path's resolved form for comparison, or None when it cannot be resolved, as with a NUL in a hand edit."""
+    try:
+        return os.path.normcase(os.path.realpath(path))
+    except (OSError, ValueError):
+        return None
 
 
 class Hooks:
@@ -406,15 +415,20 @@ class Hooks:
         script = Path(freshness.__file__).resolve()
         with contextlib.suppress(ValueError):
             script = script.relative_to(self.root.resolve())
+        def clip(text):
+            text = str(text)
+            return text if len(text) <= FRESHNESS_NAME else text[:FRESHNESS_NAME - 3] + "..."
+
         parts = []
         if stale:
             first = stale[0]
             parts.append(f"{len(stale)} name{'s' if len(stale) > 1 else ''} in the instruction files no longer "
-                         f"exist{'s' if len(stale) == 1 else ''}, the first {first['name']} at "
-                         f"{first['file']}:{first['line']}")
+                         f"exist{'s' if len(stale) == 1 else ''}, the first {clip(first['name'])} at "
+                         f"{clip(first['file'])}:{first['line']}")
         if copies:
-            names = sorted({item["name"] for item in copies})
-            parts.append(f"the expanded {', '.join(names)} rules {'are' if len(names) > 1 else 'is'} out of date "
+            names = sorted({str(item["name"]) for item in copies})
+            shown = [clip(name) for name in names[:3]] + ([f"{len(names) - 3} more"] if len(names) > 3 else [])
+            parts.append(f"the expanded {', '.join(shown)} rules {'are' if len(names) > 1 else 'is'} out of date "
                          "with the source")
         return (f"Freshness: {'; '.join(parts)}. Fix or remove each name and refresh each expanded copy; "
                 f"{script.as_posix()} --project-root . lists them.")
@@ -506,7 +520,14 @@ class Hooks:
                         "these two blocks. Before acting, read the safety rules in context/UNIVERSAL.md and the topic "
                         "documents it routes.")
             blocks[1] = (blocks[1] or "\n".join(heads[1])) + "\n" + note
-        return blocks, rules
+        return blocks, safety + [(rid, text) for rid, text in rules if rid not in sent_first]
+
+    def received_rules(self):
+        """The universal rules a session receives, and is told about when they change: the safety rules whatever their
+        tags, then the other rules tagged runtime, each once."""
+        safety = self.universal_rules(safety=True)
+        first = {rid for rid, _ in safety}
+        return safety + [(rid, text) for rid, text in self.universal_rules() if rid not in first]
 
     def prompt_line(self, items, notices):
         mine = self.mine(items)
@@ -656,7 +677,7 @@ class Hooks:
         def change(state):
             if not prompt.lstrip().startswith(MARKER):
                 state["last_prompt_at"] = stamp()
-            for kind, rules in (("owner", self.owner_rules()), ("universal", self.universal_rules())):
+            for kind, rules in (("owner", self.owner_rules()), ("universal", self.received_rules())):
                 notes, current = self.changes(state, kind, rules)
                 notices.extend(notes)
                 state.setdefault("seen", {})[kind] = current
@@ -786,7 +807,8 @@ class Hooks:
             gate = state.get("gate") or {}
 
             def hold():
-                state["gate"] = {"fired_at": stamp(), "held": [call], "claims": claims, "message": message}
+                # Each refused call with the message it came in: a copy in that same message is not a return.
+                state["gate"] = {"fired_at": stamp(), "held": [call], "claims": claims, "messages": {call: message}}
                 firings.append({"at": stamp(), "tool": tool, "call": call, "chars": len(text), "batch": 1})
                 del firings[:-SENT_KEPT]
                 state["calls"] = 0
@@ -802,7 +824,7 @@ class Hooks:
             elif gate.get("held") is not None and not read and last:
                 fired = task_list.when(gate.get("fired_at"))
                 after = round((now() - fired).total_seconds(), 1) if fired else None
-                if call in gate["held"] and message is not None and message == gate.get("message"):
+                if call in gate["held"] and message is not None and message == (gate.get("messages") or {}).get(call):
                     # A copy of a held call in the same message: the model has not seen the refusal yet.
                     last["batch"] = last.get("batch", 1) + 1
                     last.setdefault("also_held", []).append({"tool": tool, "after_s": after, "copy": True})
@@ -822,6 +844,7 @@ class Hooks:
                                              "read": False})
                 elif len(gate["held"]) <= GATE_ALSO_HELD:
                     gate["held"].append(call)
+                    gate.setdefault("messages", {})[call] = message
                     last["batch"] = last.get("batch", 1) + 1
                     last.setdefault("also_held", []).append({"tool": tool, "after_s": after})
                     box["reason"] = (f"{MARKER} Held once, not forbidden: another call was just refused with this "
@@ -904,7 +927,13 @@ class Hooks:
         targets = {os.path.normcase(str(path)): path for path in self.edited_paths()}
         if not targets:
             return None
-        sent = set(self.read_state().get("delivered") or [])
+        resolved = {resolved_key(path) for path in targets.values()} - {None}   # a link and its target are one file
+        state_now = self.read_state()
+        sent = set(state_now.get("delivered") or [])
+        # The hash last seen of each file of a debrief entry, by entry revision and file: a change back to a hash
+        # reported before is a new change when a read at another hash came between.
+        observed = dict(state_now.get("observed") or {})
+        seen = {}
         names = ", ".join(self.label(path) for path in targets.values())
         if self.call_size(names) > 200:   # bytes for Codex, whose limit counts them
             names = f"{len(targets)} files in this call"
@@ -919,24 +948,31 @@ class Hooks:
         for label, meta, text in self.coded_entries():
             base = self.root / str(meta.get("path") or ".")
             hits = [(index, item) for index, item in enumerate(meta["codebase"])
-                    if isinstance(item, str) and os.path.normcase(os.path.normpath(base / item)) in targets]
+                    if isinstance(item, str) and (os.path.normcase(os.path.normpath(base / item)) in targets
+                                                  or resolved_key(base / item) in resolved)]
             if not hits:
                 continue
             changed = []
             hashes = meta.get("hashes")
+            # the entry's revision, so a correction that keeps its id is sent again, and each changed file by its own
+            # path and new hash, so a change to another file is never taken as sent
+            revision = hashlib.sha256((json.dumps(meta, sort_keys=True) + text).encode("utf-8")).hexdigest()[:12]
+            looked = {}
             if label == "debrief" and isinstance(hashes, list):
                 for index, item in hits:
                     real = base / item
                     with contextlib.suppress(OSError):
                         now = hashlib.sha256(real.read_bytes()).hexdigest()[:16] if real.is_file() else None
+                        if now:
+                            looked[f"{meta['id']}#{revision}!{os.path.normcase(os.path.normpath(real))}"] = now
                         if now and index < len(hashes) and now != hashes[index]:
                             changed.append((item, now))
-            # the entry's revision, so a correction that keeps its id is sent again, and each changed file by its own
-            # path and new hash, so a change to another file is never taken as sent
-            revision = hashlib.sha256((json.dumps(meta, sort_keys=True) + text).encode("utf-8")).hexdigest()[:12]
             key = f"{meta['id']}#{revision}" + "".join(f"!{os.path.normcase(os.path.normpath(base / item))}@{digest}"
                                          for item, digest in changed)
-            if key in sent or key in ids:
+            again = any(observed.get(f"{meta['id']}#{revision}!{os.path.normcase(os.path.normpath(base / item))}")
+                        not in (None, digest) for item, digest in changed)
+            if (key in sent and not again) or key in ids:
+                seen.update(looked)
                 continue
             detail = meta.get("kind") if label == "debrief" else meta.get("status")
             note = "".join(f" {item} has changed since this was recorded; check it against the code."
@@ -951,18 +987,25 @@ class Hooks:
                 break
             lines.append(line)
             ids.append(key)
+            seen.update(looked)
             size += self.call_size(line) + 1
         if too_long:
             lines.append(f"- {', '.join(too_long)}: too long to send here; read them in the context documents.")
-        if not lines:
+        if not lines and all(observed.get(name) == digest for name, digest in seen.items()):
             return None
 
         def change(state):
             delivered = state.setdefault("delivered", [])
             delivered += ids
             del delivered[:-DELIVERED_KEPT]
+            kept = state.setdefault("observed", {})
+            for name, digest in seen.items():
+                kept.pop(name, None)   # the newest last, so the oldest go first
+                kept[name] = digest
+            for name in list(kept)[:-DELIVERED_KEPT]:
+                del kept[name]
         self.update_state(change)
-        return "\n".join([header] + lines)
+        return "\n".join([header] + lines) if lines else None
 
     def pre_tool(self):
         """The gate first, then the guards, then the debrief delivery and the reminder. The gate, the delivery and the
@@ -1137,8 +1180,8 @@ def run_hook(root: Path, harness: str, part, raw: str):
         if output:
             result = "block" if output.get("decision") == "block" else (
                 "deny" if (output.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny" else "sent")
-        if failed:   # the gate, the delivery or the reminder failed and the call was let through
-            result += ", let through after " + failed
+        if failed:   # the gate, the delivery or the reminder failed; a guard may still have denied the call
+            result += (", step failed: " if result in ("deny", "block") else ", let through after ") + failed
     except Exception as error:  # a hook never takes the session down; the failure is logged and, where useful, said
         result = f"error: {type(error).__name__}: {error}"
         event = data.get("hook_event_name") if isinstance(data, dict) else None
@@ -1229,6 +1272,12 @@ def self_test(work: Path) -> int:
     out, _ = hook("claude", "SessionStart", "A", "state", source="startup")
     expect("start_block_freshness_line", "Freshness: 2 names in the instruction files no longer exist, the first "
            "docs/gone.md at CLAUDE.md:1." in ctx(out) and "freshness.py --project-root ." in ctx(out), ctx(out)[-500:])
+    # A stale name longer than the whole block is cut; the count, its place and the command stay.
+    (root / "CLAUDE.md").write_text("- Read `docs/" + "x" * 9001 + ".md`.\n", encoding="utf-8")
+    out, _ = hook("claude", "SessionStart", "A", "state", source="startup")
+    expect("start_block_freshness_line_bounded", len(ctx(out)) <= BUDGET and "Freshness: 1 name in the instruction "
+           "files no longer exists, the first docs/" in ctx(out) and "... at CLAUDE.md:1." in ctx(out)
+           and "freshness.py --project-root . lists them." in ctx(out), [len(ctx(out)), ctx(out)[-400:]])
     (root / "CLAUDE.md").write_text(
         '## Repository Rules\n\n<!-- agents-file begin {"name": "docs", "source": "docs/a.md", "sha256": "0", '
         '"copy_sha256": "0", "expanded": "2026-01-01", "route": "- docs rules (`docs/a.md`): Open when x."} -->\n'
@@ -1511,6 +1560,24 @@ def self_test(work: Path) -> int:
     back = gated("t3")
     expect("gate_copy_in_the_same_message_held_again", first and "Held once after a compaction" in first and copy
            and "in this message was just refused" in copy and back is None, [first and first[:60], copy, back])
+    # A different call refused while the hold is open keeps its own message: its copy there is held too.
+    arm()
+    said("m6", "t7")
+    opened = gated("t7")
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"type": "assistant", "message": {"id": "m7", "content": [
+            {"type": "tool_use", "id": t, "name": "Bash", "input": {"command": "z"}} for t in ("t8", "t9")]}}) + "\n")
+
+    def gated_z(use):
+        out = Hooks(over, "claude", {"session_id": "O", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                     "tool_input": {"command": "z"}, "tool_use_id": use,
+                                     "transcript_path": str(transcript)}).gate()
+        return ((out or {}).get("hookSpecificOutput") or {}).get("permissionDecisionReason")
+
+    sibling, sibling_copy = gated_z("t8"), gated_z("t9")
+    expect("gate_every_refused_call_keeps_its_message", opened and sibling and sibling_copy
+           and "in this message was just refused" in sibling_copy, [bool(opened), sibling and sibling[:50],
+                                                                   sibling_copy and sibling_copy[:50]])
     arm()
     said("m3", "t4")
     before = gated("t4")
@@ -1540,6 +1607,14 @@ def self_test(work: Path) -> int:
     last_run = json.loads((over / "work" / "hooks" / "runs.log").read_text(encoding="utf-8").splitlines()[-1])
     expect("gate_failure_lets_the_call_through", decision is None and "let through after gate: ZeroDivisionError"
            in last_run["result"], last_run)
+    # A call a guard denies while the gate fails is logged as denied, with the failed step, never as let through.
+    Hooks.gate_text = lambda self, mine, items=None: 1 // 0
+    decision, _, _ = tool(over, "O", "Edit", file_path=str(over / "context" / task_list.LIST_FILE))
+    Hooks.gate_text = real_text
+    last_run = json.loads((over / "work" / "hooks" / "runs.log").read_text(encoding="utf-8").splitlines()[-1])
+    expect("gate_failure_on_a_denied_call_logged_as_denied", decision == "deny"
+           and last_run["result"].startswith("deny, step failed: gate: ZeroDivisionError")
+           and "let through" not in last_run["result"], last_run)
     decision, reason, _ = tool(over, "O", "Bash", command="ls")
     expect("gate_still_armed_after_its_failure", decision == "deny" and "Held once" in reason)
     # The reminder: after REMIND_CALLS calls with no delivery, the constraints go with the next call, once.
@@ -1652,6 +1727,18 @@ def self_test(work: Path) -> int:
     expect("prompt_sends_safety_rules_first", in_order(ctx(out), f"{MARKER} {SAFETY_HEADING}",
            "- 5afe5afe0001: Ask before any install.", "- 5afe5afe0002: Explain the risk first.", f"[{t1}] Task one"),
            ctx(out))
+    # A safety rule not tagged runtime is announced when it is withdrawn, and again when it comes back.
+    safety_doc = root / "context" / "UNIVERSAL_safety.md"
+    kept_safety = safety_doc.read_text(encoding="utf-8")
+    safety_doc.write_text("\n".join(line for line in kept_safety.split("\n") if "5afe5afe0001" not in line),
+                          encoding="utf-8")
+    out, _ = hook("claude", "UserPromptSubmit", "A", prompt="go on")
+    withdrawn = ctx(out)
+    safety_doc.write_text(kept_safety, encoding="utf-8")
+    out, _ = hook("claude", "UserPromptSubmit", "A", prompt="go on")
+    expect("prompt_announces_safety_rule_withdrawn", "The universal rule 5afe5afe0001 was withdrawn." in withdrawn
+           and "New universal rule 5afe5afe0001: Ask before any install." in ctx(out)
+           and "5afe5afe0002" not in withdrawn.split(SAFETY_HEADING, 1)[0], [withdrawn, ctx(out)])
     out, _ = hook("codex", "UserPromptSubmit", "B", prompt="go on")
     expect("other_session_sees_its_own_task", f"[{t2}] Task two" in ctx(out), ctx(out))
     out, _ = hook("codex", "SessionStart", "B", "state", source="compact")
@@ -1782,6 +1869,44 @@ def self_test(work: Path) -> int:
     out, _ = hook("claude", "PreToolUse", "D4", tool_name="Read", tool_input={"file_path": str(pair_b)})
     expect("delivery_keyed_by_file_and_hash", "src/pair_a.py has changed since" in first_change
            and "src/pair_b.py has changed since" in ctx(out), [first_change, ctx(out)])
+    # An entry naming a link inside the project reaches a call on its target, and one naming the target a call on the link.
+    kept_debrief = (root / "context" / "DEBRIEF.md").read_bytes()
+    alias = root / "alias"
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(root / "src"), str(alias))
+    else:
+        alias.symlink_to(root / "src", target_is_directory=True)
+    record("DEBRIEF.md", "debrief", [
+        ({"id": "de0000000005", "path": ".", "kind": "root-cause", "status": "current", "date": "2026-12-12",
+          "codebase": ["alias/pair_a.py"]}, "Named through the link."),
+        ({"id": "de0000000006", "path": ".", "kind": "root-cause", "status": "current", "date": "2026-12-12",
+          "codebase": ["src/pair_b.py"]}, "Named at the target.")])
+    out, _ = hook("claude", "PreToolUse", "D5", tool_name="Read", tool_input={"file_path": str(pair_a)})
+    through_link = ctx(out)
+    out, _ = hook("claude", "PreToolUse", "D5", tool_name="Read", tool_input={"file_path": str(alias / "pair_b.py")})
+    expect("delivery_matches_resolved_paths", "de0000000005" in through_link and "de0000000006" in ctx(out),
+           [through_link, ctx(out)])
+    if os.name == "nt":
+        os.rmdir(alias)
+    else:
+        alias.unlink()
+    (root / "context" / "DEBRIEF.md").write_bytes(kept_debrief)
+    # A file that changes back to a hash reported before, after a read at the recorded hash, is reported again.
+    kept_pair = pair_a.read_bytes()
+    pair_a.write_bytes(b"A = 1\n")
+    record("DEBRIEF.md", "debrief", [
+        ({"id": "de0000000007", "path": ".", "kind": "root-cause", "status": "current", "date": "2026-12-12",
+          "codebase": ["src/pair_a.py"], "hashes": [hashlib.sha256(b"A = 1\n").hexdigest()[:16]]}, "Seen at each hash.")])
+    seen_reads = []
+    for content in (b"A = 1\n", b"X = 1\n", b"A = 1\n", b"X = 1\n", b"X = 1\n"):
+        pair_a.write_bytes(content)
+        out, _ = hook("claude", "PreToolUse", "D7", tool_name="Read", tool_input={"file_path": str(pair_a)})
+        seen_reads.append(("de0000000007" in ctx(out), "has changed" in ctx(out)))
+    expect("delivery_reports_a_change_back_again", seen_reads == [(True, False), (True, True), (False, False),
+                                                                  (True, True), (False, False)], seen_reads)
+    pair_a.write_bytes(kept_pair)
+    (root / "context" / "DEBRIEF.md").write_bytes(kept_debrief)
     out, _ = hook("codex", "PreToolUse", "E", tool_name="apply_patch",
                   tool_input={"command": "*** Begin Patch\n*** Update File: src/other.py\n@@\n-x\n+y\n*** End Patch\n"})
     expect("delivery_on_codex_patch", "blocker b0000000000c (open" in ctx(out), ctx(out))

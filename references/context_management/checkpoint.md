@@ -41,7 +41,7 @@ python context/scripts/checkpoint.py --schema
 | `resolve` | The entry `id` leaves the checkpoint, with a `reason` | No entry has that id |
 | `show`, `check` | Nothing. `check` fails on a hand edit, a file over its budget, or two entries where one is allowed. | |
 
-`add`, `supersede` and `resolve` name the caller with `harness` and `session`, as `tasks.py` calls do; `session` may be null in the harness's own shell. When a task in progress names the file as its checkpoint, only the session holding that task may change it, and any other session's call is refused with `not_claimed`. Any session may send `show` and `check`. A name that reaches the same file, through a link or a second hard link, counts as the same checkpoint each time a task starts or unblocks, a call writes, or the hooks send it; the hooks send a checkpoint that two sessions' tasks reach to neither, and say which task shares it.
+`add`, `supersede` and `resolve` name the caller with `harness` and `session`, as `tasks.py` calls do; `session` may be null in the harness's own shell. When a task in progress names the file as its checkpoint, only the session holding that task may change it, and any other session's call is refused with `not_claimed`. Any session may send `show` and `check`. A name that reaches the same file, through a link or a second hard link, counts as the same checkpoint each time a task starts or unblocks, a call writes, or the hooks send it; a write through such a name is refused with the task's own path to use, since it would replace only that name; the hooks send a checkpoint that two sessions' tasks reach to neither, and say which task shares it.
 
 ```json
 {"action": "create", "file": "work/202601010900_changelog/checkpoint.md"}
@@ -53,7 +53,7 @@ python context/scripts/checkpoint.py --schema
 
 ## The budget and the archive
 
-Nothing is deleted. An entry that leaves the checkpoint goes, word for word, to `<name>_archive.md` beside it, with its kind, the time it left and why: superseded by another entry, resolved with a reason, or moved to make room. The archive only grows, and the hooks never send it.
+Nothing is deleted. An entry that leaves the checkpoint goes, word for word, to `<name>_archive.md` beside it, with its kind, the time it left and why: superseded by another entry, resolved with a reason, or moved to make room. The archive is written whole beside itself and then swapped in, so a failed write never leaves part of a row; it keeps every entry that left, and a move retried after a failed checkpoint write replaces its own earlier row, so the archive names only the move that took effect. The hooks never send it.
 
 When an add would take the file past its budget, the oldest entries that record what was seen move to the archive until it fits, and the reply lists their ids in `archived_for_room`. Steering entries are never moved to make room. When they alone fill the file the add is refused: supersede one with shorter text, or resolve one that no longer applies.
 

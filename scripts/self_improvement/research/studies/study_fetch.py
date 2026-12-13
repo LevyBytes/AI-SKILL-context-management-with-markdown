@@ -1227,7 +1227,7 @@ def _unique(items: list) -> list:
 def unrequested(url: str) -> str:
     """Why the script never requests an address, or "": a paywalled publisher's page, such as ScienceDirect's, or a page
     of a site that shows scripts a security check, ResearchGate's, whose copy is downloaded in a browser."""
-    host = (urllib.parse.urlsplit(url or "").hostname or "").lower()
+    host = (urllib.parse.urlsplit(url or "").hostname or "").lower().rstrip(".")   # www.example.org. is the same host
     for sites, note in ((PAYWALLED_SITES, PAYWALLED_NOTE), (BROWSER_SITES, BROWSER_NOTE)):
         if any(host == site or host.endswith("." + site) for site in sites):
             return note
@@ -2344,7 +2344,9 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
         final = dict(renames).get(name, name)   # under the name the file ends with; its bytes are read where it is now
         held = files.get(final) or {"name": final, "sha256": sha256_bytes((current_dir / name).read_bytes()),
                                     "source": "", "saved": today}
-        if not held["source"].startswith("downloaded from "):
+        recorded = {part[len("downloaded from "):] for part in held["source"].split(", ")
+                    if part.startswith("downloaded from ")}
+        if downloaded_from not in recorded:   # each address once; the earlier ones stay
             files[final] = dict(held, source="downloaded from {0}".format(downloaded_from)
                                + (", " + held["source"] if held["source"] else ""))
     kept = {n for n, _, _ in writes + copies} | {new for _, new in renames}
@@ -3555,6 +3557,9 @@ def run_self_test(work: Path) -> int:
                 and unrequested("https://researchgate.net/publication/2") == BROWSER_NOTE
                 and unrequested("https://sciencedirect.com/x") == PAYWALLED_NOTE
                 and unrequested("https://notresearchgate.net/x") == unrequested("https://www.elsevier.com/x") == ""
+                and unrequested("http://www.researchgate.net./publication/1") == BROWSER_NOTE
+                and unrequested("https://www.sciencedirect.com./x") == PAYWALLED_NOTE
+                and unrequested("https://notresearchgate.net./x") == ""
                 and unrequested("https://doi.org/10.1016/j.example.2020.1") == unrequested("") == "")
 
     @check("links_browser_list", "a --links run ends by listing each ResearchGate page of a work left without a copy")
@@ -3591,8 +3596,17 @@ def run_self_test(work: Path) -> int:
                                                                  downloaded_from="www.researchgate.net/x")), "http")
         with mock.patch.object(sys, "stderr", io.StringIO()) as errors:
             refused = main(["--links", str(links_file), "--out-dir", str(root), "--downloaded-from", gate])
+        # The same bytes imported again from another address record it too, once, keeping the first.
+        other = "https://example.org/copies/paper.pdf"
+        same_name = (("10.1509_jmr.13.0350.pdf", str(local / "paper.pdf")),)   # the name the study already holds
+        for address in (other, other, gate):
+            again = run(patches(), lambda: save_study("10.1509/jmr.13.0350", root, add_files=same_name,
+                                                      downloaded_from=address))
         return ([f["source"] for f in result["record"]["files"] if f["name"] == "10.1509_jmr.13.0350.pdf"]
                 == ["downloaded from {0}, copied from {1}".format(gate, (local / "paper.pdf").as_posix())]
+                and [f["source"] for f in again["record"]["files"] if f["name"] == "10.1509_jmr.13.0350.pdf"]
+                == ["downloaded from {0}, downloaded from {1}, copied from {2}".format(
+                    other, gate, (local / "paper.pdf").as_posix())]
                 and bare and wrong and refused == 2 and "remove --downloaded-from" in errors.getvalue())
 
     @check("study_held", "a study whose folder already holds its paper keeps it under the study's own name and "

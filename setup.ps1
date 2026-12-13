@@ -686,20 +686,30 @@ function Invoke-SelfTest([string]$Folder) {
     $folderAnswer = Resolve-PythonAnswer ([pscustomobject]@{ folder = 'E:\Py' }) 'D:\tools\Python\Python314'
     Expect 'python_answers' ((Resolve-PythonAnswer 'Y' 'D:\t').Path -eq 'D:\t' -and $folderAnswer.Path -eq 'E:\Py' -and
         (Get-Stop { Resolve-PythonAnswer 'n' 'D:\t' }) -like '*needs Python*' -and (Get-Stop { Resolve-PythonAnswer 'maybe' 'D:\t' }) -like '*answer is*')
-    # The tools' venv: the saved choice while its python.exe is there, else the default; an answer must be a real venv.
+    # The tools' venv: the saved choice while its python.exe runs Python 3.12 or newer, else the default; an answer must
+    # be a real venv. A fixture python.exe is a text file naming the version it stands for, which this stand-in for
+    # Test-PythonExe reads; PowerShell finds the nearest definition first, so Get-ToolsVenv uses it while it is here.
+    function Test-PythonExe([string]$Path) {
+        if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+        if ([IO.File]::ReadAllText($Path).Trim() -match '^fixture python 3\.(\d+)$' -and [int]$Matches[1] -ge 12) { return "3.$($Matches[1])" }
+        return $null
+    }
     $toolsRoot = Join-Path $Folder 'tools'
     $ownVenv = Join-Path $Folder 'own-venv'
     New-Item -ItemType Directory -Force -Path (Join-Path $ownVenv 'Scripts'), (Join-Path $toolsRoot 'cm-setup') | Out-Null
     $defaultVenv = Get-ToolsVenv $toolsRoot
     [IO.File]::WriteAllText((Join-Path $toolsRoot 'cm-setup\tools-venv.txt'), "$ownVenv`n", (New-Object Text.UTF8Encoding $false))
     $withoutPython = Get-ToolsVenv $toolsRoot
-    Set-Content -LiteralPath (Join-Path $ownVenv 'Scripts\python.exe') -Value '' -Encoding Ascii
+    Set-Content -LiteralPath (Join-Path $ownVenv 'Scripts\python.exe') -Value 'fixture python 3.11' -Encoding Ascii
+    $tooOld = Get-ToolsVenv $toolsRoot
+    Set-Content -LiteralPath (Join-Path $ownVenv 'Scripts\python.exe') -Value 'fixture python 3.12' -Encoding Ascii
     $withPython = Get-ToolsVenv $toolsRoot
+    Remove-Item -LiteralPath Function:\Test-PythonExe
     $venvState = [ordered]@{}
     foreach ($name in $VariableNames) { $venvState[$name] = [pscustomobject]@{ Machine = "D:\$name"; User = $null; Value = "D:\$name"; Conflict = $false } }
     $venvAsked = @(Get-BootstrapQuestions $venvState @{}'D:' $false 'D:\t' 'can-elevate' 'D:\tools\Python\venvs\cm' | Where-Object { $_.id -eq 'tools_venv' })
     Expect 'tools_venv_choice' ($defaultVenv -eq (Join-Path $toolsRoot 'Python\venvs\cm') -and $withoutPython -eq $defaultVenv -and
-        $withPython -eq $ownVenv -and $null -eq (Resolve-VenvAnswer '') -and $null -eq (Resolve-VenvAnswer 'n') -and
+        $tooOld -eq $defaultVenv -and $withPython -eq $ownVenv -and $null -eq (Resolve-VenvAnswer '') -and $null -eq (Resolve-VenvAnswer 'n') -and
         (Get-Stop { Resolve-VenvAnswer 'relative\venv' }) -like '*absolute*' -and (Get-Stop { Resolve-VenvAnswer $toolsRoot }) -like '*holds no venv*' -and
         $venvAsked.Count -eq 1 -and $venvAsked[0].text -like '*D:\tools\Python\venvs\cm*') "$defaultVenv | $withoutPython | $withPython"
     $versions = @('3.13.9', '3.14.2', '3.14.0-a1', '3.14.10', '3.15.0-b2', '3.14.9')

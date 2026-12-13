@@ -23,6 +23,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -73,6 +74,23 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def fenced(lines):
+    """For each line, whether it opens, closes or sits inside a code block, by the fence rules demote() uses, so a
+    heading shown in an example is never taken for a section."""
+    mask, fence = [], None
+    for line in lines:
+        opened = FENCE.match(line)
+        if fence:
+            mask.append(True)
+            if opened and opened.group(1)[0] == fence[0] and len(opened.group(1)) >= len(fence) \
+                    and not line.strip()[len(opened.group(1)):].strip():
+                fence = None
+        else:
+            mask.append(bool(opened))
+            fence = opened.group(1) if opened else None
+    return mask
+
+
 def demote(lines):
     """The lines with every heading moved down two levels (setext headings become ATX ones), code blocks untouched."""
     out, fence, index = [], None, 0
@@ -119,9 +137,12 @@ class Router:
         self.lines = raw.splitlines()
         self.start = self.end = None   # the section's heading line and the line after its last line
         index, inside = 0, None
+        code = fenced(self.lines)
         while index < len(self.lines):
             line = self.lines[index]
-            if inside is None and line.strip() == SECTION:
+            if code[index] and inside is not True:   # an example in a code block is no heading or marker
+                pass
+            elif inside is None and line.strip() == SECTION:
                 if self.start is not None:
                     raise Refusal("two_sections", f"{path.name} has two {SECTION} sections", "keep one of them")
                 self.start, inside = index, False
@@ -180,12 +201,14 @@ class Router:
         for number, chunk in enumerate(body):
             section += ([""] if number else []) + chunk
         if self.start is None:
-            anchor = next((i for i, l in enumerate(self.lines) if l.strip() == AFTER), None)
+            code = fenced(self.lines)
+            anchor = next((i for i, l in enumerate(self.lines) if l.strip() == AFTER and not code[i]), None)
             if anchor is not None:
-                after = next((i for i in range(anchor + 1, len(self.lines)) if self.lines[i].startswith("## ")),
-                             len(self.lines))
+                after = next((i for i in range(anchor + 1, len(self.lines))
+                              if self.lines[i].startswith("## ") and not code[i]), len(self.lines))
             else:
-                after = next((i for i, l in enumerate(self.lines) if l.startswith("## ")), len(self.lines))
+                after = next((i for i, l in enumerate(self.lines) if l.startswith("## ") and not code[i]),
+                             len(self.lines))
             head, tail = self.lines[:after], self.lines[after:]
         else:
             head, tail = self.lines[:self.start], self.lines[self.end:]
@@ -263,6 +286,19 @@ def replace(router, name, new_item):
     return [new_item if item["name"] == name else item for item in router.entries]
 
 
+def staged_copy(target: Path, data: bytes) -> Path:
+    """A new file beside target holding data, created under a fresh name that no file had, so a link planted at a
+    staging name is never written through; the caller moves it over target."""
+    handle, name = tempfile.mkstemp(prefix=".agents-files.", suffix=".tmp", dir=target.parent)
+    try:
+        with os.fdopen(handle, "wb") as out:
+            out.write(data)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+    return Path(name)
+
+
 def publish(root: Path, texts: dict) -> None:
     """Replace each router with its new text. Both texts go first into PENDING, so an update interrupted between the
     two replacements is finished by recover() at the next call instead of leaving the routers apart. A router that is
@@ -271,9 +307,8 @@ def publish(root: Path, texts: dict) -> None:
     for path, text in texts.items():
         targets.setdefault(path.resolve(), text)
     journal = root / PENDING
-    staged = journal.with_name(journal.name + ".tmp")
-    staged.write_text(json.dumps({str(path): text for path, text in targets.items()}, ensure_ascii=False),
-                      encoding="utf-8")
+    staged = staged_copy(journal, json.dumps({str(path): text for path, text in targets.items()},
+                                             ensure_ascii=False).encode("utf-8"))
     os.replace(staged, journal)
     finish(journal, root)
 
@@ -295,9 +330,7 @@ def finish(journal: Path, root: Path) -> list:
         data = text.encode("utf-8")
         if path.is_file() and path.read_bytes() == data:
             continue
-        staged = path.with_name(path.name + ".agents-files.tmp")
-        staged.write_bytes(data)
-        os.replace(staged, path)
+        os.replace(staged_copy(path, data), path)
         replaced.append(path.name)
     journal.unlink()
     return replaced
@@ -365,7 +398,8 @@ def run_call(root: Path, call) -> dict:
     warnings = []
     if action == "add":
         trigger, source_text = call.get("trigger"), call.get("source")
-        if not isinstance(trigger, str) or "\n" in trigger or not trigger.startswith(("Open when", "Open before")):
+        if not isinstance(trigger, str) or len(f"x{trigger}x".splitlines()) > 1 \
+                or not trigger.startswith(("Open when", "Open before")):   # every separator splitlines() splits at
             raise Refusal("bad_trigger", "trigger must be one line starting 'Open when' or 'Open before'")
         if not isinstance(source_text, str) or not source_text.strip():
             raise Refusal("bad_source", "source must name the agent file")
@@ -465,6 +499,24 @@ def self_test(work: Path) -> int:
         return re.findall(r"^## (.+)$", re.sub(r"^```.*?^```", "", body, flags=re.M | re.S), re.M)
 
     call(False, "bad_trigger", action="add", name="alpha", source="../repos/alpha/AGENTS.md", trigger="Read it")
+    for separator in ("\r", "\u2028", "\x85"):
+        call(False, "bad_trigger_separator", action="add", name="alpha", source="../repos/alpha/AGENTS.md",
+             trigger=f"Open when alpha.{separator}## Repository Rules")
+    expect("bad_trigger_left_routers_alone", text() == text("AGENTS.md") and "Repository Rules" not in text(), text())
+    # A fenced example of the section's heading, and of the heading it follows, is not taken for either.
+    plain = text()
+    example = "## Example\n\n```md\n## When Documentation and Code Disagree\n\n## Repository Rules\n```\n\n"
+    for name in ROUTERS:
+        (root / name).write_text(example + plain, encoding="utf-8", newline="\n")
+    call(True, "status_with_fenced_example", action="status")
+    call(True, "add_with_fenced_example", action="add", name="fenced", source="../repos/beta/AGENTS.md",
+         trigger="Open when fenced.")
+    expect("fenced_example_left_alone", text().startswith(example) and text().count("\n## Repository Rules") == 2
+           and text().index("- fenced rules") > text().index("## When Documentation and Code Disagree\n\n## Repository")
+           and sections_of(text()) == ["Example", "When Documentation and Code Disagree", "Repository Rules",
+                                       "Context Documents"], text())
+    for name in ROUTERS:
+        (root / name).write_text(plain, encoding="utf-8", newline="\n")
     call(False, "missing_source", action="add", name="alpha", source="../repos/none/AGENTS.md",
          trigger="Open before changing alpha.")
     call(True, "add", action="add", name="alpha", source="../repos/alpha/AGENTS.md",
@@ -565,6 +617,21 @@ def self_test(work: Path) -> int:
            and "not this project's" in planted.get("message", "") and outside.read_text(encoding="utf-8") == "keep me"
            and [(pair / name).read_bytes() for name in ROUTERS] == before, planted)
     (pair / PENDING).unlink(missing_ok=True)
+    # Links planted at the names staging once used are never written through: the files they reach keep their text.
+    sibling = pair / "sibling.txt"
+    sibling.write_text("keep me", encoding="utf-8")
+    planted_names = [pair / (PENDING + ".tmp"), pair / "CLAUDE.md.agents-files.tmp"]
+    for name in planted_names:
+        os.link(sibling, name)
+    original = (pair / "CLAUDE.md").read_bytes()
+    publish(pair, {pair / "CLAUDE.md": original.decode("utf-8") + "<!-- published -->\n"})
+    published = (pair / "CLAUDE.md").read_text(encoding="utf-8")
+    expect("staging_never_follows_a_planted_link", sibling.read_text(encoding="utf-8") == "keep me"
+           and published.endswith("<!-- published -->\n") and not os.path.samefile(pair / "CLAUDE.md", sibling)
+           and not (pair / PENDING).exists(), published[-60:])
+    (pair / "CLAUDE.md").write_bytes(original)
+    for name in planted_names + [sibling]:
+        name.unlink(missing_ok=True)
     # Routers whose route lines differ for one entry are refused, not overwritten with one router's line.
     other = (pair / "AGENTS.md").read_text(encoding="utf-8").replace("Open when alpha.", "Open before alpha work.")
     (pair / "AGENTS.md").write_text(other, encoding="utf-8", newline="\n")
