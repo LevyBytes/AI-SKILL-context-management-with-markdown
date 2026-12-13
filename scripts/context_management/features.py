@@ -1559,7 +1559,7 @@ def self_test(work: Path) -> int:
                                ("payroll-vulnerability-testing", ["Payroll", "Vulnerability", "Testing"]),
                                ("critical-path-planner", ["Path", "Planner"]),
                                ("modern-garden-design", ["Garden", "Design"]), ("release-3-14", ["Release"]),
-                               ("synth-live", ["Synth", "Live"]), ("Acme_NOTES", ["Acme", "Notes"]),
+                               ("synth-live", ["Synth", "Live"]), ("Kaizen_NOTES", ["Kaizen", "Notes"]),
                                ("MyServicePlanner", ["Service", "Planner"]), ("report-drafting", ["Report", "Drafting"]),
                                ("terminal-tools", ["Terminal", "Tools"]), ("tools-for-the-web", ["Tools", "Web"]),
                                ("financial-book-keeping", ["Book", "Keeping"]), ("the-of-and", []), ("2024", []),

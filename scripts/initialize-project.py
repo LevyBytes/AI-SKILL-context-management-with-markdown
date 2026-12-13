@@ -2186,7 +2186,7 @@ def run_self_test(work: Path) -> int:
                         and not (root.parent / f"Kaizen_{root.name}").exists())
         manifest, root = fixture_manifest(temporary / "name-prefix-other", "setup-manifest.template.json")
         data = json.loads(manifest.read_text(encoding="utf-8"))
-        data["project"]["name_prefix"] = "Acme_"
+        data["project"]["name_prefix"] = "KaizenOld_"
         manifest.write_bytes(json_bytes(data))
         refusals.append(initialize(manifest, root, apply=True, out=quiet, name_prefix="Kaizen_") == 2 and not root.exists())
         refusals.append(initialize(manifest, root, apply=True, out=quiet, name_prefix="bad/prefix") == 2 and not root.exists())
