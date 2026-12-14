@@ -855,7 +855,7 @@ HOOKS_TRIGGER = ("Open when a `[context hooks]` block, prompt line, Stop request
                  "changing either harness's hook file")
 
 
-def task_routes(router: Path, root: Path, docs: Path, form: CommandForm) -> str:
+def task_routes(router: Path, root: Path, docs: Path, form: CommandForm, clients: list[str] | None) -> str:
     """The router lines to the task list and the hooks manual, each with its command; none when the context folder is
     not context/, the only folder tasks.py and the hook scripts read."""
     if V.canonical(docs) != V.canonical(root / "context"):
@@ -864,12 +864,16 @@ def task_routes(router: Path, root: Path, docs: Path, form: CommandForm) -> str:
     tasks = docs / TASKS_FILE
     label = os.path.relpath(tasks, root).replace(os.sep, "/")
     run = code_span(f"{tool_command(docs / 'scripts' / 'tasks.py', form)} --project-root {project}")
-    check = code_span(f"{tool_command(docs / 'scripts' / 'check_hooks.py', form)} --project-root {project}")
+    hook_help = "No hook clients were selected."
+    if clients != []:
+        scope = " --clients " + " ".join(clients) if clients else ""
+        check = code_span(f"{tool_command(docs / 'scripts' / 'check_hooks.py', form)} --project-root {project}{scope}")
+        target = "selected clients" if clients else "both harnesses"
+        hook_help = f"{check} checks that hooks are installed and firing for {target}."
     return (
         f"- [{label}]({relative_link(router, tasks)}): {TASKS_TRIGGER}; {run} records tasks "
         "from one JSON call on stdin, and its `--schema` lists the calls.\n"
-        f"- [Hooks]({relative_link(router, docs / 'manuals' / 'hooks.md')}): {HOOKS_TRIGGER}; {check} "
-        "checks that both harnesses' hooks are installed and firing.\n"
+        f"- [Hooks]({relative_link(router, docs / 'manuals' / 'hooks.md')}): {HOOKS_TRIGGER}. {hook_help}\n"
     )
 
 
@@ -976,7 +980,7 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
                 values["__CHECKPOINT_PATH__"] = relative_link(router, checkpoints[router_name])
             text = template
             text = text.replace("__TREE_ROUTES__", tree_routes)
-            text = text.replace("__TASK_ROUTES__\n", task_routes(router, root, docs, form))
+            text = text.replace("__TASK_ROUTES__\n", task_routes(router, root, docs, form, plan.hook_clients))
             for token, value in values.items():
                 text = text.replace(token, value)
             document(router, text, "router", f"Open before starting or resuming {harness} work in this project.")
@@ -1569,6 +1573,14 @@ def run_self_test(work: Path) -> int:
         status = initialize(manifest, root, apply=True, out=printed.append)
         codes = failed_codes(manifest, root)
         steps = [line for line in printed if line.startswith("NEXT ")]
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            def routes(selection):
+                return task_routes(root / name, root, root / "context", command_form({}), selection)
+            expect("hook_scope_" + name, "--clients claude" in routes(["claude"])
+                   and "--clients codex-cli codex-vscode" in routes(["codex-cli", "codex-vscode"])
+                   and "check_hooks.py" not in routes([]) and "[Hooks]" in routes([])
+                   and "check_hooks.py" in routes(None) and "--clients" not in routes(None),
+                   "router respects explicit, empty and omitted client selections")
         check = V.Report()
         for name in ("hooks_claude", "hooks_codex", "codex_project_trust"):
             check.not_run(name, "missing")

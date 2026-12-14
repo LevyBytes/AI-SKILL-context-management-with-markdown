@@ -697,14 +697,22 @@ class TaskList:
         chosen = one_line(value, "checkpoint")
         previous = item.get("checkpoint")
         self.checkpoint_free(items, item, chosen, correcting=True)
-        if item.get("state") == "in progress" and previous and previous != chosen and checkpoint_inside(self.root, previous):
+        if previous and checkpoint_inside(self.root, previous):
             old = self.root / previous
-            if old.is_file():
+            # Atomic writes replace a directory entry. Hard links with different names are distinct targets.
+            if old.resolve() == (self.root / chosen).resolve():
+                return
+            try:
                 with old.open("rb") as stream:
                     managed = any(line.startswith(b"<!-- Written only by context/scripts/checkpoint.py") for line in stream)
-                if managed:
-                    raise Refusal("checkpoint_managed", "a progress update cannot detach a managed checkpoint",
-                                  "checkpoint", "keep the current checkpoint and update its entries with checkpoint.py")
+            except FileNotFoundError:
+                managed = False
+            except OSError as exc:
+                raise Refusal("checkpoint_unreadable", f"cannot inspect {previous}: {exc}", "checkpoint",
+                              "restore read access to the current checkpoint and retry") from exc
+            if managed:
+                raise Refusal("checkpoint_managed", "cannot detach a managed checkpoint",
+                              "checkpoint", "keep the current checkpoint and update its entries with checkpoint.py")
         item["checkpoint"] = chosen
 
     def checkpoint_free(self, items, item, chosen, leaving=(), correcting=False):
@@ -1101,6 +1109,17 @@ def self_test(work: Path) -> int:
     old.write_text("<!-- Written only by context/scripts/checkpoint.py: fixture -->", encoding="utf-8")
     expect("managed_checkpoint_stays", {**correction, "checkpoint": "work/other.md"}, False, "checkpoint_managed")
     expect("same_checkpoint", correction)
+    expect("equivalent_checkpoint", {**correction, "checkpoint": "work/task/./checkpoint.md"})
+    from unittest.mock import patch
+    original_open = Path.open
+    def unreadable(path, *args, **kwargs):
+        if path == old:
+            raise PermissionError("fixture")
+        return original_open(path, *args, **kwargs)
+    before = tasks.path.read_bytes()
+    with patch.object(Path, "open", unreadable):
+        expect("checkpoint_unreadable", {**correction, "checkpoint": "work/other.md"}, False, "checkpoint_unreadable")
+    results.append({"case": "unreadable_unchanged", "passed": before == tasks.path.read_bytes(), "reply": {}})
     for state in ("queued", "blocked"):
         other = {"state": state, "id": second, "checkpoint": "work/other.md"}
         try:
@@ -1289,7 +1308,15 @@ def self_test(work: Path) -> int:
     expect("block_owner", {"action": "block", "id": third, **b, "kind": "owner", "reason": "needs an answer",
                            "blocker_id": None})
     legacy = read_list(tasks.path)
-    next(item for item in legacy if item["id"] == third)["checkpoint"] = "../legacy.md"
+    blocked = next(item for item in legacy if item["id"] == third)
+    blocked["checkpoint"] = "work/blocked.md"
+    (root / blocked["checkpoint"]).write_bytes(old.read_bytes())
+    write_atomic(tasks.path, dump(legacy))
+    before = tasks.path.read_bytes()
+    expect("unblock_keeps_managed", {"action": "unblock", "id": third, **b, "next": "go", "checkpoint": "work/new.md",
+           "origin": {"log": str(log), "line": 3, "words": "drop the second task"}}, False, "checkpoint_managed")
+    results.append({"case": "blocked_binding_preserved", "passed": before == tasks.path.read_bytes(), "reply": {}})
+    blocked["checkpoint"] = "../legacy.md"
     write_atomic(tasks.path, dump(legacy))
     results.append({"case": "legacy_path_reported", "passed": any(third in message and "checkpoint" in message
                     for message in validate(legacy, root)), "reply": {}})

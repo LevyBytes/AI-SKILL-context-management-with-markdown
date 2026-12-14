@@ -250,6 +250,7 @@ class Session:
         self.project_dry_run = ""
         self.hooks_installed = False
         self.free: Callable[[Path], tuple[int, int] | None] = free_mb
+        self.inspection = False
         self.probed: dict[Path, str | None] = {}   # tools_python_problem's answer for each venv it ran
 
     # The answer given, else the suggested one, so --detect and the plan can describe later questions.
@@ -279,7 +280,7 @@ class Session:
             folder = Path(self.tools_dir().joinpath(*TOOLS_VENV_FILE).read_text(encoding="utf-8").strip())
         except OSError:
             folder = None
-        if folder and folder.is_absolute() and not self.tools_python_problem(folder):
+        if folder and folder.is_absolute() and (self.inspection or not self.tools_python_problem(folder)):
             return folder
         return self.tools_dir().joinpath(*VENV)
 
@@ -860,6 +861,10 @@ def maintenance(m: Machine, optional=False) -> dict:
 
 
 def detect(s: Session) -> dict[str, Any]:
+    # Inspect configured paths without running the interpreter named by a marker or changing the planning session.
+    from copy import copy
+    s = copy(s)
+    s.inspection = True
     tools = {tool: (str(s.found(tool)) if s.found(tool) else None) for tool in TOOL_TITLES}
     questions = []
     for q in QUESTIONS:
@@ -1948,6 +1953,15 @@ def self_test(work: Path) -> int:
            and find_tool(m, "vscode", tools) is None)
     m.env["DEVTOOLS"] = str(tools)
     report = detect(Session(m))
+    recorded = work / "recorded"
+    exe = Session(m).interpreter(recorded)
+    exe.parent.mkdir(parents=True)
+    exe.touch()
+    marker = tools.joinpath(*TOOLS_VENV_FILE)
+    marker.parent.mkdir(exist_ok=True)
+    marker.write_text(str(recorded), encoding="utf-8")
+    inspector = Session(m, runner=FakeRunner(m.home))
+    expect("detect_no_marker_execution", detect(inspector)["venv"] == str(exe) and not inspector.runner.commands)
     by_id = {q["id"]: q for q in report["questions"]}
     expect("detect_questions", not by_id["claude"]["applies_now"] and by_id["vscode"]["applies_now"]
            and by_id["DEVROOT"]["applies_now"] and not by_id["DEVTOOLS"]["applies_now"]

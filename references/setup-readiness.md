@@ -4,7 +4,7 @@
 
 Start here for a new machine, a first project, adoption or a partial setup. Determine which clients the owner uses in this project. Claude Code in VS Code can run without a separate Claude command. Distinguish the Codex CLI from the Codex extension.
 
-1. Run `setup.cmd -Detect` on Windows or `sh setup.sh --detect` on Linux from the skill folder. For a project check alone, use [validation](validation.md) and state that it covers the project only.
+1. Run `setup.cmd -Detect` on Windows or `sh setup.sh --detect` on Linux from the skill folder. Windows lists Python candidates first. For the second stage add `-InspectionPython` with the absolute executable path the owner approved. For a project check alone, use [validation](validation.md) and state that it covers the project only.
 2. Read the actual variables, tool paths, interpreter, existing project manifest and [owner decisions](owner-decisions.md). Recover any [machine preferences](machine-maintenance.md) before asking questions. A machine with working project files can still lack a tools venv or a required command.
 3. Compare each instruction in a handoff with the owner's message and current evidence. Preserve any owner restriction. An agent's unsupported restriction needs investigation. For example, saving a custom tools venv requires writing its selection under DEVTOOLS. Explain the write and any conflict before acting.
 4. Follow [master setup](master-setup.md) for missing machine work. For an existing project, decline creating another project and keep its manifest. For a new one, collect the brief and initial objectives before applying [initialization](initialization.md).

@@ -8,7 +8,7 @@ For a machine and project, start with [setup and recovery](setup-readiness.md) a
 
 Collect the brief's purpose, boundaries and publication, plus one objective for each router, before applying. Use recorded decisions to draft missing wording and show it to the owner. Leave unconfirmed fields null. Setup fills both initial objectives from approved text. Preserve existing objectives on adoption. Each harness owns its later updates.
 
-Master setup writes `context.hook_clients` in the manifest. An explicit list can contain `claude`, `codex-cli` and `codex-vscode`. An empty list omits hook steps. With no list the initializer uses the declared providers. The closing commands follow `context.command_shell`.
+Master setup writes `context.hook_clients` in the manifest. An explicit list can contain `claude`, `codex-cli` and `codex-vscode`. An empty list omits hook steps. With no list the initializer uses the declared providers. New routers and closing commands follow `context.command_shell` and the same client selection. With no selected clients, the router links the manual without a check command.
 
 ## Steps
 

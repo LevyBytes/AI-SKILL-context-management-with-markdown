@@ -2,7 +2,7 @@
 
 ## Reuse decisions
 
-Detection reports a preferences path under `DEVTOOLS/cm-setup` when the tools root is known. The filename uses a digest of the current home path to separate accounts. This is a discovery convention and provides no access control. Use only a location the owner approves for private records. If the tools root is shared without suitable permissions, keep the decisions in the owner's private records instead.
+The Python stage of detection reports a preferences path under `DEVTOOLS/cm-setup` when the tools root is known. The filename uses a digest of the current home path to separate accounts. This is a discovery convention and provides no access control. Use only a location the owner approves for private records. If the tools root is shared without suitable permissions, keep the decisions in the owner's private records instead.
 
 Use the existing project and the owner's original messages to recover choices when variables are missing. Inspect the actual tools folder before accepting a suggestion. Saving a custom interpreter writes `cm-setup/tools-venv.txt`. A valid default tools venv needs no override. A stale selection needs review before repair.
 
@@ -25,7 +25,7 @@ Reread before editing. If the reported digest changed, reconcile the newer recor
 
 ## Local inventory
 
-From the skill folder use `setup.cmd -Maintain` or `sh setup.sh --maintain`. Add `-Optional` or `--optional` to look for Ollama, llama.cpp, ComfyUI, OpenVMM, Deno, Java and Android commands or known application folders. Inventory requires an existing Python 3.12 or newer. Windows can use a working interpreter discovered under `DEVROOT/Python/venvs` for inspection without saving it as the tools venv. It installs nothing and makes no update requests.
+From the skill folder use `setup.cmd -Maintain -InspectionPython "<approved absolute path to python.exe>"` or `sh setup.sh --maintain`. Add `-Optional` or `--optional` to look for Ollama, llama.cpp, ComfyUI, OpenVMM, Deno, Java and Android commands or known application folders. Inventory requires an existing Python 3.12 or newer. Windows can list candidates with `setup.cmd -Detect` without invoking them. A discovered venv can provide the approved inspection interpreter without becoming the tools venv. It installs nothing and makes no update requests.
 
 Review the reported paths and environment variables, pip metadata, application folder and Git helper. On Windows also inspect Python alias precedence, launcher remnants and the size of old local npm and pip caches. A missing value can mean unknown or inaccessible. The portable Git configuration only describes that file. A path alone proves neither installation health nor the active version.
 
