@@ -270,7 +270,7 @@ function Test-PythonExe([string]$Path) {
     if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
     if ($Path -like '*\WindowsApps\*') { return $null }
     try {
-        $version = @(& $Path -c $PythonProbe 2>$null) -join '.'
+        $version = @(& $Path -X utf8 -I -B -c $PythonProbe 2>$null) -join '.'
         if ($LASTEXITCODE -eq 0 -and $version -match '^3\.(\d+)$' -and [int]$Matches[1] -ge 12) { return $version }
     } catch { }
     return $null
@@ -305,6 +305,14 @@ function Get-ToolsVenv([string]$Tools) {
         if ($folder -and [IO.Path]::IsPathRooted($folder) -and (Test-PythonExe (Join-Path $folder 'Scripts\python.exe'))) { return $folder }
     }
     return (Join-Path $Tools 'Python\venvs\cm')
+}
+
+function Find-InspectionVenv([string[]]$Folders) {
+    # Only inspection uses this fallback. Selecting a tools venv still needs the owner's answer.
+    foreach ($folder in $Folders) {
+        $exe = Join-Path $folder 'Scripts\python.exe'
+        if (Test-PythonExe $exe) { return $exe }
+    }
 }
 
 function Resolve-VenvAnswer([string]$Reply) {
@@ -479,11 +487,17 @@ function Invoke-Setup {
     $questions = @(Get-BootstrapQuestions $state $chosen $drive $needPython $pythonFolder $elevation $(if ($haveVenv) { '' } else { $venv }))
     $sac = Get-SmartAppControlState
 
+    $probe = if ($haveVenv) { $venvPython } else { $python }
+    $candidate = $null
+    if (($Detect -and $venvs.Count -eq 1 -and -not $haveVenv) -or
+        (-not $probe -and ($Detect -or $Maintain))) {
+        $candidate = Find-InspectionVenv $venvs
+        if (-not $probe) { $probe = $candidate }
+    }
     foreach ($entry in $questions) {
         if ($entry.id -eq 'variable_scope' -and $shared) { $entry.suggested = 'user' }
-        if ($entry.id -eq 'tools_venv' -and $venvs.Count -eq 1) { $entry.suggested = $venvs[0] }
+        if ($entry.id -eq 'tools_venv' -and $venvs.Count -eq 1 -and $candidate) { $entry.suggested = $venvs[0] }
     }
-    $probe = if ($haveVenv) { $venvPython } else { $python }
     if ($Maintain) {
         if (-not $probe) { throw [SetupStop]::new('Maintenance needs an existing Python 3.12 or newer. Nothing installed.') }
         $inspect = @('-X', 'utf8', '-I', '-B', $SetupPy, '--maintain')
@@ -761,8 +775,10 @@ function Invoke-SelfTest([string]$Folder) {
     $withoutPython = Get-ToolsVenv $toolsRoot
     Set-Content -LiteralPath (Join-Path $ownVenv 'Scripts\python.exe') -Value 'fixture python 3.11' -Encoding Ascii
     $tooOld = Get-ToolsVenv $toolsRoot
+    Expect 'old_venv_not_suggested' (-not (Find-InspectionVenv @($ownVenv)))
     Set-Content -LiteralPath (Join-Path $ownVenv 'Scripts\python.exe') -Value 'fixture python 3.12' -Encoding Ascii
     $withPython = Get-ToolsVenv $toolsRoot
+    Expect 'inspection_fallback' ((Find-InspectionVenv @($defaultVenv, $ownVenv)) -eq (Join-Path $ownVenv 'Scripts\python.exe'))
     Remove-Item -LiteralPath Function:\Test-PythonExe
     $venvState = [ordered]@{}
     foreach ($name in $VariableNames) { $venvState[$name] = [pscustomobject]@{ Machine = "D:\$name"; User = $null; Value = "D:\$name"; Conflict = $false } }

@@ -8,6 +8,8 @@ For a machine and project, start with [setup and recovery](setup-readiness.md) a
 
 Collect the brief's purpose, boundaries and publication, plus one objective for each router, before applying. Use recorded decisions to draft missing wording and show it to the owner. Leave unconfirmed fields null. Setup fills both initial objectives from approved text. Preserve existing objectives on adoption. Each harness owns its later updates.
 
+Master setup writes `context.hook_clients` in the manifest. An explicit list can contain `claude`, `codex-cli` and `codex-vscode`. An empty list omits hook steps. With no list the initializer uses the declared providers. The closing commands follow `context.command_shell`.
+
 ## Steps
 
 1. Copy the [single-root](../assets/setup-manifest.template.json) or [split-root manifest](../assets/split-root.setup-manifest.template.json) into the project's evidence folder and fill it in with a tool that writes JSON, as [Validation](validation.md) describes. On Windows, fill in `workspace.terminal` as [VS Code workspace and access](vs-code-workspace-and-access.md#windows-terminal) describes, and name the launcher in `paths.launcher`, such as `open_<project>_vscode.cmd`. On other systems, set `paths.launcher` to null and `launcher.enabled` to false. `workspace.python_venv` names the project's venv, which can be the tools venv; left `"ask"`, as in both templates, setup asks the owner for an existing venv or a new one, as [Project venv](project-venv.md) describes.

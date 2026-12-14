@@ -722,6 +722,9 @@ QUESTIONS: list[Question] = [
     Question("hooks", lambda s: "Install project hooks for both (y), neither (n), claude or codex?",
              "choice", lambda s: "y", lambda s: s.value("project") == "y",
              options=("y", "n", "claude", "codex"), when="project is y"),
+    Question("codex_clients", lambda s: "Which Codex clients should verify the project hooks?", "choice",
+             lambda s: "both", lambda s: s.value("project") == "y" and s.value("hooks") in ("y", "codex"),
+             options=("both", "cli", "vscode"), when="project is y and hooks include codex", required=False),
 ]
 QUESTIONS_BY_ID = {question.id: question for question in QUESTIONS}
 
@@ -869,7 +872,9 @@ def detect(s: Session) -> dict[str, Any]:
             entry["answers"] = "y, n, {\"folder\": <folder>} or {\"existing\": <executable or folder>}"
             if s.default_folder(q.id) is None:
                 entry["answers"] = 'y, n or {"existing": <executable or folder>}'
-        if not q.required:
+        if q.id == "codex_clients":
+            entry["optional"] = "omit for both Codex clients"
+        elif not q.required:
             entry["optional"] = "an empty string leaves a placeholder or nothing"
         questions.append(entry)
     return {
@@ -986,6 +991,27 @@ def hook_targets(s: Session):
     return [name for name in ("claude", "codex") if choice in ("y", name)]
 
 
+def hook_clients(s: Session) -> list[str]:
+    targets = hook_targets(s)
+    clients = ["claude"] if "claude" in targets else []
+    if "codex" in targets:
+        clients.extend("codex-" + name for name in ("cli", "vscode") if s.value("codex_clients") in ("both", name))
+    return clients
+
+
+def hook_change_needed(s: Session, root: Path, harness: str) -> bool:
+    """Ask the skill installer to compare existing settings using the selected interpreter, without applying."""
+    relative = ".claude/settings.local.json" if harness == "claude" else ".codex/hooks.json"
+    if not (root / relative).is_file():
+        return True
+    checker = skill_script(s, "scripts/context_management/check_hooks.py")
+    args = python_command(s, checker, "--project-root", str(root), "--install", harness)
+    result = s.runner.run(args, env=child_env(s))
+    if result.returncode:
+        raise SetupStop((result.stdout or result.stderr or "Hook comparison failed").strip())
+    return not result.stdout.startswith("KEEP ")
+
+
 def build_plan(s: Session) -> list[Step]:
     s.freeze()
     steps: list[Step] = []
@@ -1032,10 +1058,9 @@ def build_plan(s: Session) -> list[Step]:
         else:
             s.paths["project"] = s.project_root()
         root = s.project_root()
-        files = {"claude": ".claude/settings.local.json", "codex": ".codex/hooks.json"}
-        targets = hook_targets(s)
-        if root and any(not (root / files[name]).is_file() for name in targets):
-            steps.append(Step("Install project hooks for " + ", ".join(targets), lambda: install_hooks(s)))
+        targets = [name for name in hook_targets(s) if root and hook_change_needed(s, root, name)]
+        if targets:
+            steps.append(Step("Install project hooks for " + ", ".join(targets), lambda: install_hooks(s, targets)))
     return steps
 
 
@@ -1530,6 +1555,7 @@ def project_manifest(s: Session) -> dict[str, Any]:
         raise StepFailed(f"the manifest template kept placeholders: {sorted(set(leftover))}")
     manifest["paths"]["workspace"] = workspace
     manifest["context"]["path_variables"] = list(VARIABLES)
+    manifest["context"]["hook_clients"] = hook_clients(s)
     brief = manifest["context"]["brief"]
     for key in ("purpose", "boundaries", "publication"):
         brief[key] = s.value(key) or None
@@ -1614,16 +1640,16 @@ def plan_project(s: Session) -> str:
         return (done.stdout or "") + (done.stderr or "")
 
 
-def install_hooks(s: Session) -> str:
+def install_hooks(s: Session, targets: list[str]) -> str:
     root = s.paths.get("project") or s.project_root()
     script = Path(root) / "context" / "scripts" / "check_hooks.py"
     if not script.is_file():
         raise StepFailed(f"{script} is missing, so the hooks were not installed")
-    for harness in hook_targets(s):
+    for harness in targets:
         run_checked(s, python_command(s, script, "--project-root", str(root), "--install", harness, "--apply"),
                     f"check_hooks.py --install {harness}")
     s.hooks_installed = True
-    return "installed hooks for " + ", ".join(hook_targets(s))
+    return "installed hooks for " + ", ".join(targets)
 
 
 def apply_plan(s: Session, steps: list[Step]) -> int:
@@ -1655,13 +1681,18 @@ def closing(s: Session, failed: int) -> str:
             opener = f"Open the project with: code {root / str(s.value('workspace_file'))}"
         done = " Setup installed the selected hook files. Skip those installation steps." if s.hooks_installed else ""
         lines.append(f"3. {opener}, then follow the NEXT list that initialize-project.py printed.{done}")
-    lines.extend([
-        "For each selected project, record lasting decisions with their source. Setup steps alone do not prove readiness.",
-        "Claude Code: accept workspace trust. Codex: trust the project, then allow the handlers in every client used.",
-        "Codex CLI: /hooks. VS Code: Settings > Hooks or Review hooks. Recheck after moving or changing hook files.",
-        "Start a fresh session and send a message in each selected client. Verify with validate-project-setup.py "
-        "--manifest <file> --project-root <folder> --clients <claude, codex-cli or codex-vscode, space separated>.",
-    ])
+    lines.append("Record lasting decisions with their source. Setup steps alone do not prove readiness.")
+    clients = hook_clients(s) if s.value("project") == "y" else None
+    if clients is None or "claude" in clients:
+        lines.append("Claude Code: accept workspace trust if selected.")
+    if clients is None or "codex-cli" in clients:
+        lines.append("Codex CLI: trust the project and review handlers with /hooks if selected.")
+    if clients is None or "codex-vscode" in clients:
+        lines.append("Codex VS Code: trust the project and use Settings > Hooks or Review hooks if selected.")
+    if clients is None or clients:
+        selection = " ".join(clients) if clients else "<selected clients>"
+        lines.append("Start a new session, send a message and let it finish in each selected client. Verify with "
+                     f"validate-project-setup.py --manifest <file> --project-root <folder> --clients {selection}")
     return "\n".join(lines)
 
 
@@ -1851,6 +1882,23 @@ def self_test(work: Path) -> int:
     expect("optional_inventory", "optional_on_path" not in report and "adb" in maintenance(sample, True)["optional_on_path"])
     expect("single_extension", selected_extensions(Session(sample, {"vscode_extensions": "claude"}))
            == ["anthropic.claude-code"] and not selected_extensions(Session(sample, {"vscode_extensions": "n"})))
+    solo = Session(sample, {"project": "y", "hooks": "codex", "codex_clients": "cli"})
+    expect("selected_clients", hook_clients(solo) == ["codex-cli"] and closing(solo, 0).endswith("--clients codex-cli")
+           and "Claude Code:" not in closing(solo, 0) and "VS Code:" not in closing(solo, 0))
+    sample_root = work / "existing-settings"
+    settings = sample_root / ".claude" / "settings.local.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text('{"permissions": {}}', encoding="utf-8")
+    inspect = Session(sample)
+    expect("permissions_only", hook_change_needed(inspect, sample_root, "claude")
+           and settings.read_text(encoding="utf-8") == '{"permissions": {}}')
+    checker = skill_script(inspect, "scripts/context_management/check_hooks.py")
+    run_checked(inspect, python_command(inspect, checker, "--project-root", str(sample_root),
+                "--install", "claude", "--apply"), "install fixture hooks")
+    expect("keep_installed", not hook_change_needed(inspect, sample_root, "claude")
+           and json.loads(settings.read_bytes())["permissions"] == {})
+    settings.write_text('{"hooks": {}}', encoding="utf-8")
+    expect("hook_conflict", "REFUSED" in stop_message(lambda: hook_change_needed(inspect, sample_root, "claude")))
     expect("selected_hooks", hook_targets(Session(sample, {"hooks": "claude"})) == ["claude"]
            and hook_targets(Session(sample, {"hooks": "n"})) == []
            and hook_targets(Session(sample, {"hooks": "y"})) == ["claude", "codex"])

@@ -271,16 +271,28 @@ CLIENT_NAMES = {"codex-cli": {"codex-tui", "codex_cli_rs", "codex_cli"},
                 "codex-vscode": {"codex_vscode"}}
 
 
-def client_evidence(sessions, requested):
-    for key, origins in CLIENT_NAMES.items():
+def selected_sessions(sessions, requested):
+    """Sessions are oldest first. Keep the latest for each requested client, including silent sessions."""
+    newest = {}
+    for session, client, _, _ in sessions:
+        for key, origins in CLIENT_NAMES.items():
+            if key in requested and client.split(" ")[0] in origins:
+                newest[key] = session
+    return newest
+
+
+def client_evidence(newest, requested, runs):
+    for key in CLIENT_NAMES:
         if key not in requested:
             continue
-        latest = next(((session, count) for session, client, count, _ in reversed(sessions)
-                       if client.split(" ")[0] in origins), None)
-        ran = latest and latest[1] > 0
-        yield ("PASS" if ran else "WARN", key + " session",
-               f"{latest[0][:8]}: {latest[1]} runs" if latest else "no session observed",
-               "" if ran else "allow hooks, start a fresh session and send a message")
+        session = newest.get(key)
+        events = [r.get("event") for r in runs if session and r.get("session") == session]
+        missing = [event for event in EVERY_TURN if event not in events]
+        detail = f"{session[:8]}: {len(events)} runs" if session else "no session observed"
+        if missing:
+            detail += "; missing " + ", ".join(missing)
+        yield ("WARN" if missing else "PASS", key + " session", detail,
+               "allow hooks, start a fresh session, send a message and let it finish" if missing else "")
 
 
 def selected_rows(rows, clients):
@@ -403,17 +415,27 @@ def check(root: Path, requested=()):
             continue
         since = datetime.fromtimestamp(path.stat().st_mtime).astimezone()
         mine = [r for r in runs if r.get("harness") == harness and (task_list.when(r.get("at")) or since) >= since]
+        if harness == "codex":
+            clients = codex_clients(root, since, mine)
+            if requested:
+                latest = selected_sessions(clients, requested)
+                mine = [r for r in mine if r.get("session") in latest.values()]
+                for evidence in client_evidence(latest, requested, mine):
+                    row(*evidence)
         fired = {r.get("event") for r in mine}
+        window = "in selected sessions" if harness == "codex" and requested else "since install"
         errors = [r for r in mine if str(r.get("result", "")).startswith("error")]
         if errors:
-            row("FAIL", f"{harness} hook errors", f"{len(errors)} since install; last: {errors[-1]['result'][:120]}",
+            row("FAIL", f"{harness} hook errors", f"{len(errors)} {window}; last: {errors[-1]['result'][:120]}",
                 "read work/hooks/runs.log and fix the script")
         step = re.compile(r", (?:let through after|step failed:) ")   # whether the call ran or a guard denied it
         let_through = [r for r in mine if step.search(str(r.get("result", "")))]
         if let_through:   # a gate, delivery or reminder failure: the decision stood, but that step did not run
-            row("WARN", f"{harness} hook steps failed", f"{len(let_through)} since install; last: "
+            row("WARN", f"{harness} hook steps failed", f"{len(let_through)} {window}; last: "
                 f"{step.split(let_through[-1]['result'], 1)[1][:120]}",
                 "read work/hooks/runs.log and fix the script")
+        if harness == "codex" and requested:
+            continue   # Each requested session already has its own event check.
         missing_turn = [e for e in EVERY_TURN if e not in fired]
         if not fired:
             hint = ("accept the folder's workspace trust and start a new session" if harness == "claude"
@@ -428,12 +450,9 @@ def check(root: Path, requested=()):
             row("PASS", f"{harness} hooks fired", f"{len(mine)} runs; " + (
                 "not yet: " + ", ".join(later) if later else "every event"), "")
         if harness == "codex":
-            clients = codex_clients(root, since, mine)
             # Each client is judged by its newest session, so one started before the hooks were trusted there
             # stops warning once a later session of that client runs them.
             newest = {client.split(" ")[0]: count for _, client, count, _ in clients}
-            for evidence in client_evidence(clients, requested):
-                row(*evidence)
             silent = sorted(name for name, count in newest.items() if count == 0)
             detail = "; ".join(f"session {session[:8]} {client}: {count} runs" for session, client, count, _ in clients)
             row("WARN" if silent or not clients else "PASS", "codex clients",
@@ -552,12 +571,16 @@ def run_self_test(work: Path) -> int:
         pass
 
     try:
-        sessions = [("one", "codex-tui 1", 4, "1"), ("two", "codex_vscode 2", 0, "2")]
-        states = list(client_evidence(sessions, CLIENT_NAMES))
-        expect("separate_clients", [r[0] for r in states] == ["PASS", "WARN"], str(states))
-        expect("missing_client", list(client_evidence([], ["codex-cli"]))[0][0] == "WARN", "no live evidence")
-        expect("newest_session", list(client_evidence(sessions + [("three", "codex-tui 1", 0, "3")],
-               ["codex-cli"]))[0][0] == "WARN", "old activity cannot mask a silent session")
+        sessions = [("one", "codex-tui 1", 3, "1"), ("two", "codex_vscode 2", 1, "2")]
+        runs = [{"session": "one", "event": event} for event in EVERY_TURN]
+        runs.append({"session": "two", "event": "SessionStart", "result": "error"})
+        latest = selected_sessions(sessions, CLIENT_NAMES)
+        states = list(client_evidence(latest, CLIENT_NAMES, runs))
+        expect("separate_clients", [r[0] for r in states] == ["PASS", "WARN"] and "Stop" in states[1][2], str(states))
+        expect("missing_client", list(client_evidence({}, ["codex-cli"], runs))[0][0] == "WARN", "no live evidence")
+        latest = selected_sessions(sessions + [("three", "codex-tui 1", 0, "3")], ["codex-cli"])
+        expect("newest_session", list(client_evidence(latest, ["codex-cli"], runs))[0][0] == "WARN",
+               "old activity cannot mask a silent session")
         expect("claude_only", not list(selected_rows(states, ["claude"])), "no Codex requirement")
         only = check(temporary / "project with spaces", ("claude",))
         expect("claude_without_codex", not any("codex" in name or name.endswith(" path") for _, name, _, _ in only),
@@ -644,6 +667,18 @@ def run_self_test(work: Path) -> int:
         steps = [r for r in check(root) if r[1] == "claude hook steps failed"]
         expect("failed_steps_counted_for_denied_calls", steps and steps[0][2].startswith("2 since install; last: gate: "
                "ZeroDivisionError"), f"a failed step is counted whether the call ran or was denied ({steps})")
+
+        from unittest.mock import patch
+        after = datetime.fromtimestamp(codex_file.stat().st_mtime + 1).astimezone().isoformat()
+        (root / "work" / "hooks" / "runs.log").write_text("".join(
+            json.dumps(dict(r, harness="codex", at=after)) + "\n" for r in runs), encoding="utf-8")
+        with patch.dict(check.__globals__, codex_clients=lambda *_: sessions):
+            cli = check(root, ["codex-cli"])
+            both = check(root, list(CLIENT_NAMES))
+        expect("scoped_errors", not any(r[1] == "codex hook errors" for r in cli)
+               and any(r[1] == "codex hook errors" for r in both)
+               and any(r[:2] == ("WARN", "codex-vscode session") for r in both),
+               "an incomplete or failing extension does not veto a complete CLI session")
 
         report_path = temporary / "report.txt"
         with contextlib.redirect_stdout(io.StringIO()):

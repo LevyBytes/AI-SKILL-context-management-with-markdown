@@ -16,7 +16,7 @@ One run takes a machine from a downloaded copy of this skill to a project that C
 6. On Windows, Git Bash named for Claude Code when Claude Code would not find it by itself.
 7. This skill copied into `$DEVSKILLS`, and skills linked into `~/.claude/skills` and `~/.agents/skills` so every project loads them, as [Skill links](skill-links.md) describes.
 8. A project, from a manifest that setup writes from the answers and passes to `scripts/initialize-project.py`, as [Initialization](initialization.md) describes; the manifest stays in the project's `work/<stamp>_context_setup/` folder with the setup report. Two questions choose the project's venv: `project_venv`, "Do you have an already existing venv you would like to use for this project?", answered with the venv's folder or n, and on n `project_venv_create`, "Would you like to create a new venv for this project at `$DEVROOT/Python/venvs/<project name>`?". Setup makes that venv with `python -m venv` and changes no PATH; n to both shares the tools venv.
-9. The selected project hooks (`hooks` accepts `y` for both, `n` for neither, `claude` or `codex`), through `check_hooks.py --install`, as [the hooks manual](context_management/hooks.md) describes.
+9. The selected project hooks (`hooks` accepts `y` for both, `n` for neither, `claude` or `codex`), through `check_hooks.py --install`. The optional `codex_clients` answer selects `cli`, `vscode` or `both` (default) when Codex hooks are selected. The installer checks existing hook contents before skipping an installation. See [the hooks manual](context_management/hooks.md).
 
 Setup changes no folder permissions and runs no Git command, and the only PATH change it makes is the one its PATH question names.
 

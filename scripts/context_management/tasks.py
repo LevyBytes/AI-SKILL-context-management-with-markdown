@@ -111,10 +111,11 @@ SCHEMA = {
     "migrate": {"action": "migrate", "from": "a project-relative ready list, such as context/READY.json; only "
                 "into an empty task list"},
 }
-SCHEMA["step"]["checkpoint"] = "optional: replace this task's checkpoint path without editing either file"
+SCHEMA["step"]["checkpoint"] = "optional: attach a checkpoint or correct a handwritten or invalid path"
+SCHEMA["unblock"]["checkpoint"] = "optional: correct the blocked task's checkpoint when resuming"
 FIELDS = {name: set(spec) - {"action"} for name, spec in SCHEMA.items()}
 OPTIONAL = {"add": {"position"}, "start": {"handover", "session"}, "step": {"session", "checkpoint"}, "block": {"session"},
-            "unblock": {"session"}, "verify": {"session"}}
+            "unblock": {"session", "checkpoint"}, "verify": {"session"}}
 
 
 class Refusal(Exception):
@@ -148,6 +149,14 @@ def when(text):
 
 def safe(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", str(name))[:100]
+
+
+def checkpoint_inside(root: Path, chosen: str) -> bool:
+    try:
+        path = Path(chosen)
+        return not path.anchor and root.resolve() in (root / path).resolve().parents
+    except (TypeError, ValueError, OSError, RuntimeError):
+        return False
 
 
 def same_file(first: Path, second: Path) -> bool:
@@ -651,9 +660,7 @@ class TaskList:
             raise Refusal("state", f"task {item['id']} is {item.get('state')}", "id", "start it first")
         self.holds(item, who)
         if "checkpoint" in call:
-            chosen = one_line(call["checkpoint"], "checkpoint")
-            self.checkpoint_free(items, item, chosen)
-            item["checkpoint"] = chosen
+            self.correct_checkpoint(items, item, call["checkpoint"])
         item["progress"].append({"at": now(), "text": one_line(call["text"], "text")})
         item["next"] = one_line(call["next"], "next")
         for field in ("files", "pending", "questions"):
@@ -685,21 +692,34 @@ class TaskList:
         self.mark(item, "blocked", who, call["kind"])
         return {"id": item["id"], "state": "blocked"}
 
-    def checkpoint_free(self, items, item, chosen, leaving=()):
-        """Refuse a checkpoint another task in progress names, other than the tasks this call pauses."""
-        relative = Path(chosen)
-        try:
-            inside = not relative.anchor and (self.root / relative).resolve().is_relative_to(self.root.resolve())
-        except (ValueError, OSError, RuntimeError):
-            inside = False
-        if not inside:
+    def correct_checkpoint(self, items, item, value):
+        """Correct a binding under the same task lock that checkpoint.py holds through each write."""
+        chosen = one_line(value, "checkpoint")
+        previous = item.get("checkpoint")
+        self.checkpoint_free(items, item, chosen, correcting=True)
+        if item.get("state") == "in progress" and previous and previous != chosen and checkpoint_inside(self.root, previous):
+            old = self.root / previous
+            if old.is_file():
+                with old.open("rb") as stream:
+                    managed = any(line.startswith(b"<!-- Written only by context/scripts/checkpoint.py") for line in stream)
+                if managed:
+                    raise Refusal("checkpoint_managed", "a progress update cannot detach a managed checkpoint",
+                                  "checkpoint", "keep the current checkpoint and update its entries with checkpoint.py")
+        item["checkpoint"] = chosen
+
+    def checkpoint_free(self, items, item, chosen, leaving=(), correcting=False):
+        """A correction cannot take another unfinished task's recovery file."""
+        if not checkpoint_inside(self.root, chosen):
             raise Refusal("checkpoint_path", "checkpoint must stay inside the project", "checkpoint",
                           "use a project relative path such as work/task/checkpoint.md")
-        sharing = [i for i in items if i is not item and i not in leaving and i.get("state") == "in progress"
-                   and i.get("checkpoint") and same_file(self.root / i["checkpoint"], self.root / chosen)]
-        if sharing:
-            raise Refusal("checkpoint_taken", f"{chosen} is the checkpoint of task {sharing[0]['id']}, which is in "
-                          "progress", "checkpoint", "give this task a checkpoint of its own")
+        reserved = ("in progress", "blocked", "queued") if correcting else ("in progress",)
+        for other in items:
+            if other is item or other in leaving or other.get("state") not in reserved:
+                continue
+            name = other.get("checkpoint")
+            if name and same_file(self.root / name, self.root / chosen):
+                raise Refusal("checkpoint_taken", f"{chosen} belongs to {other['state']} task {other['id']}",
+                              "checkpoint", "give this task a checkpoint of its own")
 
     def do_unblock(self, items, call):
         who = self.by(call)
@@ -718,7 +738,9 @@ class TaskList:
         if busy:
             raise Refusal("one_in_progress", f"this session already holds task {busy[0]['id']}", "id",
                           "finish, block or verify it first")
-        if item.get("checkpoint"):   # another task may have taken the checkpoint while this one was blocked
+        if "checkpoint" in call:
+            self.correct_checkpoint(items, item, call["checkpoint"])
+        elif item.get("checkpoint"):   # another task may have taken the checkpoint while this one was blocked
             self.checkpoint_free(items, item, item["checkpoint"])
         item["blocked"] = None
         item["claim"] = new_claim(who)
@@ -933,6 +955,8 @@ def validate(items, root: Path):
         if not re.fullmatch(r"[0-9a-f]{12}", str(tid)):
             problems.append(f"{tid}: id is not 12 hexadecimal characters")
         state = item.get("state")
+        if state in ("queued", "in progress", "blocked") and item.get("checkpoint") and not checkpoint_inside(root, item["checkpoint"]):
+            problems.append(f"{tid}: checkpoint must stay inside the project; correct it on start, step or unblock")
         if state not in STATES:
             problems.append(f"{tid}: state {state!r} is not one of {', '.join(STATES)}")
         for field in ("text", "target"):
@@ -1068,7 +1092,24 @@ def self_test(work: Path) -> int:
                   "pending": None, "questions": None, "checkpoint": "work/task/checkpoint.md"}
     expect("checkpoint_wrong_holder", {**correction, **b}, False, "not_claimed")
     expect("checkpoint_outside", {**correction, "checkpoint": "../other.md"}, False, "checkpoint_path")
+    handwritten = root / "context" / "CHECKPOINT_CLAUDE.md"
+    handwritten.write_text("# Resume here", encoding="utf-8")
+    expect("checkpoint_handwritten", {**correction, "checkpoint": "context/CHECKPOINT_CLAUDE.md"})
     expect("checkpoint_corrected", correction)
+    old = root / correction["checkpoint"]
+    old.parent.mkdir(parents=True, exist_ok=True)
+    old.write_text("<!-- Written only by context/scripts/checkpoint.py: fixture -->", encoding="utf-8")
+    expect("managed_checkpoint_stays", {**correction, "checkpoint": "work/other.md"}, False, "checkpoint_managed")
+    expect("same_checkpoint", correction)
+    for state in ("queued", "blocked"):
+        other = {"state": state, "id": second, "checkpoint": "work/other.md"}
+        try:
+            tasks.correct_checkpoint([other], {}, "work/other.md")
+        except Refusal as error:
+            refused = error.code == "checkpoint_taken"
+        else:
+            refused = False
+        results.append({"case": "reserved_" + state, "passed": refused, "reply": {}})
     # A task's growing fields stay within KEPT; what leaves is in its overflow file, word for word, and counted.
     side = TaskList(work / "trim")
     (work / "trim" / "context").mkdir(parents=True)
@@ -1247,9 +1288,17 @@ def self_test(work: Path) -> int:
                                     "debrief": "nothing beyond the code"}, False, "check_failed")
     expect("block_owner", {"action": "block", "id": third, **b, "kind": "owner", "reason": "needs an answer",
                            "blocker_id": None})
-    expect("unblock_without_answer", {"action": "unblock", "id": third, **b, "next": "go", "origin": None}, False,
+    legacy = read_list(tasks.path)
+    next(item for item in legacy if item["id"] == third)["checkpoint"] = "../legacy.md"
+    write_atomic(tasks.path, dump(legacy))
+    results.append({"case": "legacy_path_reported", "passed": any(third in message and "checkpoint" in message
+                    for message in validate(legacy, root)), "reply": {}})
+    expect("unblock_without_answer", {"action": "unblock", "id": third, **b, "next": "go", "origin": None,
+                                      "checkpoint": "work/new.md"}, False,
            "origin")
-    expect("unblock_with_answer", {"action": "unblock", "id": third, **b, "next": "go",
+    expect("unblock_invalid_legacy", {"action": "unblock", "id": third, **b, "next": "go",
+           "origin": {"log": str(log), "line": 3, "words": "drop the second task"}}, False, "checkpoint_path")
+    expect("unblock_with_answer", {"action": "unblock", "id": third, **b, "next": "go", "checkpoint": "work/new.md",
                                    "origin": {"log": str(log), "line": 3, "words": "drop the second task"}})
     expect("drop", {"action": "drop", "id": third, "origin": {"log": str(log), "line": 3, "words": "drop the second"}})
     expect("relink_missing", {"action": "relink", "id": third, "links": ["docs/none.md"], "reason": "moved"}, False,

@@ -25,7 +25,7 @@ Reread before editing. If the reported digest changed, reconcile the newer recor
 
 ## Local inventory
 
-From the skill folder use `setup.cmd -Maintain` or `sh setup.sh --maintain`. Add `-Optional` or `--optional` to look for Ollama, llama.cpp, ComfyUI, OpenVMM, Deno, Java and Android commands or known application folders. Inventory requires an existing Python 3.12 or newer. It installs nothing and makes no update requests.
+From the skill folder use `setup.cmd -Maintain` or `sh setup.sh --maintain`. Add `-Optional` or `--optional` to look for Ollama, llama.cpp, ComfyUI, OpenVMM, Deno, Java and Android commands or known application folders. Inventory requires an existing Python 3.12 or newer. Windows can use a working interpreter discovered under `DEVROOT/Python/venvs` for inspection without saving it as the tools venv. It installs nothing and makes no update requests.
 
 Review the reported paths and environment variables, pip metadata, application folder and Git helper. On Windows also inspect Python alias precedence, launcher remnants and the size of old local npm and pip caches. A missing value can mean unknown or inaccessible. The portable Git configuration only describes that file. A path alone proves neither installation health nor the active version.
 
