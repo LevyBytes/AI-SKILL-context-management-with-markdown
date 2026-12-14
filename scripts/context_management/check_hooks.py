@@ -11,7 +11,7 @@ The expected hooks run context/scripts/context_hooks.py by absolute paths, with 
 run it with the project's Python. Claude Code's go in .claude/settings.local.json and Codex's in .codex/hooks.json.
 Static checks compare the installed files with the expected ones field by field and read the harness settings that can
 stop hooks from loading or make them run twice. The live check reads work/hooks/runs.log for the events each harness has
-fired since its hook file last changed, because neither Claude Code's workspace trust nor Codex's trust in each hook can
+fired since the latest hook or tools environment change, because neither Claude Code's workspace trust nor Codex's trust in each hook can
 be read from a file. For Codex it also names the client of each session, such as the VS Code extension or the terminal,
 from the session_meta line of the session's rollout file under the Codex sessions folder, so a run in one client is not
 taken as proof for another. Codex keeps hook trust per hooks.json path as each client spells it, and on Windows the VS
@@ -410,11 +410,16 @@ def check(root: Path, requested=()):
                 runs.append(json.loads(line))
             except ValueError:
                 continue
+    # Recreating a venv can leave identical hook commands but invalidates the old runtime evidence.
+    config = Path(sys.prefix) / "pyvenv.cfg"
+    environment_time = config.stat().st_mtime if config.is_file() else 0
     for harness, path, events in (("claude", local, CLAUDE_EVENTS), ("codex", hooks_file, CLAUDE_EVENTS)):
         if (harness == "claude" and not claude) or (harness == "codex" and not codex) or not path.exists():
             continue
-        since = datetime.fromtimestamp(path.stat().st_mtime).astimezone()
-        mine = [r for r in runs if r.get("harness") == harness and (task_list.when(r.get("at")) or since) >= since]
+        hook_time = path.stat().st_mtime
+        since = datetime.fromtimestamp(max(hook_time, environment_time)).astimezone()
+        mine = [r for r in runs if r.get("harness") == harness and (at := task_list.when(r.get("at")))
+                and at.tzinfo is not None and at >= since]
         if harness == "codex":
             clients = codex_clients(root, since, mine)
             if requested:
@@ -424,6 +429,8 @@ def check(root: Path, requested=()):
                     row(*evidence)
         fired = {r.get("event") for r in mine}
         window = "in selected sessions" if harness == "codex" and requested else "since install"
+        if environment_time > hook_time:
+            window = "since tools environment change"
         errors = [r for r in mine if str(r.get("result", "")).startswith("error")]
         if errors:
             row("FAIL", f"{harness} hook errors", f"{len(errors)} {window}; last: {errors[-1]['result'][:120]}",
@@ -441,7 +448,7 @@ def check(root: Path, requested=()):
             hint = ("accept the folder's workspace trust and start a new session" if harness == "claude"
                     else "trust the project's hooks in each Codex client you use (codex trust rows), then start a "
                     "new session")
-            row("FAIL", f"{harness} hooks fired", "no event has fired since the hook file last changed", hint)
+            row("FAIL", f"{harness} hooks fired", "no event observed since the latest hook or tools environment change", hint)
         elif missing_turn:
             row("WARN", f"{harness} hooks fired", f"{len(mine)} runs, so the hooks load; not yet fired: "
                 + ", ".join(missing_turn), "send a message, let a turn end and start a new session, then check again")
@@ -456,7 +463,7 @@ def check(root: Path, requested=()):
             silent = sorted(name for name, count in newest.items() if count == 0)
             detail = "; ".join(f"session {session[:8]} {client}: {count} runs" for session, client, count, _ in clients)
             row("WARN" if silent or not clients else "PASS", "codex clients",
-                detail or "no Codex session has worked here since the hook file last changed",
+                detail or "no Codex session observed since the latest hook or tools environment change",
                 f"the newest {', '.join(silent)} session loaded no hook: trust the hooks in that client (codex trust "
                 "rows) and start a new session"
                 if silent else "" if clients else "start a session in the Codex client you work in, then check again")
@@ -679,6 +686,23 @@ def run_self_test(work: Path) -> int:
                and any(r[1] == "codex hook errors" for r in both)
                and any(r[:2] == ("WARN", "codex-vscode session") for r in both),
                "an incomplete or failing extension does not veto a complete CLI session")
+
+        config = temporary / "pyvenv.cfg"
+        config.touch()
+        reset = max(claude_file.stat().st_mtime, codex_file.stat().st_mtime) + 5
+        os.utime(config, (reset, reset))
+        def write_turns(stamp):
+            (root / "work" / "hooks" / "runs.log").write_text("".join(json.dumps(
+                {"at": datetime.fromtimestamp(stamp).astimezone().isoformat(), "harness": harness, "event": event,
+                 "session": "one", "result": "ok"}) + "\n" for harness in HOOK_FILES for event in EVERY_TURN),
+                encoding="utf-8")
+        with patch.object(sys, "prefix", str(temporary)), patch.dict(check.__globals__, codex_clients=lambda *_: sessions):
+            for offset, passed in ((-1, False), (1, True)):
+                write_turns(reset + offset)
+                observed = {row[1]: row[0] for row in check(root, ["claude", "codex-cli"])}
+                for key in ("claude hooks fired", "codex-cli session"):
+                    expect(f"venv_window_{offset}_{key}", key in observed and (observed[key] == "PASS") == passed,
+                           "only events after venv recreation can certify readiness")
 
         report_path = temporary / "report.txt"
         with contextlib.redirect_stdout(io.StringIO()):

@@ -483,7 +483,9 @@ function Invoke-Setup {
         if ($Optional) { $inspect += '--optional' }
         return (Invoke-Native $probe $inspect)
     }
-    $venv = Get-ToolsVenv $tools -Inspect:$Detect
+    # A named answer supersedes the saved path. Do not launch the superseded interpreter to choose between them.
+    $chosenVenv = if ($answerTable.ContainsKey('tools_venv')) { Resolve-VenvAnswer $answerTable['tools_venv'] }
+    $venv = if ($chosenVenv) { $chosenVenv } else { Get-ToolsVenv $tools -Inspect:$Detect }
     $venvPython = Join-Path $venv 'Scripts\python.exe'
     $python = $null
     if ($Detect) {
@@ -600,22 +602,21 @@ function Invoke-Setup {
     }
     foreach ($name in $VariableNames) { if (-not $chosen[$name]) { $chosen[$name] = $state[$name].Value } }
     $tools = $chosen['DEVTOOLS']
-    $venv = Get-ToolsVenv $tools
-    $venvPython = Join-Path $venv 'Scripts\python.exe'
-    $chosenVenv = $null
+    $venv = Get-ToolsVenv $tools -Inspect:([bool]$chosenVenv)
     if ($questions | Where-Object { $_.id -eq 'tools_venv' }) {
-        while ($true) {
-            if ($Answers) {
-                if (-not $answerTable.ContainsKey('tools_venv')) { throw [SetupStop]::new('no answer for tools_venv') }
-                $reply = [string]$answerTable['tools_venv']
-            } else {
+        if ($Answers) {
+            if (-not $answerTable.ContainsKey('tools_venv')) { throw [SetupStop]::new('no answer for tools_venv') }
+        } else {
+            while ($true) {
                 $reply = Read-Answer 'Which venv should run the context tools?' "[Enter = make $venv, or an existing venv's folder]"
+                try { $chosenVenv = Resolve-VenvAnswer $reply; break }
+                catch [SetupStop] { Write-Line "  $($_.Exception.Message)" }
             }
-            try { $chosenVenv = Resolve-VenvAnswer $reply; break }
-            catch [SetupStop] { if ($Answers) { throw }; Write-Line "  $($_.Exception.Message)" }
         }
-        if ($chosenVenv) { $venv = $chosenVenv; $venvPython = Join-Path $venv 'Scripts\python.exe' }
     }
+    if ($chosenVenv -eq $venv) { $chosenVenv = $null }
+    if ($chosenVenv) { $venv = $chosenVenv }
+    $venvPython = Join-Path $venv 'Scripts\python.exe'
     $pythonFolder = Join-Path $tools ('Python\Python' + $PythonSeries.Replace('.', ''))
     $pythonChoice = $null
     if (($questions | Where-Object { $_.id -eq 'python' }) -and -not $chosenVenv) {

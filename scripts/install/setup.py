@@ -614,7 +614,7 @@ def check_answer(s: Session, q: Question, raw: Any) -> Any:
         return text
     if q.kind == "venv":
         text = "" if raw is None else str(raw).strip().strip('"')
-        if text.lower() in NO or not text:
+        if text.lower() in NO or not text or (q.id == "tools_venv" and s.m.windows and text.lower() in YES):
             return "n"
         path = absolute(text, q.id)
         if not (path / "pyvenv.cfg").is_file():
@@ -920,6 +920,12 @@ def collect(s: Session, raw: dict[str, Any]) -> None:
         raise SetupStop(f"unknown answer ids: {unknown}")
     missing = []
     for q in QUESTIONS:
+        # An explicit folder replaces a saved choice. The default answer is only a fallback.
+        if q.id == "tools_venv" and q.id in raw:
+            answer = check_answer(s, q, raw[q.id])
+            if answer != "n" or q.applies(s):
+                s.answers[q.id] = answer
+            continue
         if not q.applies(s):
             continue
         if q.id not in raw:
@@ -1018,10 +1024,14 @@ def hook_change_needed(s: Session, root: Path, harness: str) -> bool:
     relative = ".claude/settings.local.json" if harness == "claude" else ".codex/hooks.json"
     if not (root / relative).is_file():
         return True
-    checker = skill_script(s, "scripts/context_management/check_hooks.py")
-    args = python_command(s, checker, "--project-root", str(root), "--install", harness)
-    if not s.venv_python().is_file():
-        args.extend(["--planned-python", str(s.venv_python())])
+    relative_checker = "scripts/context_management/check_hooks.py"
+    planned = s.venv_python()
+    if planned.is_file():
+        args = python_command(s, skill_script(s, relative_checker), "--project-root", str(root), "--install", harness)
+    else:
+        # The kept copy may predate --planned-python. Only preview with this setup's bundled checker.
+        args = [sys.executable, "-X", "utf8", "-I", "-B", str(s.skill_root / relative_checker),
+                "--project-root", str(root), "--install", harness, "--planned-python", str(planned)]
     result = s.runner.run(args, env=child_env(s))
     if result.returncode:
         raise SetupStop((result.stdout or result.stderr or "Hook comparison failed").strip())
@@ -1036,7 +1046,7 @@ def build_plan(s: Session) -> list[Step]:
         steps.append(Step(f"Write {', '.join(f'{k}={v}' for k, v in values.items())} to ~/.profile and make the "
                           "folders", lambda: write_variables(s, values), critical=True))
     chosen = s.answers.get("tools_venv")
-    if chosen and chosen != "n":
+    if chosen and chosen != "n" and Path(chosen) != s.recorded_venv():
         steps.append(Step(f"Run the context tools with the venv {chosen}, saved in "
                           f"{s.tools_dir().joinpath(*TOOLS_VENV_FILE)}", lambda: save_tools_venv(s, Path(chosen)),
                           critical=True))
@@ -1915,15 +1925,27 @@ def self_test(work: Path) -> int:
     with patch.object(inspect, "venv_python", return_value=Path(sys.executable)):
         expect("keep_installed", not hook_change_needed(inspect, sample_root, "claude")
                and json.loads(settings.read_bytes())["permissions"] == {})
+    kept = Session(machine("kept-checker", env={"DEVSKILLS": str(work / "retained"),
+                   "DEVTOOLS": str(work / "inventory")}, system="windows"), {"skill_copy": "keep"})
+    relative_checker = "scripts/context_management/check_hooks.py"
+    legacy = kept.skill_target() / relative_checker
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("raise SystemExit('unsupported --planned-python')", encoding="utf-8")
+    settings.write_text('{"permissions": {}}', encoding="utf-8")
+    expect("legacy_permissions_only", skill_script(kept, relative_checker) == legacy
+           and hook_change_needed(kept, sample_root, "claude"))
     for harness, relative in (("claude", ".claude/settings.local.json"), ("codex", ".codex/hooks.json")):
         path = sample_root / relative
         path.parent.mkdir(exist_ok=True)
         preview = python_command(inspect, checker, "--project-root", str(sample_root), "--print-expected", harness,
                                  "--planned-python", str(inspect.venv_python()))
         path.write_text(run_checked(inspect, preview, "preview fixture hooks") + "\n", encoding="utf-8", newline="\n")
+        expect("kept_preview_" + harness, not hook_change_needed(kept, sample_root, harness))
         expect("recreate_venv_" + harness, not inspect.venv_python().exists()
                and not hook_change_needed(inspect, sample_root, harness))
         path.write_text('{"hooks": {}}', encoding="utf-8")
+        expect("kept_conflict_" + harness, "REFUSED" in stop_message(
+            lambda: hook_change_needed(kept, sample_root, harness)))
         expect("planned_conflict_" + harness, "REFUSED" in stop_message(
             lambda: hook_change_needed(inspect, sample_root, harness)))
     denied = inspect.runner.run(python_command(inspect, checker, "--project-root", str(sample_root),
@@ -2399,6 +2421,19 @@ def self_test(work: Path) -> int:
                                              "project_venv": "n", "project_venv_create": "n"}, runner=tv))["workspace"]
            ["python_venv"] == {"path": str(own), "create": False},
            f"{asked}, {titles}, {default_titles}, {later.venv_python()}")
+
+    alternative = fixture_venv("alternate-venv", "3 12")
+    quiet_answers = {"vscode": "n", "git": "n", "codex": "n", "claude": "n", "project": "n", "skills": "none"}
+    explicit = Session(lm, runner=tv)
+    collect(explicit, {**quiet_answers, "tools_venv": str(alternative)})
+    expect("explicit_venv_beats_saved", explicit.tools_venv() == alternative and
+           any(step.title.startswith(f"Run the context tools with the venv {alternative}") for step in build_plan(explicit))
+           and explicit.recorded_venv() == own)
+    reuse = Session(lm, runner=tv)
+    collect(reuse, {**quiet_answers, "tools_venv": str(own)})
+    expect("same_venv_no_resave", not any(step.title.startswith("Run the context tools") for step in build_plan(reuse)))
+    expect("reject_invalid_override", "pyvenv.cfg" in stop_message(lambda: collect(
+        Session(lm, runner=tv), {**quiet_answers, "tools_venv": str(work / "missing")})))
 
     # A venv of Python older than 3.12 is refused as an answer and is never saved; a saved one that became older, or
     # stopped running, is no longer used, so the question comes back.

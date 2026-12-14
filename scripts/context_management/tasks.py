@@ -24,6 +24,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import time
@@ -701,10 +702,11 @@ class TaskList:
         if previous and checkpoint_inside(self.root, previous, stored=True):
             old = self.root / previous
             # Atomic writes replace a directory entry. Hard links with different names are distinct targets.
-            if old.resolve() == (self.root / chosen).resolve() or old.is_dir():
-                item["checkpoint"] = chosen
-                return
             try:
+                # Do not open a directory, device or pipe while holding the shared task lock.
+                if old.resolve() == (self.root / chosen).resolve() or not stat.S_ISREG(old.stat().st_mode):
+                    item["checkpoint"] = chosen
+                    return
                 with old.open("rb") as stream:
                     managed = any(line.startswith(b"<!-- Written only by context/scripts/checkpoint.py") for line in stream)
             except FileNotFoundError:
@@ -1123,6 +1125,17 @@ def self_test(work: Path) -> int:
     with patch.object(Path, "open", unreadable):
         expect("checkpoint_unreadable", {**correction, "checkpoint": "work/other.md"}, False, "checkpoint_unreadable")
     results.append({"case": "unreadable_unchanged", "passed": before == tasks.path.read_bytes(), "reply": {}})
+    fifo = root / "work" / "pipe"
+    original_stat = Path.stat
+    def pipe_stat(path, *args, **kwargs):
+        if path == fifo:
+            return os.stat_result((stat.S_IFIFO, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        return original_stat(path, *args, **kwargs)
+    with patch.object(Path, "stat", pipe_stat), patch.object(Path, "open", side_effect=AssertionError("opened pipe")):
+        for state in ("in progress", "blocked"):
+            item = {"state": state, "checkpoint": "work/pipe"}
+            tasks.correct_checkpoint([item], item, "work/new.md")
+            results.append({"case": "correct_pipe_" + state, "passed": item["checkpoint"] == "work/new.md", "reply": {}})
     for state in ("queued", "blocked"):
         other = {"state": state, "id": second, "checkpoint": "work/other.md"}
         try:
