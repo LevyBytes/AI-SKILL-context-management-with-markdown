@@ -151,10 +151,10 @@ def safe(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", str(name))[:100]
 
 
-def checkpoint_inside(root: Path, chosen: str) -> bool:
+def checkpoint_inside(root: Path, chosen: str, *, stored=False) -> bool:
     try:
         path = Path(chosen)
-        return not path.anchor and root.resolve() in (root / path).resolve().parents
+        return (not path.anchor or (stored and path.is_absolute())) and root.resolve() in (root / path).resolve().parents
     except (TypeError, ValueError, OSError, RuntimeError):
         return False
 
@@ -697,10 +697,12 @@ class TaskList:
         chosen = one_line(value, "checkpoint")
         previous = item.get("checkpoint")
         self.checkpoint_free(items, item, chosen, correcting=True)
-        if previous and checkpoint_inside(self.root, previous):
+        # Older lists may spell a managed checkpoint as an absolute path inside the project.
+        if previous and checkpoint_inside(self.root, previous, stored=True):
             old = self.root / previous
             # Atomic writes replace a directory entry. Hard links with different names are distinct targets.
-            if old.resolve() == (self.root / chosen).resolve():
+            if old.resolve() == (self.root / chosen).resolve() or old.is_dir():
+                item["checkpoint"] = chosen
                 return
             try:
                 with old.open("rb") as stream:
@@ -1102,6 +1104,7 @@ def self_test(work: Path) -> int:
     expect("checkpoint_outside", {**correction, "checkpoint": "../other.md"}, False, "checkpoint_path")
     handwritten = root / "context" / "CHECKPOINT_CLAUDE.md"
     handwritten.write_text("# Resume here", encoding="utf-8")
+    expect("checkpoint_directory", {**correction, "checkpoint": "context"})
     expect("checkpoint_handwritten", {**correction, "checkpoint": "context/CHECKPOINT_CLAUDE.md"})
     expect("checkpoint_corrected", correction)
     old = root / correction["checkpoint"]
@@ -1316,6 +1319,18 @@ def self_test(work: Path) -> int:
     expect("unblock_keeps_managed", {"action": "unblock", "id": third, **b, "next": "go", "checkpoint": "work/new.md",
            "origin": {"log": str(log), "line": 3, "words": "drop the second task"}}, False, "checkpoint_managed")
     results.append({"case": "blocked_binding_preserved", "passed": before == tasks.path.read_bytes(), "reply": {}})
+    blocked["checkpoint"] = str((root / "work/blocked.md").resolve())
+    write_atomic(tasks.path, dump(legacy))
+    resume = {"action": "unblock", "id": third, **b, "next": "go",
+              "origin": {"log": str(log), "line": 3, "words": "drop the second task"}}
+    expect("absolute_managed_stays", {**resume, "checkpoint": "work/new.md"}, False, "checkpoint_managed")
+    expect("absolute_rebind_refused", {**resume, "checkpoint": blocked["checkpoint"]}, False, "checkpoint_path")
+    expect("absolute_normalized", {**resume, "checkpoint": "work/blocked.md"})
+    normalized = next(item for item in read_list(tasks.path) if item["id"] == third)
+    results.append({"case": "relative_saved", "passed": normalized["checkpoint"] == "work/blocked.md", "reply": {}})
+    blocked["checkpoint"] = "context"
+    write_atomic(tasks.path, dump(legacy))
+    expect("unblock_directory", {**resume, "checkpoint": "work/new.md"})
     blocked["checkpoint"] = "../legacy.md"
     write_atomic(tasks.path, dump(legacy))
     results.append({"case": "legacy_path_reported", "passed": any(third in message and "checkpoint" in message

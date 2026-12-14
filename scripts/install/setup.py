@@ -273,14 +273,18 @@ class Session:
     def interpreter(self, venv: Path) -> Path:
         return venv / ("Scripts/python.exe" if self.m.windows else "bin/python")
 
-    def saved_venv(self) -> Path:
-        """The tools' venv: the existing one the owner chose, saved in DEVTOOLS/cm-setup/tools-venv.txt, while its
-        interpreter still runs Python 3.12 or newer; else DEVTOOLS/Python/venvs/cm, and the question is asked again."""
+    def recorded_venv(self) -> Path | None:
+        """Read a saved choice without running it."""
         try:
             folder = Path(self.tools_dir().joinpath(*TOOLS_VENV_FILE).read_text(encoding="utf-8").strip())
         except OSError:
-            folder = None
-        if folder and folder.is_absolute() and (self.inspection or not self.tools_python_problem(folder)):
+            return None
+        return folder if folder.is_absolute() else None
+
+    def saved_venv(self) -> Path:
+        """Planning verifies the saved choice before falling back to the default."""
+        folder = self.recorded_venv()
+        if folder and (self.inspection or not self.tools_python_problem(folder)):
             return folder
         return self.tools_dir().joinpath(*VENV)
 
@@ -865,12 +869,17 @@ def detect(s: Session) -> dict[str, Any]:
     from copy import copy
     s = copy(s)
     s.inspection = True
+    recorded = s.recorded_venv()
     tools = {tool: (str(s.found(tool)) if s.found(tool) else None) for tool in TOOL_TITLES}
     questions = []
     for q in QUESTIONS:
         entry = {"id": q.id, "text": q.text(s), "suggested": q.suggest(s), "applies_now": q.applies(s)}
         if q.when:
             entry["when"] = q.when
+        if q.id == "tools_venv" and recorded:
+            entry.update(applies_now=not s.interpreter(s.tools_dir().joinpath(*VENV)).is_file(),
+                         saved=str(recorded), status="unverified",
+                         when="planning cannot use the saved venv and the default interpreter is absent")
         if q.options:
             entry["options"] = list(q.options)
         if q.kind == "tool":
@@ -1011,6 +1020,8 @@ def hook_change_needed(s: Session, root: Path, harness: str) -> bool:
         return True
     checker = skill_script(s, "scripts/context_management/check_hooks.py")
     args = python_command(s, checker, "--project-root", str(root), "--install", harness)
+    if not s.venv_python().is_file():
+        args.extend(["--planned-python", str(s.venv_python())])
     result = s.runner.run(args, env=child_env(s))
     if result.returncode:
         raise SetupStop((result.stdout or result.stderr or "Hook comparison failed").strip())
@@ -1895,15 +1906,31 @@ def self_test(work: Path) -> int:
     settings.parent.mkdir(parents=True)
     settings.write_text('{"permissions": {}}', encoding="utf-8")
     inspect = Session(sample)
+    from unittest.mock import patch
     expect("permissions_only", hook_change_needed(inspect, sample_root, "claude")
            and settings.read_text(encoding="utf-8") == '{"permissions": {}}')
     checker = skill_script(inspect, "scripts/context_management/check_hooks.py")
     run_checked(inspect, python_command(inspect, checker, "--project-root", str(sample_root),
                 "--install", "claude", "--apply"), "install fixture hooks")
-    expect("keep_installed", not hook_change_needed(inspect, sample_root, "claude")
-           and json.loads(settings.read_bytes())["permissions"] == {})
-    settings.write_text('{"hooks": {}}', encoding="utf-8")
-    expect("hook_conflict", "REFUSED" in stop_message(lambda: hook_change_needed(inspect, sample_root, "claude")))
+    with patch.object(inspect, "venv_python", return_value=Path(sys.executable)):
+        expect("keep_installed", not hook_change_needed(inspect, sample_root, "claude")
+               and json.loads(settings.read_bytes())["permissions"] == {})
+    for harness, relative in (("claude", ".claude/settings.local.json"), ("codex", ".codex/hooks.json")):
+        path = sample_root / relative
+        path.parent.mkdir(exist_ok=True)
+        preview = python_command(inspect, checker, "--project-root", str(sample_root), "--print-expected", harness,
+                                 "--planned-python", str(inspect.venv_python()))
+        path.write_text(run_checked(inspect, preview, "preview fixture hooks") + "\n", encoding="utf-8", newline="\n")
+        expect("recreate_venv_" + harness, not inspect.venv_python().exists()
+               and not hook_change_needed(inspect, sample_root, harness))
+        path.write_text('{"hooks": {}}', encoding="utf-8")
+        expect("planned_conflict_" + harness, "REFUSED" in stop_message(
+            lambda: hook_change_needed(inspect, sample_root, harness)))
+    denied = inspect.runner.run(python_command(inspect, checker, "--project-root", str(sample_root),
+                                "--install", "codex", "--planned-python", str(inspect.venv_python()), "--apply"),
+                                env=child_env(inspect))
+    expect("planned_preview_only", denied.returncode == 2 and "--planned-python" in denied.stderr
+           and path.read_text(encoding="utf-8") == '{"hooks": {}}')
     expect("selected_hooks", hook_targets(Session(sample, {"hooks": "claude"})) == ["claude"]
            and hook_targets(Session(sample, {"hooks": "n"})) == []
            and hook_targets(Session(sample, {"hooks": "y"})) == ["claude", "codex"])
@@ -2389,6 +2416,10 @@ def self_test(work: Path) -> int:
     kept_choice = Session(lm, runner=tv).tools_dir().joinpath(*TOOLS_VENV_FILE).read_text(encoding="utf-8")
     (own / "bin" / "python").write_text("fixture python 3 11\n", encoding="utf-8")
     aged = Session(lm, runner=tv)
+    before = len(tv.commands)
+    detection = next(q for q in detect(aged)["questions"] if q["id"] == "tools_venv")
+    expect("unverified_venv_question", detection["applies_now"] and detection["status"] == "unverified"
+           and detection["saved"] == str(own) and len(tv.commands) == before)
     expect("tools_venv_needs_python_3_12",
            "Python 3.11" in answer_refused and "Python 3.11" in save_refused and kept_choice.strip() == str(own)
            and aged.tools_venv() != own and question.applies(aged),

@@ -41,6 +41,8 @@ On Windows, plain `-Detect` lists candidate paths without running Python. Inspec
 
 When an inspection interpreter is supplied, read both `questions` and any `next_stage.questions` in the same report. Suggestions can change after choosing different roots. A machine without Python answers in two rounds: the first file holds `setup.ps1`'s questions (`DEVROOT`, `DEVSKILLS`, `DEVTOOLS`, `variable_scope`, `tools_venv`, `python`; `python` is not needed when `tools_venv` names an existing venv), and once the venv exists, detection with its approved interpreter prints `setup.py`'s. One file can hold both rounds' answers.
 
+Detection lists a saved tools venv as unverified. When the default interpreter is absent, include a fallback answer for `tools_venv` in case planning finds the saved selection unusable. A valid saved choice still takes precedence. Detection never runs a saved interpreter to answer this question.
+
 ## Checks before anything changes
 
 After the plan, and before anything is written, setup checks that the plan can be carried out. When it cannot, it prints "CHECKS FAILED, so nothing was changed" with one line per problem and exits with status 2:

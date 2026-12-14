@@ -14,7 +14,7 @@ tools:
     path: scripts/context_management/check_hooks.py
     purpose: "Check that this project's Claude Code and Codex hooks are installed as they should be, and that they fire."
     commands:
-      run: "python scripts/context_management/check_hooks.py [--clients {claude|codex-cli|codex-vscode}...] [--project-root <project-root>] [--print-expected {claude|codex}] [--install {claude|codex}] [--replace] [--apply] [--report <report>]"
+      run: "python scripts/context_management/check_hooks.py [--clients {claude|codex-cli|codex-vscode}...] [--project-root <project-root>] [--planned-python <planned-python>] [--print-expected {claude|codex}] [--install {claude|codex}] [--replace] [--apply] [--report <report>]"
       self_test: "python scripts/context_management/check_hooks.py --self-test --work <work>"
     tags: [implementation]
     lint: none

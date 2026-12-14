@@ -72,8 +72,8 @@ def codex_home() -> Path:
     return Path(os.environ["CODEX_HOME"]) if os.environ.get("CODEX_HOME") else home() / ".codex"
 
 
-def expected(harness: str, root: Path) -> dict:
-    py, script = interpreter(), root / "context" / "scripts" / "context_hooks.py"
+def expected(harness: str, root: Path, planned_python: Path | None = None) -> dict:
+    py, script = planned_python or interpreter(), root / "context" / "scripts" / "context_hooks.py"
     if harness == "claude":
         def handler(part=None, block=False):
             args = ["-X", "utf8", "-I", "-B", script.as_posix(), "--harness", "claude", "--project-root", root.as_posix()]
@@ -493,10 +493,10 @@ def decode_json_bytes(raw: bytes):
     return text, problems
 
 
-def install_plan(harness: str, root: Path, replace: bool):
+def install_plan(harness: str, root: Path, replace: bool, planned_python: Path | None = None):
     """What --install does to the harness's hook file: (action, path, the bytes to write or None, why). The action is
     CREATE, UPDATE, REPAIR, KEEP or REFUSED."""
-    wanted = expected(harness, root)
+    wanted = expected(harness, root, planned_python)
     path = root / HOOK_FILES[harness]
     if not path.exists():
         return "CREATE", path, file_bytes(wanted), "from the expected hooks"
@@ -536,9 +536,9 @@ def install_plan(harness: str, root: Path, replace: bool):
                                              if harness == "claude" else "replacing the file")
 
 
-def install(harness: str, root: Path, replace: bool, apply: bool, out=print) -> int:
+def install(harness: str, root: Path, replace: bool, apply: bool, out=print, *, planned_python=None) -> int:
     """Print the plan for the harness's hook file and, with apply, write it. Exit status 1 when it is refused."""
-    action, path, data, detail = install_plan(harness, root, replace)
+    action, path, data, detail = install_plan(harness, root, replace, planned_python)
     out(f"{action:<8} {path}: {detail}")
     if action == "REFUSED":
         out("Nothing was written.")
@@ -704,6 +704,7 @@ def main() -> int:
     parser.add_argument("--clients", nargs="+", choices=["claude", *CLIENT_NAMES],
                         help="require live evidence for these clients only")
     parser.add_argument("--project-root", type=Path)
+    parser.add_argument("--planned-python", type=Path, help="absolute interpreter path for a preview only")
     parser.add_argument("--print-expected", choices=("claude", "codex"))
     parser.add_argument("--install", choices=("claude", "codex"),
                         help="plan that harness's hook file from the expected one; --apply writes it")
@@ -753,11 +754,14 @@ def run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     root = args.project_root.resolve()
     if args.clients and (args.install or args.print_expected):
         parser.error("--clients is for verification only")
+    if args.planned_python is not None and (args.apply or not args.planned_python.is_absolute()
+                                            or not (args.install or args.print_expected)):
+        parser.error("--planned-python needs an absolute path and --install or --print-expected without --apply")
     if args.install:
-        return install(args.install, root, args.replace, args.apply)
+        return install(args.install, root, args.replace, args.apply, planned_python=args.planned_python)
     if args.print_expected:
         # Bytes, so Windows does not turn the line endings into CRLF when the output is saved as the hook file.
-        sys.stdout.buffer.write((json.dumps(expected(args.print_expected, root), indent=2) + "\n").encode("utf-8"))
+        sys.stdout.buffer.write((json.dumps(expected(args.print_expected, root, args.planned_python), indent=2) + "\n").encode("utf-8"))
         return 0
     rows = check(root, args.clients or ())
     width = max(len(r[1]) for r in rows)

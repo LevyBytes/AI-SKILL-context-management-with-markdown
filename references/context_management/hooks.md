@@ -49,6 +49,8 @@ The script reads `context/OWNER_DECISIONS.md`, `context/UNIVERSAL.md`, the topic
 
 ## Install and check
 
+When rebuilding a missing tools venv, setup previews each selected harness with `--planned-python` and the absolute path the interpreter will have. This option only renders or compares expected hooks. It cannot be used with `--apply`. Installation and live checks use the interpreter running the command.
+
 ```sh
 python context/scripts/check_hooks.py --project-root . --install claude
 python context/scripts/check_hooks.py --project-root . --install codex
