@@ -789,21 +789,39 @@ def codex_home() -> Path:
     return Path(value) if value else Path(os.path.expanduser("~")) / ".codex"
 
 
-def check_hook_setup(report: Report, manifest: dict[str, Any], root: Path) -> None:
+def hook_command(manifest=None) -> str:
+    """Run from the project root with the tools venv, retaining a symlink to its interpreter."""
+    shell = ((manifest or {}).get("context") or {}).get("command_shell")
+    if shell == "powershell" or (shell is None and os.name == "nt"):
+        executable = "& '" + sys.executable.replace("'", "''") + "'"
+    else:
+        import shlex
+        executable = shlex.quote(Path(sys.executable).as_posix())
+    return f"{executable} -X utf8 -I -B context/scripts/check_hooks.py --project-root ."
+
+
+def check_hook_setup(report: Report, manifest: dict[str, Any], root: Path, clients=None) -> None:
     """The owner's steps after setup: each harness's hook file and Codex's trust in the project. Until they are taken
     the rows are not run, with the step that takes them, rather than failed; a hook file the harness cannot read
     fails. check_hooks.py compares every handler and whether the hooks fire."""
     providers = manifest.get("providers") if isinstance(manifest.get("providers"), dict) else {}
+    ignored = unselected(clients) if clients is not None else set()
     for harness, relative in HOOK_FILES.items():
         if harness not in providers:
             continue
         code, path = f"hooks_{harness}", root / relative
-        install = f"once the owner approves, run python context/scripts/check_hooks.py --install {harness} --apply"
+        if code in ignored:
+            report.skip(code, "client outside the requested scope")
+            continue
+        install = f"once the owner approves, run {hook_command(manifest)} --install {harness} --apply"
         if not path.is_file():
             report.not_run(code, f"{relative} is missing, so no {harness} hook runs; {install}")
             continue
         try:
             data = json.loads(path.read_bytes().decode("utf-8"))
+        except OSError as exc:
+            report.fail(code, f"cannot read {relative}: {exc}")
+            continue
         except (UnicodeDecodeError, ValueError) as exc:
             report.fail(code, f"{relative} is not UTF-8 JSON without a byte order mark, so {harness} reads no hook from "
                               f"it ({exc}); {install}, which rewrites it")
@@ -814,6 +832,9 @@ def check_hook_setup(report: Report, manifest: dict[str, Any], root: Path) -> No
         else:
             report.not_run(code, f"{relative} holds no hook that runs context_hooks.py; {install}")
     if "codex" not in providers:
+        return
+    if "codex_project_trust" in ignored:
+        report.skip("codex_project_trust", "client outside the requested scope")
         return
     config = codex_home() / "config.toml"
     effect = ("Codex ignores the project's .codex/config.toml and .codex/hooks.json until the project is trusted, so "
@@ -980,7 +1001,67 @@ def check_main_documents(root: Path, context: dict[str, Any], inputs: Inputs, re
         report.fail("main_document_routes", str(exc))
 
 
-def validate_setup(manifest_path: Path, project_root: Path) -> Report:
+def machine_problems():
+    """Inspect configuration without executing a recorded interpreter."""
+    problems = []
+    for key in ("DEVROOT", "DEVSKILLS", "DEVTOOLS"):
+        value = os.environ.get(key, "")
+        if not value or not Path(value).is_absolute() or not Path(value).is_dir():
+            problems.append(f"{key} is missing or not an absolute directory")
+    tools = os.environ.get("DEVTOOLS")
+    if tools and Path(tools).is_absolute():
+        marker = Path(tools) / "cm-setup" / "tools-venv.txt"
+        venv = Path(tools) / "Python" / "venvs" / "cm"
+        try:
+            if marker.exists():
+                venv = Path(marker.read_text(encoding="utf-8-sig").strip())
+            if not venv.is_absolute() or not (venv / "pyvenv.cfg").is_file():
+                problems.append(f"missing tools venv or invalid selection at {marker}")
+            elif not same_path(sys.prefix, venv):
+                problems.append(f"run this check with the selected tools venv {venv}, currently {sys.prefix}")
+        except (OSError, ValueError) as error:
+            problems.append(f"cannot read {marker}: {error}")
+    return problems
+
+
+def combined_checks(report, root, clients):
+    problems = machine_problems()
+    for client in clients:
+        if client == "codex-cli" and not shutil.which("codex"):
+            problems.append("codex is missing from PATH for the requested CLI")
+    if problems:
+        report.fail("machine_setup", "; ".join(problems) + ". Run master setup detection first")
+    else:
+        report.pass_("machine_setup", "roots and selected tools interpreter match")
+    if "manifest_json" in report.failed_codes or not root.is_dir():
+        report.not_run("live_hooks", "repair the manifest and project root first")
+        return
+    # Load the skill's trusted checker, never Python from the candidate project.
+    source = Path(__file__).resolve().parent / "context_management" / "check_hooks.py"
+    spec = importlib.util.spec_from_file_location("setup_hooks", source)
+    checker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(checker)
+    for status, name, detail, fix in checker.check(root, clients):
+        code = "live_" + re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+        report.add({"PASS": "passed", "FAIL": "failed", "WARN": "not-run"}[status], code,
+                   detail + (f". Next: {fix}" if fix else ""))
+
+
+def unselected(clients):
+    ignored = set()
+    if "claude" not in clients:
+        ignored.add("hooks_claude")
+    if not any(client.startswith("codex") for client in clients):
+        ignored.update(("hooks_codex", "codex_project_trust"))
+    return ignored
+
+
+def incomplete(report, clients):
+    ignored = unselected(clients) | {"terminal_runtime", "setup_idempotence"}
+    return any(row.status in ("failed", "not-run") and row.code not in ignored for row in report.checks)
+
+
+def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Report:
     report = Report()
     # Reported here rather than by main, so the validation setup runs after --apply counts the same checks.
     report.pass_("python_version", f"validator ran with Python {sys.version.split()[0]}")
@@ -1845,7 +1926,7 @@ def validate_setup(manifest_path: Path, project_root: Path) -> Report:
                 report.pass_("skill_links", "every manifest skill link resolves to its skill folder")
     except ValueError as exc:
         report.fail("skill_links", str(exc))
-    check_hook_setup(report, manifest, root)
+    check_hook_setup(report, manifest, root, clients)
     report.not_run("setup_idempotence", "setup was not run a second time; only the manifest's statement that a second run changes nothing was checked")
 
     inputs.unchanged(report)
@@ -2444,6 +2525,18 @@ def run_self_test(work: Path) -> int:
     if os.path.commonpath((canonical(work), canonical(temporary))) != canonical(work):
         raise RuntimeError("a sample folder is outside the --work folder")
     summary = Report()
+    probe = Report()
+    probe.pass_("context_placeholders", "filled")
+    probe.not_run("hooks_codex", "not selected")
+    independent = not incomplete(probe, ["claude"]) and incomplete(probe, ["codex-cli"])
+    probe.not_run("live_claude_hooks_fired", "missing")
+    (summary.pass_ if independent and incomplete(probe, ["claude"]) else summary.fail)(
+        "combined_scope", "require missing live evidence only for selected clients")
+    probe.fail("machine_setup", "missing DEVTOOLS")
+    (summary.pass_ if incomplete(probe, ["codex-cli"]) else summary.fail)(
+        "machine_missing", "project success cannot conceal missing machine state")
+    (summary.pass_ if "--project-root ." in hook_command() and "-I -B" in hook_command() else summary.fail)(
+        "resolved_command", hook_command())
     # A skill source's root may name its folder through an environment variable, which must hold an absolute folder.
     saved = os.environ.get("FIXTURE_SKILLS_ROOT")
     try:
@@ -2518,6 +2611,33 @@ def run_self_test(work: Path) -> int:
         (hook_root / ".codex" / "hooks.json").write_bytes(handler)
         (codex_folder / "config.toml").write_bytes(f"[projects.'{hook_root}']\ntrust_level = \"trusted\"\n".encode("utf-8"))
         after = hook_rows()
+        from unittest.mock import patch
+        original_read = Path.read_bytes
+        attempts = []
+        def deny_codex(path):
+            if path.name == "hooks.json":
+                attempts.append(path)
+                raise PermissionError("fixture")
+            return original_read(path)
+        with patch.object(Path, "read_bytes", deny_codex):
+            scoped = Report()
+            check_hook_setup(scoped, {"providers": {"codex": {}}}, hook_root, ["claude"])
+            skipped = not attempts and scoped.count("skipped") == 2
+            check_hook_setup(scoped, {"providers": {"codex": {}}}, hook_root, ["codex-cli"])
+        (summary.pass_ if skipped and "hooks_codex" in scoped.failed_codes else summary.fail)(
+            "selected_hook_reads", "only a selected unreadable file fails")
+        with patch.dict(os.environ, DEVTOOLS=str(temporary)):
+            marker = temporary / "cm-setup" / "tools-venv.txt"
+            marker.parent.mkdir()
+            selected = temporary / "venv"
+            (selected / "alias").mkdir(parents=True)
+            (selected / "pyvenv.cfg").touch()
+            marker.write_text(str(selected / "alias" / ".."), encoding="utf-8")
+            with patch.object(sys, "prefix", str(selected)):
+                matched = not any("selected tools venv" in problem for problem in machine_problems())
+            with patch.object(sys, "prefix", str(temporary)):
+                matched = matched and any("selected tools venv" in problem for problem in machine_problems())
+        (summary.pass_ if matched else summary.fail)("venv_alias", "equivalent directory spellings match")
     finally:
         if saved is None:
             os.environ.pop("CODEX_HOME", None)
@@ -2753,6 +2873,8 @@ def run_self_test(work: Path) -> int:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--clients", nargs="+", choices=("claude", "codex-cli", "codex-vscode"),
+                        help="add machine and live checks for these clients and fail on missing evidence")
     parser.add_argument("--manifest", type=Path, help="the setup manifest")
     parser.add_argument("--project-root", type=Path, help="the project's context root; it must equal project.context_root")
     parser.add_argument("--report", type=Path, help="also save the output to this new file, headed by the command "
@@ -2788,12 +2910,20 @@ def validate_main(args: argparse.Namespace) -> int:
         print("SUMMARY passed=0 failed=1 skipped=0 not-run=0")
         return 2
     try:
-        report = validate_setup(Path(os.path.abspath(args.manifest)), Path(os.path.abspath(args.project_root)))
+        report = validate_setup(Path(os.path.abspath(args.manifest)), Path(os.path.abspath(args.project_root)), args.clients)
+        if args.clients:
+            combined_checks(report, args.project_root.resolve(), args.clients)
     except Exception as exc:  # Refuse unsafe input without emitting a traceback-only result.
         print(f"FAILED   validator_exception: {type(exc).__name__}: {exc}")
         print("SUMMARY passed=0 failed=1 skipped=0 not-run=0")
         return 2
     emit(report)
+    if args.clients:
+        pending = incomplete(report, args.clients)
+        print("MACHINE + PROJECT + CLIENTS:", "INCOMPLETE" if pending else "CHECKS PASSED",
+              "(terminal, repeat apply and owner decisions require separate evidence)")
+        return int(pending)
+    print("PROJECT ONLY: machine and client execution were not verified. Use --clients for combined checks.")
     return 1 if report.count("failed") else 0
 
 

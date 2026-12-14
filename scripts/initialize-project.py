@@ -270,6 +270,7 @@ PLACEHOLDERS_LEFT = 3
 @dataclass
 class Plan:
     root: Path
+    hook_clients: list[str] | None = None
     folders: list[Path] = field(default_factory=list)
     writes: dict[Path, bytes] = field(default_factory=dict)
     links: list[tuple[Path, Path]] = field(default_factory=list)
@@ -854,7 +855,7 @@ HOOKS_TRIGGER = ("Open when a `[context hooks]` block, prompt line, Stop request
                  "changing either harness's hook file")
 
 
-def task_routes(router: Path, root: Path, docs: Path, form: CommandForm) -> str:
+def task_routes(router: Path, root: Path, docs: Path, form: CommandForm, clients: list[str] | None) -> str:
     """The router lines to the task list and the hooks manual, each with its command; none when the context folder is
     not context/, the only folder tasks.py and the hook scripts read."""
     if V.canonical(docs) != V.canonical(root / "context"):
@@ -863,12 +864,16 @@ def task_routes(router: Path, root: Path, docs: Path, form: CommandForm) -> str:
     tasks = docs / TASKS_FILE
     label = os.path.relpath(tasks, root).replace(os.sep, "/")
     run = code_span(f"{tool_command(docs / 'scripts' / 'tasks.py', form)} --project-root {project}")
-    check = code_span(f"{tool_command(docs / 'scripts' / 'check_hooks.py', form)} --project-root {project}")
+    hook_help = "No hook clients were selected."
+    if clients != []:
+        scope = " --clients " + " ".join(clients) if clients else ""
+        check = code_span(f"{tool_command(docs / 'scripts' / 'check_hooks.py', form)} --project-root {project}{scope}")
+        target = "selected clients" if clients else "both harnesses"
+        hook_help = f"{check} checks that hooks are installed and firing for {target}."
     return (
         f"- [{label}]({relative_link(router, tasks)}): {TASKS_TRIGGER}; {run} records tasks "
         "from one JSON call on stdin, and its `--schema` lists the calls.\n"
-        f"- [Hooks]({relative_link(router, docs / 'manuals' / 'hooks.md')}): {HOOKS_TRIGGER}; {check} "
-        "checks that both harnesses' hooks are installed and firing.\n"
+        f"- [Hooks]({relative_link(router, docs / 'manuals' / 'hooks.md')}): {HOOKS_TRIGGER}. {hook_help}\n"
     )
 
 
@@ -952,7 +957,7 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
             harness = harness_name(router_name)
             note = (
                 f"Hand-maintained router. Keep every section except {owned} identical in {router_list}; "
-                f"{harness} alone updates {owned} here."
+                f"Setup fills initial objectives from owner approved text. After setup {harness} alone updates {owned} here."
             )
             # The document routes in the owner's order: the tree documents as TREE_LINTS lists them, then the decisions.
             tree_routes = "\n".join(tree_route(router, root, docs, trees[kind][0], kind, form) for kind in TREE_TOOLS)
@@ -975,7 +980,7 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
                 values["__CHECKPOINT_PATH__"] = relative_link(router, checkpoints[router_name])
             text = template
             text = text.replace("__TREE_ROUTES__", tree_routes)
-            text = text.replace("__TASK_ROUTES__\n", task_routes(router, root, docs, form))
+            text = text.replace("__TASK_ROUTES__\n", task_routes(router, root, docs, form, plan.hook_clients))
             for token, value in values.items():
                 text = text.replace(token, value)
             document(router, text, "router", f"Open before starting or resuming {harness} work in this project.")
@@ -1206,7 +1211,10 @@ def build_plan(manifest_path: Path, root: Path, name_prefix: str | None = None, 
             updated = answered
             changes.append(f"workspace.python_venv {json.dumps(venv)}, the owner's answer")
     manifest = check_manifest(copy.deepcopy(updated) if updated is not None else data, root)
-    plan = Plan(root=root)
+    plan = Plan(root=root, hook_clients=manifest["context"].get("hook_clients"))
+    if plan.hook_clients is not None and (not isinstance(plan.hook_clients, list) or
+            any(name not in ("claude", "codex-cli", "codex-vscode") for name in plan.hook_clients)):
+        raise SetupError("context.hook_clients must list clients from claude, codex-cli and codex-vscode")
     if updated is not None and updated != data:
         plan.writes[manifest_path] = json_bytes(updated)
         plan.act("UPDATE", manifest_path, "; ".join(changes))
@@ -1300,7 +1308,7 @@ def execute(builder: Callable[..., Plan], manifest_path: Path, apply: bool, out:
     except (OSError, SetupError) as exc:
         out(f"FAILED   {exc}")
         return 1
-    report = V.validate_setup(Path(os.path.abspath(manifest_path)), plan.root)
+    report = V.validate_setup(Path(os.path.abspath(manifest_path)), plan.root, plan.hook_clients)
     repeat_check(report, builder, plan.root)
     for check in report.checks:
         out(f"{check.status.upper():8} {check.code}: {check.detail}")
@@ -1308,12 +1316,12 @@ def execute(builder: Callable[..., Plan], manifest_path: Path, apply: bool, out:
     remaining = report.failed_codes - {"context_placeholders"}
     if remaining:
         return 1
-    for number, step in enumerate(closing_steps(report, manifest_path), 1):
+    for number, step in enumerate(closing_steps(report, manifest_path, plan.hook_clients), 1):
         out(f"NEXT     {number}. {step}")
     return PLACEHOLDERS_LEFT if "context_placeholders" in report.failed_codes else 0
 
 
-def closing_steps(report: V.Report, manifest_path: Path) -> list[str]:
+def closing_steps(report: V.Report, manifest_path: Path, clients=None) -> list[str]:
     """What is still open after setup and who does it, in order: setup writes no hook file and cannot trust the
     project for either harness, because each needs the owner."""
     statuses = {check.code: check.status for check in report.checks}
@@ -1322,25 +1330,36 @@ def closing_steps(report: V.Report, manifest_path: Path) -> list[str]:
         launcher = bool((manifest.get("launcher") or {}).get("enabled"))
     except (OSError, ValueError, AttributeError):
         launcher = False
+        manifest = {}
+    command = V.hook_command(manifest)
+    if clients is None:
+        clients = [name for name in ("claude", "codex-cli", "codex-vscode")
+                   if "hooks_" + name.split("-")[0] in statuses]
+    harnesses = {name.split("-")[0] for name in clients}
     steps = []
     if statuses.get("context_placeholders") == "failed":
         steps.append("(agent, with the owner's content) replace the listed __PLACEHOLDER__ text, then run "
                      "validate-project-setup.py")
-    missing = [harness for harness in ("claude", "codex") if statuses.get(f"hooks_{harness}") == "not-run"]
+    missing = [harness for harness in ("claude", "codex") if harness in harnesses and statuses.get(f"hooks_{harness}") == "not-run"]
     if missing:
         steps.append("(owner approves, agent runs) install the hook files: " + "; ".join(
-            f"python context/scripts/check_hooks.py --install {harness} --apply" for harness in missing))
-    if "codex_project_trust" in statuses and statuses["codex_project_trust"] != "passed":
+            f"{command} --install {harness} --apply" for harness in missing))
+    if "codex" in harnesses and "codex_project_trust" in statuses and statuses["codex_project_trust"] != "passed":
         steps.append("(owner) trust the project in Codex, which ignores .codex/config.toml and .codex/hooks.json until then")
-    if "hooks_codex" in statuses:
-        steps.append("(owner) allow the project's hooks in each Codex client: Settings > Hooks or Review hooks in the "
-                     "VS Code extension, /hooks in the CLI")
-    if "hooks_claude" in statuses:
+    if "codex" in harnesses:
+        actions = []
+        if "codex-vscode" in clients:
+            actions.append("Settings > Hooks or Review hooks in the VS Code extension")
+        if "codex-cli" in clients:
+            actions.append("/hooks in the CLI")
+        steps.append("(owner) allow the project's hooks in " + " and ".join(actions))
+    if "claude" in harnesses:
         steps.append("(owner) accept the folder's workspace trust in Claude Code")
     if launcher:
         steps.append("(owner) close the VS Code window and open the project again with its launcher")
-    if "hooks_claude" in statuses or "hooks_codex" in statuses:
-        steps.append("(agent) start a new session in each harness and run python context/scripts/check_hooks.py")
+    if clients:
+        steps.append("(agent) start a new session in each selected client, send a message, let the turn finish "
+                     f"and run {command} --clients {' '.join(clients)}")
     return steps
 
 
@@ -1554,6 +1573,25 @@ def run_self_test(work: Path) -> int:
         status = initialize(manifest, root, apply=True, out=printed.append)
         codes = failed_codes(manifest, root)
         steps = [line for line in printed if line.startswith("NEXT ")]
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            def routes(selection):
+                return task_routes(root / name, root, root / "context", command_form({}), selection)
+            expect("hook_scope_" + name, "--clients claude" in routes(["claude"])
+                   and "--clients codex-cli codex-vscode" in routes(["codex-cli", "codex-vscode"])
+                   and "check_hooks.py" not in routes([]) and "[Hooks]" in routes([])
+                   and "check_hooks.py" in routes(None) and "--clients" not in routes(None),
+                   "router respects explicit, empty and omitted client selections")
+        check = V.Report()
+        for name in ("hooks_claude", "hooks_codex", "codex_project_trust"):
+            check.not_run(name, "missing")
+        for shell in COMMAND_SHELLS:
+            scope_file = temporary / f"scope-{shell}.json"
+            scope_file.write_text(json.dumps({"context": {"command_shell": shell}}), encoding="utf-8")
+            only = " ".join(closing_steps(check, scope_file, ["claude"]))
+            expect("scope_" + shell, "--install claude" in only and "--clients claude" in only
+                   and "codex" not in only.lower() and (only.count("& '") == 2 if shell == "powershell" else "& '" not in only),
+                   "only Claude installation and verification in the configured shell")
+            expect("no_hooks_" + shell, not closing_steps(check, scope_file, []), "no hooks selected")
         expect(
             "init_closing_list",
             len(steps) == 7 and "--install claude --apply" in steps[1] and "--install codex --apply" in steps[1]
@@ -2487,6 +2525,9 @@ def setup_main(args: argparse.Namespace) -> int:
             except EOFError:
                 print("STOPPED  the input ended before the venv question was answered; nothing was changed")
                 return 1
+    for problem in V.machine_problems():
+        print(f"WARNING  machine_setup: {problem}. For combined setup run master detection before applying.")
+    print("PROJECT ONLY: verify machine and live hooks separately with validate-project-setup.py --clients.")
     if venv is NOT_ASKED:
         return initialize(manifest_path, root, args.apply, name_prefix=args.name_prefix)
     if not args.apply:

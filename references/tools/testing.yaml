@@ -5,7 +5,7 @@ tools:
     path: scripts/testing/self_tests.py
     purpose: "Run the self-tests of a codebase's scripts: all of them, or only those that new and modified files can affect."
     commands:
-      run: "python scripts/testing/self_tests.py [--root <root>] [--changed] [--files <files>] [--exclude <exclude>]"
+      run: "python scripts/testing/self_tests.py [--root <root>] [--changed] [--files <files>...] [--exclude <exclude>]"
       self_test: "python scripts/testing/self_tests.py --self-test --work <work>"
     tags: [implementation]
     lint: none

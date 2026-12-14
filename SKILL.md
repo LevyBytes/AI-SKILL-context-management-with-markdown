@@ -3,10 +3,13 @@ name: context-management-with-markdown
 description: "Use when setting up a machine or a project's context for Claude Code and Codex in plain Markdown, without plugins, or restructuring or checking it and its VS Code workspace: a master setup that sets DEVROOT, DEVSKILLS and DEVTOOLS and installs Python, VS Code, Git, Claude Code or Codex where missing; short AGENTS.md and CLAUDE.md routers; feature, blocker, gotcha, debrief, vulnerability, universal rule and definition documents; checkpoints; an approved task list with session hooks; owner rules citing session log lines; single-root, split-root or hub workspaces; project setup from a manifest; skill links; recycling removed files with their SHA-256; session log copies; per-provider access and temp folders; folder layout; keeping context current; YouTube transcripts and text read from video frames as research evidence; and a Windows launcher giving each VS Code window its own Claude temp folder. Not for ordinary documentation edits, just opening a workspace, writing source code, deploying a skill or publishing."
 license: Apache-2.0
 metadata:
-  last-updated: "2026-12-07"
+  last-updated: "2026-12-14"
 ---
 
 # Context Router
+
+- Open first when setting up or resuming a machine or project, or deciding whether the requested clients are ready. [Setup and recovery](references/setup-readiness.md).
+- Open when recovering machine choices, inspecting tools or caches, or planning maintenance. [Machine preferences and maintenance](references/machine-maintenance.md).
 
 - Open when designing short routers with sections both harnesses share and sections for each one, deciding where each kind of fact lives and where the main definition, universal rule, feature, blocker, gotcha, debrief and vulnerability documents go, or keeping a checkpoint, resuming after compaction or spotting stale context. [Context management](references/context-management.md).
 - Open when choosing to use LevyBytes’s optional SAVMI framework for product design, guided iteration, verification, work management or improvement. [SAVMI (AGPL-3.0-only)](references/savmi.md).

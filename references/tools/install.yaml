@@ -14,7 +14,7 @@ tools:
     path: scripts/install/setup.py
     purpose: "Set up context management for Claude Code and Codex: path variables, tools, this skill, skill links and a project."
     commands:
-      run: "python scripts/install/setup.py [--detect] [--answers <answers>] [--apply]"
+      run: "python scripts/install/setup.py [--optional] [--maintain] [--detect] [--answers <answers>] [--apply]"
       self_test: "python scripts/install/setup.py --self-test --work <work>"
     tags: [implementation]
     lint: none

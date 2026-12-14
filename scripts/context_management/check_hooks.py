@@ -11,7 +11,7 @@ The expected hooks run context/scripts/context_hooks.py by absolute paths, with 
 run it with the project's Python. Claude Code's go in .claude/settings.local.json and Codex's in .codex/hooks.json.
 Static checks compare the installed files with the expected ones field by field and read the harness settings that can
 stop hooks from loading or make them run twice. The live check reads work/hooks/runs.log for the events each harness has
-fired since its hook file last changed, because neither Claude Code's workspace trust nor Codex's trust in each hook can
+fired since the latest hook or tools environment change, because neither Claude Code's workspace trust nor Codex's trust in each hook can
 be read from a file. For Codex it also names the client of each session, such as the VS Code extension or the terminal,
 from the session_meta line of the session's rollout file under the Codex sessions folder, so a run in one client is not
 taken as proof for another. Codex keeps hook trust per hooks.json path as each client spells it, and on Windows the VS
@@ -72,8 +72,8 @@ def codex_home() -> Path:
     return Path(os.environ["CODEX_HOME"]) if os.environ.get("CODEX_HOME") else home() / ".codex"
 
 
-def expected(harness: str, root: Path) -> dict:
-    py, script = interpreter(), root / "context" / "scripts" / "context_hooks.py"
+def expected(harness: str, root: Path, planned_python: Path | None = None) -> dict:
+    py, script = planned_python or interpreter(), root / "context" / "scripts" / "context_hooks.py"
     if harness == "claude":
         def handler(part=None, block=False):
             args = ["-X", "utf8", "-I", "-B", script.as_posix(), "--harness", "claude", "--project-root", root.as_posix()]
@@ -267,20 +267,50 @@ def codex_clients(root: Path, since: datetime, runs: list):
                    sessions.items()), key=lambda item: (item[3], item[0]))
 
 
-def check(root: Path):
-    rows = []
+CLIENT_NAMES = {"codex-cli": {"codex-tui", "codex_cli_rs", "codex_cli"},
+                "codex-vscode": {"codex_vscode"}}
 
-    def row(status, name, detail, fix=""):
-        rows.append((status, name, detail, fix))
 
-    py = interpreter()
-    script = root / "context" / "scripts" / "context_hooks.py"
-    for path, name in ((py, "interpreter"), (script, "hook script")):
-        row("PASS" if path.is_file() else "FAIL", name, str(path), "" if path.is_file() else "restore the file")
-        if " " in str(path):
-            row("FAIL", name + " path", "contains a space", "use a path without spaces; the Codex command is unquoted")
-    # Claude Code
-    local = root / ".claude" / "settings.local.json"
+def selected_sessions(sessions, requested):
+    """Sessions are oldest first. Keep the latest for each requested client, including silent sessions."""
+    newest = {}
+    for session, client, _, _ in sessions:
+        for key, origins in CLIENT_NAMES.items():
+            if key in requested and client.split(" ")[0] in origins:
+                newest[key] = session
+    return newest
+
+
+def client_evidence(newest, requested, runs):
+    for key in CLIENT_NAMES:
+        if key not in requested:
+            continue
+        session = newest.get(key)
+        events = [r.get("event") for r in runs if session and r.get("session") == session]
+        missing = [event for event in EVERY_TURN if event not in events]
+        detail = f"{session[:8]}: {len(events)} runs" if session else "no session observed"
+        if missing:
+            detail += "; missing " + ", ".join(missing)
+        yield ("WARN" if missing else "PASS", key + " session", detail,
+               "allow hooks, start a fresh session, send a message and let it finish" if missing else "")
+
+
+def selected_rows(rows, clients):
+    """Retain shared checks and evidence for each requested client only."""
+    labels = {"terminal": "codex-cli", "VS Code extension": "codex-vscode"}
+    for status, name, detail, fix in rows:
+        if name.startswith("claude ") and "claude" not in clients:
+            continue
+        if name.startswith(("codex ", "codex-")) and not set(clients).intersection(CLIENT_NAMES):
+            continue
+        if name.startswith("codex trust, ") and labels.get(name.split(", ")[1], "all") not in (*clients, "all"):
+            continue
+        if name == "codex clients":
+            continue
+        yield status, name, detail, fix
+
+
+def check_claude(root, local, row):
     data, error = load_json(local)
     if error:
         row("FAIL", "claude hooks file", f"{local}: {error}", "write it from --print-expected claude")
@@ -306,8 +336,9 @@ def check(root: Path):
         ok = parsed >= CLAUDE_MIN
         row("PASS" if ok else "FAIL", "claude version", f"{version}; onFailure needs 2.1.295",
             "" if ok else "update Claude Code")
-    # Codex
-    hooks_file = root / ".codex" / "hooks.json"
+
+
+def check_codex(root, hooks_file, row):
     data, error = load_json(hooks_file)
     if error:
         row("FAIL", "codex hooks file", f"{hooks_file}: {error}", "write it from --print-expected codex")
@@ -341,6 +372,28 @@ def check(root: Path):
     user_hooks, _ = load_json(codex_home() / "hooks.json")
     if user_hooks and mentions_script(user_hooks):
         row("FAIL", "codex double run", f"{codex_home() / 'hooks.json'} also runs context_hooks.py", "remove it there")
+
+
+def check(root: Path, requested=()):
+    rows = []
+
+    def row(status, name, detail, fix=""):
+        rows.append((status, name, detail, fix))
+
+    claude = not requested or "claude" in requested
+    codex = not requested or bool(set(requested).intersection(CLIENT_NAMES))
+    py = interpreter()
+    script = root / "context" / "scripts" / "context_hooks.py"
+    for path, name in ((py, "interpreter"), (script, "hook script")):
+        row("PASS" if path.is_file() else "FAIL", name, str(path), "" if path.is_file() else "restore the file")
+        if codex and " " in str(path):
+            row("FAIL", name + " path", "contains a space", "use a path without spaces; the Codex command is unquoted")
+    local = root / HOOK_FILES["claude"]
+    hooks_file = root / HOOK_FILES["codex"]
+    if claude:
+        check_claude(root, local, row)
+    if codex:
+        check_codex(root, hooks_file, row)
     # Records
     try:
         problems = task_list.validate(task_list.read_list(root / "context" / task_list.LIST_FILE), root)
@@ -357,28 +410,45 @@ def check(root: Path):
                 runs.append(json.loads(line))
             except ValueError:
                 continue
+    # Recreating a venv can leave identical hook commands but invalidates the old runtime evidence.
+    config = Path(sys.prefix) / "pyvenv.cfg"
+    environment_time = config.stat().st_mtime if config.is_file() else 0
     for harness, path, events in (("claude", local, CLAUDE_EVENTS), ("codex", hooks_file, CLAUDE_EVENTS)):
-        if not path.exists():
+        if (harness == "claude" and not claude) or (harness == "codex" and not codex) or not path.exists():
             continue
-        since = datetime.fromtimestamp(path.stat().st_mtime).astimezone()
-        mine = [r for r in runs if r.get("harness") == harness and (task_list.when(r.get("at")) or since) >= since]
+        hook_time = path.stat().st_mtime
+        since = datetime.fromtimestamp(max(hook_time, environment_time)).astimezone()
+        mine = [r for r in runs if r.get("harness") == harness and (at := task_list.when(r.get("at")))
+                and at.tzinfo is not None and at >= since]
+        if harness == "codex":
+            clients = codex_clients(root, since, mine)
+            if requested:
+                latest = selected_sessions(clients, requested)
+                mine = [r for r in mine if r.get("session") in latest.values()]
+                for evidence in client_evidence(latest, requested, mine):
+                    row(*evidence)
         fired = {r.get("event") for r in mine}
+        window = "in selected sessions" if harness == "codex" and requested else "since install"
+        if environment_time > hook_time:
+            window = "since tools environment change"
         errors = [r for r in mine if str(r.get("result", "")).startswith("error")]
         if errors:
-            row("FAIL", f"{harness} hook errors", f"{len(errors)} since install; last: {errors[-1]['result'][:120]}",
+            row("FAIL", f"{harness} hook errors", f"{len(errors)} {window}; last: {errors[-1]['result'][:120]}",
                 "read work/hooks/runs.log and fix the script")
         step = re.compile(r", (?:let through after|step failed:) ")   # whether the call ran or a guard denied it
         let_through = [r for r in mine if step.search(str(r.get("result", "")))]
         if let_through:   # a gate, delivery or reminder failure: the decision stood, but that step did not run
-            row("WARN", f"{harness} hook steps failed", f"{len(let_through)} since install; last: "
+            row("WARN", f"{harness} hook steps failed", f"{len(let_through)} {window}; last: "
                 f"{step.split(let_through[-1]['result'], 1)[1][:120]}",
                 "read work/hooks/runs.log and fix the script")
+        if harness == "codex" and requested:
+            continue   # Each requested session already has its own event check.
         missing_turn = [e for e in EVERY_TURN if e not in fired]
         if not fired:
             hint = ("accept the folder's workspace trust and start a new session" if harness == "claude"
                     else "trust the project's hooks in each Codex client you use (codex trust rows), then start a "
                     "new session")
-            row("FAIL", f"{harness} hooks fired", "no event has fired since the hook file last changed", hint)
+            row("FAIL", f"{harness} hooks fired", "no event observed since the latest hook or tools environment change", hint)
         elif missing_turn:
             row("WARN", f"{harness} hooks fired", f"{len(mine)} runs, so the hooks load; not yet fired: "
                 + ", ".join(missing_turn), "send a message, let a turn end and start a new session, then check again")
@@ -387,18 +457,17 @@ def check(root: Path):
             row("PASS", f"{harness} hooks fired", f"{len(mine)} runs; " + (
                 "not yet: " + ", ".join(later) if later else "every event"), "")
         if harness == "codex":
-            clients = codex_clients(root, since, mine)
             # Each client is judged by its newest session, so one started before the hooks were trusted there
             # stops warning once a later session of that client runs them.
             newest = {client.split(" ")[0]: count for _, client, count, _ in clients}
             silent = sorted(name for name, count in newest.items() if count == 0)
             detail = "; ".join(f"session {session[:8]} {client}: {count} runs" for session, client, count, _ in clients)
             row("WARN" if silent or not clients else "PASS", "codex clients",
-                detail or "no Codex session has worked here since the hook file last changed",
+                detail or "no Codex session observed since the latest hook or tools environment change",
                 f"the newest {', '.join(silent)} session loaded no hook: trust the hooks in that client (codex trust "
                 "rows) and start a new session"
                 if silent else "" if clients else "start a session in the Codex client you work in, then check again")
-    return rows
+    return list(selected_rows(rows, requested)) if requested else rows
 
 
 HOOK_FILES = {"claude": Path(".claude") / "settings.local.json", "codex": Path(".codex") / "hooks.json"}
@@ -431,10 +500,10 @@ def decode_json_bytes(raw: bytes):
     return text, problems
 
 
-def install_plan(harness: str, root: Path, replace: bool):
+def install_plan(harness: str, root: Path, replace: bool, planned_python: Path | None = None):
     """What --install does to the harness's hook file: (action, path, the bytes to write or None, why). The action is
     CREATE, UPDATE, REPAIR, KEEP or REFUSED."""
-    wanted = expected(harness, root)
+    wanted = expected(harness, root, planned_python)
     path = root / HOOK_FILES[harness]
     if not path.exists():
         return "CREATE", path, file_bytes(wanted), "from the expected hooks"
@@ -474,9 +543,9 @@ def install_plan(harness: str, root: Path, replace: bool):
                                              if harness == "claude" else "replacing the file")
 
 
-def install(harness: str, root: Path, replace: bool, apply: bool, out=print) -> int:
+def install(harness: str, root: Path, replace: bool, apply: bool, out=print, *, planned_python=None) -> int:
     """Print the plan for the harness's hook file and, with apply, write it. Exit status 1 when it is refused."""
-    action, path, data, detail = install_plan(harness, root, replace)
+    action, path, data, detail = install_plan(harness, root, replace, planned_python)
     out(f"{action:<8} {path}: {detail}")
     if action == "REFUSED":
         out("Nothing was written.")
@@ -509,6 +578,20 @@ def run_self_test(work: Path) -> int:
         pass
 
     try:
+        sessions = [("one", "codex-tui 1", 3, "1"), ("two", "codex_vscode 2", 1, "2")]
+        runs = [{"session": "one", "event": event} for event in EVERY_TURN]
+        runs.append({"session": "two", "event": "SessionStart", "result": "error"})
+        latest = selected_sessions(sessions, CLIENT_NAMES)
+        states = list(client_evidence(latest, CLIENT_NAMES, runs))
+        expect("separate_clients", [r[0] for r in states] == ["PASS", "WARN"] and "Stop" in states[1][2], str(states))
+        expect("missing_client", list(client_evidence({}, ["codex-cli"], runs))[0][0] == "WARN", "no live evidence")
+        latest = selected_sessions(sessions + [("three", "codex-tui 1", 0, "3")], ["codex-cli"])
+        expect("newest_session", list(client_evidence(latest, ["codex-cli"], runs))[0][0] == "WARN",
+               "old activity cannot mask a silent session")
+        expect("claude_only", not list(selected_rows(states, ["claude"])), "no Codex requirement")
+        only = check(temporary / "project with spaces", ("claude",))
+        expect("claude_without_codex", not any("codex" in name or name.endswith(" path") for _, name, _, _ in only),
+               "no Codex configuration or command path restrictions for Claude alone")
         root = temporary / "project"
         (root / "context" / "scripts").mkdir(parents=True)
         claude_file, codex_file = root / HOOK_FILES["claude"], root / HOOK_FILES["codex"]
@@ -592,6 +675,35 @@ def run_self_test(work: Path) -> int:
         expect("failed_steps_counted_for_denied_calls", steps and steps[0][2].startswith("2 since install; last: gate: "
                "ZeroDivisionError"), f"a failed step is counted whether the call ran or was denied ({steps})")
 
+        from unittest.mock import patch
+        after = datetime.fromtimestamp(codex_file.stat().st_mtime + 1).astimezone().isoformat()
+        (root / "work" / "hooks" / "runs.log").write_text("".join(
+            json.dumps(dict(r, harness="codex", at=after)) + "\n" for r in runs), encoding="utf-8")
+        with patch.dict(check.__globals__, codex_clients=lambda *_: sessions):
+            cli = check(root, ["codex-cli"])
+            both = check(root, list(CLIENT_NAMES))
+        expect("scoped_errors", not any(r[1] == "codex hook errors" for r in cli)
+               and any(r[1] == "codex hook errors" for r in both)
+               and any(r[:2] == ("WARN", "codex-vscode session") for r in both),
+               "an incomplete or failing extension does not veto a complete CLI session")
+
+        config = temporary / "pyvenv.cfg"
+        config.touch()
+        reset = max(claude_file.stat().st_mtime, codex_file.stat().st_mtime) + 5
+        os.utime(config, (reset, reset))
+        def write_turns(stamp):
+            (root / "work" / "hooks" / "runs.log").write_text("".join(json.dumps(
+                {"at": datetime.fromtimestamp(stamp).astimezone().isoformat(), "harness": harness, "event": event,
+                 "session": "one", "result": "ok"}) + "\n" for harness in HOOK_FILES for event in EVERY_TURN),
+                encoding="utf-8")
+        with patch.object(sys, "prefix", str(temporary)), patch.dict(check.__globals__, codex_clients=lambda *_: sessions):
+            for offset, passed in ((-1, False), (1, True)):
+                write_turns(reset + offset)
+                observed = {row[1]: row[0] for row in check(root, ["claude", "codex-cli"])}
+                for key in ("claude hooks fired", "codex-cli session"):
+                    expect(f"venv_window_{offset}_{key}", key in observed and (observed[key] == "PASS") == passed,
+                           "only events after venv recreation can certify readiness")
+
         report_path = temporary / "report.txt"
         with contextlib.redirect_stdout(io.StringIO()):
             first = run_with_report(report_path, lambda: (print("PASS  sample  one"), 1)[1])
@@ -613,7 +725,10 @@ def run_self_test(work: Path) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--clients", nargs="+", choices=["claude", *CLIENT_NAMES],
+                        help="require live evidence for these clients only")
     parser.add_argument("--project-root", type=Path)
+    parser.add_argument("--planned-python", type=Path, help="absolute interpreter path for a preview only")
     parser.add_argument("--print-expected", choices=("claude", "codex"))
     parser.add_argument("--install", choices=("claude", "codex"),
                         help="plan that harness's hook file from the expected one; --apply writes it")
@@ -661,17 +776,22 @@ def run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     if args.project_root is None:
         parser.error("--project-root is required")
     root = args.project_root.resolve()
+    if args.clients and (args.install or args.print_expected):
+        parser.error("--clients is for verification only")
+    if args.planned_python is not None and (args.apply or not args.planned_python.is_absolute()
+                                            or not (args.install or args.print_expected)):
+        parser.error("--planned-python needs an absolute path and --install or --print-expected without --apply")
     if args.install:
-        return install(args.install, root, args.replace, args.apply)
+        return install(args.install, root, args.replace, args.apply, planned_python=args.planned_python)
     if args.print_expected:
         # Bytes, so Windows does not turn the line endings into CRLF when the output is saved as the hook file.
-        sys.stdout.buffer.write((json.dumps(expected(args.print_expected, root), indent=2) + "\n").encode("utf-8"))
+        sys.stdout.buffer.write((json.dumps(expected(args.print_expected, root, args.planned_python), indent=2) + "\n").encode("utf-8"))
         return 0
-    rows = check(root)
+    rows = check(root, args.clients or ())
     width = max(len(r[1]) for r in rows)
     for status, name, detail, fix in rows:
         print(f"{status:<4}  {name:<{width}}  {detail}" + (f"  Fix: {fix}" if fix else ""))
-    return 1 if any(r[0] == "FAIL" for r in rows) else 0
+    return 1 if any(r[0] == "FAIL" or (args.clients and r[0] == "WARN") for r in rows) else 0
 
 
 if __name__ == "__main__":

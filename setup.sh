@@ -18,6 +18,9 @@ find_python() {
 
 python=$(find_python)
 if [ -z "$python" ]; then
+    for argument in "$@"; do
+        case "$argument" in --detect|--maintain) echo "Inspection needs an existing Python 3.12 or newer." >&2; exit 2 ;; esac
+    done
     install=""
     if command -v apt-get >/dev/null 2>&1; then install="apt-get install -y python3"
     elif command -v dnf >/dev/null 2>&1; then install="dnf install -y python3"

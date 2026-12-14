@@ -1,5 +1,7 @@
 # Hooks
 
+For a check limited to the clients the owner uses, add `--clients` followed by one or more of `claude`, `codex-cli` and `codex-vscode`. A warning then gives exit 1. Review each Codex client separately, even when the other one works. In the CLI open `/hooks`. In VS Code use Settings > Hooks or Review hooks. After trusting the project and reviewing the handlers, start a fresh session in each client, send a message and repeat the check.
+
 ## What runs
 
 [`context_hooks.py`](../../scripts/context_management/context_hooks.py) answers every hook event in Claude Code and Codex from the project's records. Two files in the project run it, each naming its harness:
@@ -47,6 +49,8 @@ The script reads `context/OWNER_DECISIONS.md`, `context/UNIVERSAL.md`, the topic
 
 ## Install and check
 
+When rebuilding a missing tools venv, setup uses its bundled checker for previews even if the owner keeps an older skill copy. It previews each selected harness with `--planned-python` and the absolute path the interpreter will have. This option only renders or compares expected hooks. It cannot be used with `--apply`. Installation and live checks use the interpreter running the command.
+
 ```sh
 python context/scripts/check_hooks.py --project-root . --install claude
 python context/scripts/check_hooks.py --project-root . --install codex
@@ -60,7 +64,9 @@ Run these with the project's Python: the expected files name the interpreter tha
 
 The check compares both files with the expected ones, field by field. It also finds hooks that would run twice or be switched off, confirms that Codex trusts the project, counts the trusted handlers under each client's spelling of the path, reports a compaction prompt setting ([why](codex-compaction-prompt.md)), and checks `TASKS.json`.
 
-Its live part reads `runs.log` for each harness, from the time its hook file last changed:
+With `--clients`, each selected Codex client's newest session must supply SessionStart, UserPromptSubmit and Stop. Older sessions and runs that cannot be attributed to that session supply neither events nor errors for it. Shared configuration checks still apply. Run without a selection to inspect all clients within the same evidence window.
+
+Its live part reads `runs.log` for each harness from the later of the hook file change and the tools environment’s `pyvenv.cfg` modification. After recreating a venv at the same path, start a new session and complete a turn in each selected client, even if the hook files have not changed.
 
 - It **fails** when no event has fired at all, which usually means the trust is missing.
 - It **warns** while SessionStart, UserPromptSubmit or Stop has not fired yet.
