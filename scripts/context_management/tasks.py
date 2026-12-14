@@ -709,7 +709,7 @@ class TaskList:
                     return
                 with old.open("rb") as stream:
                     managed = any(line.startswith(b"<!-- Written only by context/scripts/checkpoint.py") for line in stream)
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError):
                 managed = False
             except OSError as exc:
                 raise Refusal("checkpoint_unreadable", f"cannot inspect {previous}: {exc}", "checkpoint",
@@ -1127,6 +1127,17 @@ def self_test(work: Path) -> int:
     results.append({"case": "unreadable_unchanged", "passed": before == tasks.path.read_bytes(), "reply": {}})
     fifo = root / "work" / "pipe"
     original_stat = Path.stat
+    # Windows can report a missing file where POSIX reports a non-directory parent.
+    def child_stat(path, *args, **kwargs):
+        if path == old / "child.md":
+            raise NotADirectoryError(str(path))
+        return original_stat(path, *args, **kwargs)
+    with patch.object(Path, "stat", child_stat):
+        for state in ("in progress", "blocked"):
+            item = {"state": state, "checkpoint": str(old.relative_to(root) / "child.md")}
+            tasks.correct_checkpoint([item], item, "work/new.md")
+            results.append({"case": "correct_file_parent_" + state, "passed": item["checkpoint"] == "work/new.md",
+                            "reply": {}})
     def pipe_stat(path, *args, **kwargs):
         if path == fifo:
             return os.stat_result((stat.S_IFIFO, 0, 0, 0, 0, 0, 0, 0, 0, 0))

@@ -1525,15 +1525,22 @@ def skill_script(s: Session, relative: str) -> Path:
     return s.skill_root / relative
 
 
-def supports_python_venv(script: Path) -> bool:
-    """Whether an initializer reads workspace.python_venv: it calls the validator's python_venv, and the validator
-    beside it defines that function."""
+def check_initializer(script: Path) -> None:
+    """A retained initializer must read both setup choices before it can plan a project."""
     validator = script.with_name("validate-project-setup.py")
     try:
-        return ("V.python_venv(" in script.read_text(encoding="utf-8")
-                and "\ndef python_venv(" in validator.read_text(encoding="utf-8"))
-    except OSError:
-        return False
+        source = script.read_text(encoding="utf-8")
+        validation = validator.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise StepFailed(f"Cannot check {script} and its validator: {exc}") from exc
+    if "V.python_venv(" not in source or "\ndef python_venv(" not in validation:
+        missing = "workspace.python_venv"
+    elif 'manifest["context"].get("hook_clients")' not in source:
+        missing = "context.hook_clients"
+    else:
+        return
+    raise StepFailed(f"{script} lacks support for {missing}. Update the skill's DEVSKILLS copy instead of "
+                     "keeping it, then run setup again")
 
 
 def python_command(s: Session, script: Path, *args: str) -> list[str]:
@@ -1631,9 +1638,7 @@ def initialize_command(s: Session, manifest: Path, apply: bool, report: Path | N
     if report:
         args += ["--report", str(report)]
     script = skill_script(s, "scripts/initialize-project.py")
-    if not supports_python_venv(script):   # a kept DEVSKILLS copy older than the venv question
-        raise StepFailed(f"{script} predates workspace.python_venv, which this manifest sets; update the skill's "
-                         "DEVSKILLS copy instead of keeping it, then run setup again")
+    check_initializer(script)
     return python_command(s, script, *args)
 
 
@@ -2096,8 +2101,7 @@ def self_test(work: Path) -> int:
         needed.append(links_needed(kept, state))
     expect("links_kept_for_different_copy", state == "different" and needed == [True, False], f"{state} {needed}")
 
-    # A copy being replaced is planned with this copy's initializer; a kept one is checked for venv support by the
-    # definitions it needs, not by a word anywhere in it.
+    # Plan replacements with this copy. Older retained copies can lack either manifest setting.
     old = copy / "scripts" / "initialize-project.py"
     old.parent.mkdir(parents=True)
     old.write_text("# reads workspace.python_interpreter; python_venv is a later setting\n", encoding="utf-8")
@@ -2105,9 +2109,21 @@ def self_test(work: Path) -> int:
     replacing = Session(m, {"skills": "all", "skill_harnesses": "both", "skill_copy": "replace"})
     planned = skill_script(replacing, "scripts/initialize-project.py")
     kept_script = skill_script(kept, "scripts/initialize-project.py")
+    check_initializer(planned)
     expect("replace_plans_with_incoming_initializer", planned == SKILL_ROOT / "scripts" / "initialize-project.py"
-           and kept_script == old and supports_python_venv(planned) and not supports_python_venv(old),
-           f"{planned} {kept_script}")
+           and kept_script == old, f"{planned} {kept_script}")
+    def expect_missing(setting, apply):
+        try:
+            initialize_command(kept, work / "manifest.json", apply)
+        except StepFailed as exc:
+            expect("retained_missing_" + setting + str(apply), setting in str(exc), str(exc))
+        else:
+            expect("retained_missing_" + setting + str(apply), False, "accepted incompatible initializer")
+    expect_missing("workspace.python_venv", False)
+    old.write_text("venv = V.python_venv(contract)\n", encoding="utf-8")
+    (old.parent / "validate-project-setup.py").write_text("\ndef python_venv(c):\n    pass\n", encoding="utf-8")
+    expect_missing("context.hook_clients", False)
+    expect_missing("context.hook_clients", True)
 
     # Profile blocks and PATH lists change once and keep everything else.
     text = profile_block("export A=1\n", "variables", ["export DEVROOT='/x'"])
