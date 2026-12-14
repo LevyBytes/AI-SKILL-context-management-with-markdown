@@ -76,7 +76,7 @@ tools:
     path: scripts/validate-project-setup.py
     purpose: "Check a project's context setup on Windows against its setup manifest."
     commands:
-      run: "python scripts/validate-project-setup.py [--manifest <manifest>] [--project-root <project-root>] [--report <report>]"
+      run: "python scripts/validate-project-setup.py [--clients {claude|codex-cli|codex-vscode}...] [--manifest <manifest>] [--project-root <project-root>] [--report <report>]"
       self_test: "python scripts/validate-project-setup.py --self-test --work <work>"
     tags: [design, implementation]
     lint: none

@@ -2,6 +2,8 @@
 
 Open when setting up a machine for context management in Claude Code and Codex from nothing, rerunning that setup, or answering its questions for an owner as an agent, with `setup.cmd`, `setup.sh` or `scripts/install/setup.py`.
 
+Start with [setup and recovery](setup-readiness.md) for scope, prior decisions and completion. For inspection without setup use [machine maintenance](machine-maintenance.md).
+
 ## What it sets up
 
 One run takes a machine from a downloaded copy of this skill to a project that Claude Code and Codex can work in. Each part waits for its own question:
@@ -9,12 +11,12 @@ One run takes a machine from a downloaded copy of this skill to a project that C
 1. The path variables `DEVROOT` (projects and development files), `DEVSKILLS` (skills) and `DEVTOOLS` (tools), first, because everything after them lives in their folders. Setup cannot go on without them.
 2. Python 3.12 or newer and the tools' venv, which runs the skill's scripts and every project command setup writes. While it has none, setup asks which venv to use: Enter makes `$DEVTOOLS/Python/venvs/cm`, and an existing venv's folder is used instead and saved in `$DEVTOOLS/cm-setup/tools-venv.txt`, so later runs use it without asking. A project shares this venv unless the owner asks for another ([Project venv](project-venv.md)).
 3. VS Code, Git, Claude Code and Codex, each only when it is not found.
-4. The Claude Code and Codex extensions in VS Code.
+4. VS Code extensions. Set `vscode_extensions` to `claude` or `codex` for one client, `y` for both or `n` for neither. Select hooks separately.
 5. The installed tools' folders on the user PATH.
 6. On Windows, Git Bash named for Claude Code when Claude Code would not find it by itself.
 7. This skill copied into `$DEVSKILLS`, and skills linked into `~/.claude/skills` and `~/.agents/skills` so every project loads them, as [Skill links](skill-links.md) describes.
-8. A project, from a manifest that setup writes from the answers and passes to `scripts/initialize-project.py`, as [Initialization](initialization.md) describes; the manifest stays in the project's `work/<stamp>_context_setup/` folder with the setup report. Two questions choose the project's own venv, which is never `cm`: `project_venv`, "Do you have an already existing venv you would like to use for this project?", answered with the venv's folder or n, and on n `project_venv_create`, "Would you like to create a new venv for this project at `$DEVROOT/Python/venvs/<project name>`?". Setup makes that venv with `python -m venv` and changes no PATH; n to both leaves the project without one.
-9. The project's hook files, through `check_hooks.py --install`, as [the hooks manual](context_management/hooks.md) describes.
+8. A project, from a manifest that setup writes from the answers and passes to `scripts/initialize-project.py`, as [Initialization](initialization.md) describes; the manifest stays in the project's `work/<stamp>_context_setup/` folder with the setup report. Two questions choose the project's venv: `project_venv`, "Do you have an already existing venv you would like to use for this project?", answered with the venv's folder or n, and on n `project_venv_create`, "Would you like to create a new venv for this project at `$DEVROOT/Python/venvs/<project name>`?". Setup makes that venv with `python -m venv` and changes no PATH; n to both shares the tools venv.
+9. The selected project hooks (`hooks` accepts `y` for both, `n` for neither, `claude` or `codex`), through `check_hooks.py --install`, as [the hooks manual](context_management/hooks.md) describes.
 
 Setup changes no folder permissions and runs no Git command, and the only PATH change it makes is the one its PATH question names.
 
@@ -32,10 +34,10 @@ In a console, setup asks each question there; Enter takes the suggested answer s
 An agent's shell takes no input, so an agent never waits on a prompt:
 
 1. Run `setup.cmd -Detect` or `sh setup.sh --detect`. It prints what it found, each question with its id, its suggested answer and when it applies, as JSON, and changes nothing.
-2. Ask the owner those questions in chat, and write the answers as one JSON object keyed by id. A tool answer is `"y"`, `"n"`, `{"folder": "<folder>"}` or `{"existing": "<executable or folder>"}`.
-3. Run with `-Answers <file>` or `--answers <file>` to see the plan, and show the owner the whole plan. With an answers file, setup does not ask "Apply this plan?", so the owner's yes in chat takes its place: run again with `-Apply` or `--apply` only after it. A question that applies and has no answer stops setup before anything is written, and names the ids it needs.
+2. Reuse recorded answers. Ask the owner only unresolved questions in chat. Review each condition after earlier answers, skipping all project questions when `project` is `n`. Write one JSON object keyed by id. Use the answer forms shown for each tool. Claude Code's native installer has a fixed destination. Decline it or identify an existing executable if portability is required.
+3. Run with `-Answers <file>` or `--answers <file>` to see the plan, and show the owner the whole plan and exact apply command, including the answers path. Explain each install, write, variable scope and PATH change. A separate harness approval can still be required. Stop on denial. With an answers file, setup does not ask "Apply this plan?", so the owner's yes in chat takes its place: run again with `-Apply` or `--apply` only after it. A question that applies and has no answer stops setup before anything is written, and names the ids it needs.
 
-On Windows, a machine without Python answers in two rounds: the first file holds `setup.ps1`'s questions (`DEVROOT`, `DEVSKILLS`, `DEVTOOLS`, `variable_scope`, `tools_venv`, `python`; `python` is not needed when `tools_venv` names an existing venv), and once the venv exists, `setup.cmd -Detect` prints `setup.py`'s. One file can hold both rounds' answers.
+On Windows, when Python is available, read both `questions` and any `next_stage.questions` in the same report. Suggestions can change after choosing different roots. A machine without Python answers in two rounds: the first file holds `setup.ps1`'s questions (`DEVROOT`, `DEVSKILLS`, `DEVTOOLS`, `variable_scope`, `tools_venv`, `python`; `python` is not needed when `tools_venv` names an existing venv), and once the venv exists, `setup.cmd -Detect` prints `setup.py`'s. One file can hold both rounds' answers.
 
 ## Checks before anything changes
 
@@ -46,7 +48,7 @@ After the plan, and before anything is written, setup checks that the plan can b
 - The Python, venv, and on Windows the VS Code and Git folders are new, empty or already setup's own.
 - On Linux, Git comes from the package manager through sudo, so setup checks that the package manager and sudo exist and that sudo accepts this account. A password prompt is fine in a terminal; an agent's shell cannot type one, so there the answer is to install Git first or answer git with n.
 
-`setup.ps1` needs Windows PowerShell 5.1 or newer. Its `-Detect` report adds the PowerShell version, whether this account is elevated, can approve a UAC prompt or is a standard account, each fixed drive's free and total space, Smart App Control's state, and whether nuget.org answers. A standard account is offered user scope for the variables, since system scope needs an administrator, and in a console a declined UAC prompt offers user scope as well. `setup.py --detect` adds the free space of DEVROOT, DEVSKILLS, DEVTOOLS and the home folder.
+`setup.ps1` needs Windows PowerShell 5.1 or newer. Its `-Detect` report adds the PowerShell version, whether this account is elevated, can approve a UAC prompt or is a standard account, each fixed drive's free and total space, Smart App Control's state and any existing venv candidates during bootstrap. Download host checks wait for the plan. An account on a machine with multiple detected user profiles or a standard account is offered user scope for the variables, since system scope needs an administrator, and in a console a declined UAC prompt offers user scope as well. `setup.py --detect` adds the free space of DEVROOT, DEVSKILLS, DEVTOOLS and the home folder.
 
 ## How each tool is installed
 

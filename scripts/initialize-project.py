@@ -952,7 +952,7 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
             harness = harness_name(router_name)
             note = (
                 f"Hand-maintained router. Keep every section except {owned} identical in {router_list}; "
-                f"{harness} alone updates {owned} here."
+                f"Setup fills initial objectives from owner approved text. After setup {harness} alone updates {owned} here."
             )
             # The document routes in the owner's order: the tree documents as TREE_LINTS lists them, then the decisions.
             tree_routes = "\n".join(tree_route(router, root, docs, trees[kind][0], kind, form) for kind in TREE_TOOLS)
@@ -1329,7 +1329,7 @@ def closing_steps(report: V.Report, manifest_path: Path) -> list[str]:
     missing = [harness for harness in ("claude", "codex") if statuses.get(f"hooks_{harness}") == "not-run"]
     if missing:
         steps.append("(owner approves, agent runs) install the hook files: " + "; ".join(
-            f"python context/scripts/check_hooks.py --install {harness} --apply" for harness in missing))
+            f"{V.hook_command()} --install {harness} --apply" for harness in missing))
     if "codex_project_trust" in statuses and statuses["codex_project_trust"] != "passed":
         steps.append("(owner) trust the project in Codex, which ignores .codex/config.toml and .codex/hooks.json until then")
     if "hooks_codex" in statuses:
@@ -1340,7 +1340,7 @@ def closing_steps(report: V.Report, manifest_path: Path) -> list[str]:
     if launcher:
         steps.append("(owner) close the VS Code window and open the project again with its launcher")
     if "hooks_claude" in statuses or "hooks_codex" in statuses:
-        steps.append("(agent) start a new session in each harness and run python context/scripts/check_hooks.py")
+        steps.append(f"(agent) start a new session in each selected client, send a message and run {V.hook_command()}")
     return steps
 
 
@@ -2487,6 +2487,9 @@ def setup_main(args: argparse.Namespace) -> int:
             except EOFError:
                 print("STOPPED  the input ended before the venv question was answered; nothing was changed")
                 return 1
+    for problem in V.machine_problems():
+        print(f"WARNING  machine_setup: {problem}. For combined setup run master detection before applying.")
+    print("PROJECT ONLY: verify machine and live hooks separately with validate-project-setup.py --clients.")
     if venv is NOT_ASKED:
         return initialize(manifest_path, root, args.apply, name_prefix=args.name_prefix)
     if not args.apply:

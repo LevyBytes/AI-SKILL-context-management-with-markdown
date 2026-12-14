@@ -454,7 +454,13 @@ def missing_extensions(s: "Session") -> list[str]:
     return [extension for extension in EXTENSIONS if extension.lower() not in listed]
 
 
-def extensions_text(s: "Session") -> str:
+def selected_extensions(s: Session) -> list[str]:
+    choice = s.value("vscode_extensions")
+    selected = {"claude": "anthropic.claude-code", "codex": "openai.chatgpt"}
+    return [name for name in missing_extensions(s) if choice == "y" or selected.get(choice) == name]
+
+
+def extensions_text(s: Session) -> str:
     wanted = missing_extensions(s) or list(EXTENSIONS)
     names = " and ".join(EXTENSION_TITLES[extension] for extension in wanted)
     return f"Install the {names} extension{'s' if len(wanted) > 1 else ''} in VS Code ({', '.join(wanted)})?"
@@ -550,6 +556,8 @@ def check_answer(s: Session, q: Question, raw: Any) -> Any:
             raise SetupStop(f"{q.id} declined: setup cannot go on without {', '.join(VARIABLES)}")
         return str(absolute(text, q.id))
     if q.kind == "tool":
+        if isinstance(raw, dict) and "folder" in raw and s.default_folder(q.id) is None:
+            raise SetupStop(f"{q.id} does not support a custom install folder. Use n or an existing installation")
         choice = normalize_tool(raw, s.default_folder(q.id))
         if choice["action"] == "existing":
             exe = existing_tool(s.m, q.id, choice["path"])
@@ -566,6 +574,8 @@ def check_answer(s: Session, q: Question, raw: Any) -> Any:
         raise SetupStop(f"{q.id} takes y or n, not {raw!r}")
     if q.kind == "choice":
         text = str(raw).strip().lower()
+        if q.id in ("hooks", "vscode_extensions") and text in YES | NO:
+            return "y" if text in YES else "n"
         if text not in q.options:
             raise SetupStop(f"{q.id} takes one of {', '.join(q.options)}, not {raw!r}")
         return text
@@ -623,7 +633,7 @@ def tool_text(tool: str) -> Callable[[Session], str]:
         folder = s.default_folder(tool)
         if tool == "claude":
             where = f"its own folder, {s.m.home / '.local' / 'bin'}"
-            extra = " The VS Code extension carries its own copy, so the command is needed only in a terminal."
+            extra = " The native installer has no portable destination option. The VS Code extension carries its own copy, so the command is needed only in a terminal."
         elif tool == "git" and not s.m.windows:
             where, extra = "the system, through the package manager and sudo", ""
         else:
@@ -650,8 +660,9 @@ QUESTIONS: list[Question] = [
              when="while the tools' venv does not exist"),
     Question("vscode", tool_text("vscode"), "tool", lambda s: "n" if s.m.wsl else "y", lambda s: not s.found("vscode"),
              when="VS Code is not found"),
-    Question("vscode_extensions", extensions_text, "yn", lambda s: "y",
+    Question("vscode_extensions", extensions_text, "choice", lambda s: "y",
              lambda s: s.will_have("vscode") and bool(missing_extensions(s)),
+             options=("y", "n", "claude", "codex"),
              when="VS Code is found or installed, and its list of extensions lacks one of them"),
     Question("git", tool_text("git"), "tool", lambda s: "y", lambda s: not s.found("git"), when="Git is not found"),
     Question("claude", tool_text("claude"), "tool", lambda s: "y", lambda s: not s.found("claude"),
@@ -708,9 +719,9 @@ QUESTIONS: list[Question] = [
              lambda s: "", lambda s: s.value("project") == "y", when="project is y", required=False),
     Question("project_skills", lambda s: "Skills to link inside the project as well: all, none, or names separated by "
              "commas", "skills", lambda s: "none", lambda s: s.value("project") == "y", when="project is y"),
-    Question("hooks", lambda s: "Install the context hooks for Claude Code and Codex in the project, so each session "
-             "starts with the project's rules and task?", "yn", lambda s: "y", lambda s: s.value("project") == "y",
-             when="project is y"),
+    Question("hooks", lambda s: "Install project hooks for both (y), neither (n), claude or codex?",
+             "choice", lambda s: "y", lambda s: s.value("project") == "y",
+             options=("y", "n", "claude", "codex"), when="project is y"),
 ]
 QUESTIONS_BY_ID = {question.id: question for question in QUESTIONS}
 
@@ -740,6 +751,111 @@ def git_bash_found(s: Session) -> bool:
 
 # ---------------------------------------------------------------- detect and ask
 
+def preferences(m: Machine) -> dict:
+    """Owner curated hints. No stored value is a setup answer or permission to act."""
+    tools = m.env.get("DEVTOOLS")
+    if not tools or not Path(tools).is_absolute():
+        return {"status": "unavailable", "reason": "select DEVTOOLS first"}
+    account = hashlib.sha256(os.fsencode(os.path.normcase(str(m.home)))).hexdigest()[:24]
+    path = Path(tools) / "cm-setup" / f"preferences-{account}.json"
+    result = {"path": str(path)}
+    try:
+        raw = path.read_bytes()
+        result["sha256"] = hashlib.sha256(raw).hexdigest()
+        record = json.loads(raw)
+        if not isinstance(record, dict) or record.get("schema") != 1 or record.get("account") != str(m.home):
+            raise ValueError("schema or account mismatch")
+        choices = record.get("choices")
+        if not isinstance(choices, dict) or not choices:
+            raise ValueError("expected choices")
+        allowed = {*VARIABLES, "tools_venv", "variable_scope", "portable", "programs"}
+        for key, item in choices.items():
+            if key not in allowed or not isinstance(item, dict) or set(item) != {"value", "source"}:
+                raise ValueError("unexpected preference")
+            if not all(isinstance(v, str) and v.strip() and v.isprintable() for v in item.values()):
+                raise ValueError("expected a value and owner source on one line")
+        result.update(status="review", choices=choices,
+                      conflicts=[key for key in VARIABLES if key in choices and m.env.get(key)
+                                 and Path(m.env[key]) != Path(choices[key]["value"])])
+    except FileNotFoundError:
+        result["status"] = "absent"
+    except (ValueError, OSError, RecursionError):
+        result["status"] = "unreadable or invalid, preserve and review"
+    return result
+
+
+def cache_size(folder: Path):
+    """Count regular files only. Never traverse links or Windows junctions."""
+    pending = [folder]
+    total = 0
+    try:
+        while pending:
+            directory = pending.pop()
+            if directory.is_symlink() or directory.is_junction():
+                return None
+            for child in directory.iterdir():
+                if child.is_symlink() or child.is_junction():
+                    continue
+                if child.is_dir():
+                    pending.append(child)
+                elif child.is_file():
+                    total += child.stat().st_size
+    except OSError:
+        return None
+    return total
+
+
+def maintenance(m: Machine, optional=False) -> dict:
+    """Read local metadata only. A path is not evidence that a command runs or is current."""
+    import configparser
+    from importlib import metadata
+    names = (*VARIABLES, "PIP_CACHE_DIR", "PIPX_HOME", "PIPX_BIN_DIR", "OLLAMA_MODELS", "COMFYUI_VENV",
+             "CARGO_HOME", "RUSTUP_HOME", "DOTNET_ROOT")
+    tools = Path(m.env.get("DEVTOOLS") or m.home / "tools")
+    root = Path(m.env.get("DEVROOT") or m.home / "dev")
+    programs = {name: {"path": str(path) if (path := find_tool(m, name, tools)) else None,
+                       "version": None} for name in TOOL_TITLES}
+    pips = {}
+    for folder in (root / "Python", tools / "Python"):
+        for packages in ("*/Lib/site-packages", "venvs/*/Lib/site-packages", "venvs/*/lib/python*/site-packages"):
+            for location in folder.glob(packages):
+                try:
+                    pips[str(location)] = next((dist.version for dist in metadata.distributions(
+                        path=[str(location)], name="pip")), None)
+                except (OSError, ValueError):
+                    pips[str(location)] = None
+    config = tools / "Git" / "etc" / "gitconfig"
+    helper = None
+    try:
+        parser = configparser.RawConfigParser(strict=False)
+        parser.read_string(config.read_text(encoding="utf-8"))
+        value = parser.get("credential", "helper", fallback="")
+        helper = value if value in ("helper-selector", "manager", "manager-core") else "other or unset"
+    except (OSError, ValueError, configparser.Error):
+        pass
+    result = {"mode": "inventory only", "preferences": preferences(m),
+              "variables": {name: m.env.get(name) for name in names},
+              "tools": programs, "pip_by_location": pips, "updates": "not checked",
+              "git_config": str(config), "credential_helper": helper,
+              "programs_folder": str(root / "programs"), "programs_exists": (root / "programs").is_dir(),
+              "next": ["Review unset variables and conflicting paths with the owner.",
+                       "Verify versions against primary sources before proposing upgrades.",
+                       "Request approval separately for each change. No cleanup or updates run here."]}
+    if optional:
+        names = ("ollama", "llama-cli", "comfy", "openvmm", "deno", "java", "javac", "adb", "sdkmanager")
+        result["optional_on_path"] = {name: str(path) if (path := m.which(name)) else None for name in names}
+        result["optional_folders"] = {name: str(root / "programs" / name)
+                                      for name in ("ComfyUI", "llama.cpp", "OpenVMM")
+                                      if (root / "programs" / name).is_dir()}
+    if m.windows:
+        local = Path(m.env.get("LOCALAPPDATA") or m.home / "AppData" / "Local")
+        alias = local / "Microsoft" / "WindowsApps" / "python.exe"
+        launcher = local / "Programs" / "Python" / "Launcher"
+        result.update(python_alias_first=m.which("python") == alias, launcher=str(launcher) if launcher.exists() else None,
+                      cache_bytes={str(path): cache_size(path) for path in (local / "pip" / "cache", local / "npm-cache")})
+    return result
+
+
 def detect(s: Session) -> dict[str, Any]:
     tools = {tool: (str(s.found(tool)) if s.found(tool) else None) for tool in TOOL_TITLES}
     questions = []
@@ -751,12 +867,15 @@ def detect(s: Session) -> dict[str, Any]:
             entry["options"] = list(q.options)
         if q.kind == "tool":
             entry["answers"] = "y, n, {\"folder\": <folder>} or {\"existing\": <executable or folder>}"
+            if s.default_folder(q.id) is None:
+                entry["answers"] = 'y, n or {"existing": <executable or folder>}'
         if not q.required:
             entry["optional"] = "an empty string leaves a placeholder or nothing"
         questions.append(entry)
     return {
         "ok": True,
         "system": s.m.system,
+        "preferences": preferences(s.m),
         "wsl": s.m.wsl,
         "python": sys.version.split()[0],
         "variables": {name: s.m.env.get(name) for name in VARIABLES},
@@ -862,6 +981,11 @@ def tool_detail(s: Session, q: Question, letter: str, read: Callable[[str], str]
 
 # ---------------------------------------------------------------- the plan
 
+def hook_targets(s: Session):
+    choice = s.value("hooks")
+    return [name for name in ("claude", "codex") if choice in ("y", name)]
+
+
 def build_plan(s: Session) -> list[Step]:
     s.freeze()
     steps: list[Step] = []
@@ -887,8 +1011,8 @@ def build_plan(s: Session) -> list[Step]:
             where = choice["folder"] or ("the package manager" if tool == "git" else s.m.home / ".local" / "bin")
             steps.append(Step(f"Install {TOOL_TITLES[tool]} into {where}",
                               lambda tool=tool, choice=choice: INSTALLERS[tool](s, choice)))
-    missing = missing_extensions(s) if s.will_have("vscode") else []
-    if missing and s.value("vscode_extensions") == "y":
+    missing = selected_extensions(s) if s.will_have("vscode") else []
+    if missing:
         steps.append(Step(f"Install the VS Code extensions {', '.join(missing)}", lambda: install_extensions(s)))
     if s.path_folders() and s.value("path") == "y":
         steps.append(Step(f"Add to the user PATH: {', '.join(map(str, s.path_folders()))}", lambda: add_path(s)))
@@ -908,9 +1032,10 @@ def build_plan(s: Session) -> list[Step]:
         else:
             s.paths["project"] = s.project_root()
         root = s.project_root()
-        hooks = [root / ".claude" / "settings.local.json", root / ".codex" / "hooks.json"] if root else []
-        if s.value("hooks") == "y" and not all(path.is_file() for path in hooks):
-            steps.append(Step("Install the project's hook files for Claude Code and Codex", lambda: install_hooks(s)))
+        files = {"claude": ".claude/settings.local.json", "codex": ".codex/hooks.json"}
+        targets = hook_targets(s)
+        if root and any(not (root / files[name]).is_file() for name in targets):
+            steps.append(Step("Install project hooks for " + ", ".join(targets), lambda: install_hooks(s)))
     return steps
 
 
@@ -1261,9 +1386,11 @@ def install_extensions(s: Session) -> str:
     # In WSL, Linux VS Code's code script asks before it runs, which a step without input answers no; the person chose
     # Linux VS Code at its question, and the script's own message names this variable for skipping that prompt.
     extra = {"DONT_PROMPT_WSL_INSTALL": "1"} if s.m.wsl else None
-    wanted = missing_extensions(s)
+    wanted = selected_extensions(s)
     if not wanted:
-        return "already installed: " + ", ".join(EXTENSIONS)
+        if not missing_extensions(s):
+            return "already installed: " + ", ".join(EXTENSIONS)
+        return "no selected extension is missing"
     done = []
     for extension in wanted:
         try:
@@ -1492,11 +1619,11 @@ def install_hooks(s: Session) -> str:
     script = Path(root) / "context" / "scripts" / "check_hooks.py"
     if not script.is_file():
         raise StepFailed(f"{script} is missing, so the hooks were not installed")
-    for harness in ("claude", "codex"):
+    for harness in hook_targets(s):
         run_checked(s, python_command(s, script, "--project-root", str(root), "--install", harness, "--apply"),
                     f"check_hooks.py --install {harness}")
     s.hooks_installed = True
-    return "installed .claude/settings.local.json and .codex/hooks.json"
+    return "installed hooks for " + ", ".join(hook_targets(s))
 
 
 def apply_plan(s: Session, steps: list[Step]) -> int:
@@ -1519,15 +1646,22 @@ def apply_plan(s: Session, steps: list[Step]) -> int:
 def closing(s: Session, failed: int) -> str:
     lines = [f"SUMMARY steps failed={failed}", "NEXT:"]
     lines.append("1. Open a new terminal, so it has the path variables and PATH changes.")
-    lines.append("2. Start Claude Code (claude) and Codex (codex) once each to sign in.")
+    lines.append("2. Sign in to each selected client once.")
     if s.paths.get("project"):
         root = s.paths["project"]
         if s.m.windows:
             opener = f"Open the project with {root / f'open_{root.name}_vscode.cmd'}"
         else:
             opener = f"Open the project with: code {root / str(s.value('workspace_file'))}"
-        done = " Setup installed the hook files, so skip that item." if s.hooks_installed else ""
+        done = " Setup installed the selected hook files. Skip those installation steps." if s.hooks_installed else ""
         lines.append(f"3. {opener}, then follow the NEXT list that initialize-project.py printed.{done}")
+    lines.extend([
+        "For each selected project, record lasting decisions with their source. Setup steps alone do not prove readiness.",
+        "Claude Code: accept workspace trust. Codex: trust the project, then allow the handlers in every client used.",
+        "Codex CLI: /hooks. VS Code: Settings > Hooks or Review hooks. Recheck after moving or changing hook files.",
+        "Start a fresh session and send a message in each selected client. Verify with validate-project-setup.py "
+        "--manifest <file> --project-root <folder> --clients <claude, codex-cli or codex-vscode, space separated>.",
+    ])
     return "\n".join(lines)
 
 
@@ -1539,7 +1673,10 @@ def run(args: argparse.Namespace, machine: Machine | None = None, read: Callable
     s = Session(m, net=net, runner=runner)
     if sys.version_info < (3, 12):
         raise SetupStop("setup needs Python 3.12 or newer")
-    if m.windows and any(not m.env.get(name) for name in VARIABLES):
+    if getattr(args, "maintain", False):
+        print(json.dumps(maintenance(m, args.optional), indent=1, ensure_ascii=False))
+        return 0
+    if m.windows and not args.detect and any(not m.env.get(name) for name in VARIABLES):
         raise SetupStop("DEVROOT, DEVSKILLS and DEVTOOLS are not all set: start setup with setup.cmd, which sets them")
     if args.detect:
         print(json.dumps(detect(s), indent=1, ensure_ascii=False))
@@ -1562,6 +1699,7 @@ def run(args: argparse.Namespace, machine: Machine | None = None, read: Callable
         print(s.project_dry_run)
     if not steps:
         print("Nothing to do.")
+        print(closing(s, 0))
         return 0
     problems = preflight(s)
     if problems:
@@ -1571,6 +1709,8 @@ def run(args: argparse.Namespace, machine: Machine | None = None, read: Callable
         return 2
     print("\nCHECKS passed: free space, the download hosts, sudo where Git needs it, and the target folders.")
     if args.answers and not args.apply:
+        if not m.windows:
+            print(f"After approval from the skill folder: sh setup.sh --answers {sh_quote(str(args.answers))} --apply")
         print("Nothing was changed. Show the owner this whole plan, and run again with --apply only after the "
               "owner's yes.")
         return 0
@@ -1582,16 +1722,22 @@ def run(args: argparse.Namespace, machine: Machine | None = None, read: Callable
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--optional", action="store_true", help="include optional tools in maintenance")
+    parser.add_argument("--maintain", action="store_true", help="inventory local paths and issues without changing them")
     parser.add_argument("--detect", action="store_true", help="print findings and questions as JSON; change nothing")
     parser.add_argument("--answers", type=Path, help="a JSON object of answers keyed by question id")
     parser.add_argument("--apply", action="store_true", help="with --answers, carry out the plan")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--work", type=Path, help="an approved folder for the self-test's files")
     args = parser.parse_args(argv)
+    if args.optional and not args.maintain:
+        parser.error("--optional requires --maintain")
     if args.self_test:
         if args.work is None:
             parser.error("--self-test needs --work")
         return self_test(args.work.resolve())
+    if (args.maintain or args.detect) and (args.apply or args.answers or (args.maintain and args.detect)):
+        parser.error("use --detect or --maintain alone")
     if args.apply and not args.answers:
         parser.error("--apply needs --answers; in a console, setup asks before it applies")
     try:
@@ -1696,6 +1842,32 @@ def self_test(work: Path) -> int:
         return ""
 
     # Answers: forms, refusals and missing answers.
+    sample = machine("maintenance", system="windows",
+                     env={"DEVTOOLS": str(work / "inventory"), "DEVROOT": str(work / "dev")})
+    cache = sample.home / "AppData" / "Local" / "pip" / "cache"
+    cache.mkdir(parents=True)
+    (cache / "item").write_bytes(b"test")
+    report = maintenance(sample)
+    expect("optional_inventory", "optional_on_path" not in report and "adb" in maintenance(sample, True)["optional_on_path"])
+    expect("single_extension", selected_extensions(Session(sample, {"vscode_extensions": "claude"}))
+           == ["anthropic.claude-code"] and not selected_extensions(Session(sample, {"vscode_extensions": "n"})))
+    expect("selected_hooks", hook_targets(Session(sample, {"hooks": "claude"})) == ["claude"]
+           and hook_targets(Session(sample, {"hooks": "n"})) == []
+           and hook_targets(Session(sample, {"hooks": "y"})) == ["claude", "codex"])
+    expect("inventory_read_only", report["cache_bytes"][str(cache)] == 4 and not (work / "inventory").exists()
+           and report["updates"] == "not checked" and (cache / "item").read_bytes() == b"test")
+    record = Path(report["preferences"]["path"])
+    record.parent.mkdir(parents=True)
+    record.write_text("{", encoding="utf-8")
+    expect("invalid_preferences", "invalid" in preferences(sample)["status"])
+    record.write_text(json.dumps({"schema": 1, "account": str(sample.home),
+                                 "choices": {"DEVROOT": {"value": str(work / "old"), "source": "owner message"}}}),
+                      encoding="utf-8")
+    expect("preference_conflict", preferences(sample)["conflicts"] == ["DEVROOT"] and not Session(sample).answers)
+    other = machine("other", env={"DEVTOOLS": sample.env["DEVTOOLS"]})
+    expect("separate_preferences", preferences(other)["status"] == "absent")
+    expect("no_claude_folder", "custom install" in stop_message(lambda: check_answer(
+        Session(sample), QUESTIONS_BY_ID["claude"], {"folder": str(work / "other")})))
     m = machine("answers")
     s = Session(m)
     default_folder, own_folder = work / "answers" / "tools" / "VSCode", work / "answers" / "Code"

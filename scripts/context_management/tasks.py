@@ -71,10 +71,10 @@ LOG_FIELDS = ("progress", "history")
 DEBRIEF_TOOL = None   # debrief.py, loaded when a verify first reads the debrief documents
 
 SCHEMA = {
-    "add": {"action": "add", "text": "the work in a few words, one line", "origin": [
+    "add": {"action": "add", "text": "the work in a few words, one line", "origin": {"one of": [
         {"log": "the session log's absolute path", "line": "the line of the owner's message, counting from 1",
          "words": "an exact excerpt of that message, one line of at most 200 characters"},
-        {"parent": "the id of the task this one was split from"}],
+        {"parent": "the id of the task this one was split from"}]},
         "target": "the concrete thing the work changes: files, a folder, a record or a service",
         "allowed": ["what the owner's approval covers, one line each"],
         "excluded": ["what it leaves out, one line each; [] when the owner named nothing"],
@@ -111,8 +111,9 @@ SCHEMA = {
     "migrate": {"action": "migrate", "from": "a project-relative ready list, such as context/READY.json; only "
                 "into an empty task list"},
 }
+SCHEMA["step"]["checkpoint"] = "optional: replace this task's checkpoint path without editing either file"
 FIELDS = {name: set(spec) - {"action"} for name, spec in SCHEMA.items()}
-OPTIONAL = {"add": {"position"}, "start": {"handover", "session"}, "step": {"session"}, "block": {"session"},
+OPTIONAL = {"add": {"position"}, "start": {"handover", "session"}, "step": {"session", "checkpoint"}, "block": {"session"},
             "unblock": {"session"}, "verify": {"session"}}
 
 
@@ -649,6 +650,10 @@ class TaskList:
         if item.get("state") != "in progress":
             raise Refusal("state", f"task {item['id']} is {item.get('state')}", "id", "start it first")
         self.holds(item, who)
+        if "checkpoint" in call:
+            chosen = one_line(call["checkpoint"], "checkpoint")
+            self.checkpoint_free(items, item, chosen)
+            item["checkpoint"] = chosen
         item["progress"].append({"at": now(), "text": one_line(call["text"], "text")})
         item["next"] = one_line(call["next"], "next")
         for field in ("files", "pending", "questions"):
@@ -682,6 +687,14 @@ class TaskList:
 
     def checkpoint_free(self, items, item, chosen, leaving=()):
         """Refuse a checkpoint another task in progress names, other than the tasks this call pauses."""
+        relative = Path(chosen)
+        try:
+            inside = not relative.anchor and (self.root / relative).resolve().is_relative_to(self.root.resolve())
+        except (ValueError, OSError, RuntimeError):
+            inside = False
+        if not inside:
+            raise Refusal("checkpoint_path", "checkpoint must stay inside the project", "checkpoint",
+                          "use a project relative path such as work/task/checkpoint.md")
         sharing = [i for i in items if i is not item and i not in leaving and i.get("state") == "in progress"
                    and i.get("checkpoint") and same_file(self.root / i["checkpoint"], self.root / chosen)]
         if sharing:
@@ -1051,6 +1064,11 @@ def self_test(work: Path) -> int:
                                   "pending": None, "questions": None}, False, "not_claimed")
     expect("step_a", {"action": "step", "id": first, **a, "text": "edited", "next": "verify", "files": ["docs/feature.md"],
                       "pending": [], "questions": []})
+    correction = {"action": "step", "id": first, **a, "text": "moved", "next": "verify", "files": None,
+                  "pending": None, "questions": None, "checkpoint": "work/task/checkpoint.md"}
+    expect("checkpoint_wrong_holder", {**correction, **b}, False, "not_claimed")
+    expect("checkpoint_outside", {**correction, "checkpoint": "../other.md"}, False, "checkpoint_path")
+    expect("checkpoint_corrected", correction)
     # A task's growing fields stay within KEPT; what leaves is in its overflow file, word for word, and counted.
     side = TaskList(work / "trim")
     (work / "trim" / "context").mkdir(parents=True)

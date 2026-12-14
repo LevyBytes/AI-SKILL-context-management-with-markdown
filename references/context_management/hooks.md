@@ -1,5 +1,7 @@
 # Hooks
 
+For a check limited to the clients the owner uses, add `--clients` followed by one or more of `claude`, `codex-cli` and `codex-vscode`. A warning then gives exit 1. Review each Codex client separately, even when the other one works. In the CLI open `/hooks`. In VS Code use Settings > Hooks or Review hooks. After trusting the project and reviewing the handlers, start a fresh session in each client, send a message and repeat the check.
+
 ## What runs
 
 [`context_hooks.py`](../../scripts/context_management/context_hooks.py) answers every hook event in Claude Code and Codex from the project's records. Two files in the project run it, each naming its harness:

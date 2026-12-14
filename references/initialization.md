@@ -2,12 +2,18 @@
 
 Open when creating a new project from a setup manifest, or adding the files a manifest declares to an existing project, with `scripts/initialize-project.py`.
 
+## Before planning
+
+For a machine and project, start with [setup and recovery](setup-readiness.md) and run [master setup](master-setup.md) detection before preparing a manifest. Project initialization alone cannot verify the machine.
+
+Collect the brief's purpose, boundaries and publication, plus one objective for each router, before applying. Use recorded decisions to draft missing wording and show it to the owner. Leave unconfirmed fields null. Setup fills both initial objectives from approved text. Preserve existing objectives on adoption. Each harness owns its later updates.
+
 ## Steps
 
-1. Copy the [single-root](../assets/setup-manifest.template.json) or [split-root manifest](../assets/split-root.setup-manifest.template.json) into the project's evidence folder and fill it in with a tool that writes JSON, as [Validation](validation.md) describes. On Windows, fill in `workspace.terminal` as [VS Code workspace and access](vs-code-workspace-and-access.md#windows-terminal) describes, and name the launcher in `paths.launcher`, such as `open_<project>_vscode.cmd`. On other systems, set `paths.launcher` to null and `launcher.enabled` to false. `workspace.python_venv` names the project's own venv, never the one that runs the context scripts; left `"ask"`, as in both templates, setup asks the owner for an existing venv or a new one, as [Project venv](project-venv.md) describes.
+1. Copy the [single-root](../assets/setup-manifest.template.json) or [split-root manifest](../assets/split-root.setup-manifest.template.json) into the project's evidence folder and fill it in with a tool that writes JSON, as [Validation](validation.md) describes. On Windows, fill in `workspace.terminal` as [VS Code workspace and access](vs-code-workspace-and-access.md#windows-terminal) describes, and name the launcher in `paths.launcher`, such as `open_<project>_vscode.cmd`. On other systems, set `paths.launcher` to null and `launcher.enabled` to false. `workspace.python_venv` names the project's venv, which can be the tools venv; left `"ask"`, as in both templates, setup asks the owner for an existing venv or a new one, as [Project venv](project-venv.md) describes.
 2. Run `scripts/initialize-project.py --manifest <manifest> --project-root <context root>` with Python 3.12 or newer. Without `--apply` it prints its plan and writes nothing.
-3. Read the plan, then run the same command with `--apply`. The script writes the planned files and then runs the validator. Add `--report <new file>` in the task folder to keep the output as evidence, as [Validation](validation.md#what-validation-does-not-show) describes.
-4. Give `context.brief` (`purpose`, `boundaries` and `publication`) and `context.objectives` (one line for each router) in the manifest, and setup leaves no placeholder and exits 0. Each one left null keeps its `__PLACEHOLDER__`, and `--apply` then exits 3: replace each one the validator lists with the project's own text, then run `scripts/validate-project-setup.py` until it reports no failures.
+3. Read the plan, obtain approval, then run the same command with `--apply`. The script writes the planned files and then runs the validator. Add `--report <new file>` in the task folder to keep the output as evidence, as [Validation](validation.md#what-validation-does-not-show) describes.
+4. A null field leaves a placeholder and gives exit 3 after apply. Resolve each with the owner and rerun the validator. Follow [client actions and completion](setup-readiness.md#client-actions) before reporting combined setup complete.
 
 The script needs no other tool. It never opens VS Code, starts a terminal or changes PATH. The one program it starts is `python -m venv`, hidden, when the manifest asks for a new venv; its self-test also starts PowerShell and `sh`, hidden, to check the commands it writes.
 

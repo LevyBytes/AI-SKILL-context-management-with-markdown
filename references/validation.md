@@ -2,6 +2,8 @@
 
 Open when preparing a setup manifest, or when checking a project's setup against one.
 
+With no `--clients`, this is a project check. For a machine and project, add `--clients` followed by the requested names from `claude`, `codex-cli` and `codex-vscode`. Run with the selected tools interpreter. Missing required live evidence gives exit 1. See [completion](setup-readiness.md#completion) for the separate observations still needed.
+
 ## Manifest first
 
 Start from the [single-root manifest](../assets/setup-manifest.template.json) or the [split-root manifest](../assets/split-root.setup-manifest.template.json), both of schema 4 and both with an empty `project.name_prefix`. Copy it into the task's evidence folder, replace its placeholders with a tool that writes JSON, and parse it strictly before you set up the project.

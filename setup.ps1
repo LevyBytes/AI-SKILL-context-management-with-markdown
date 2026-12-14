@@ -33,6 +33,8 @@ setup.cmd -Answers answers.json -Apply
 [CmdletBinding()]
 param(
     [switch]$Detect,
+    [switch]$Maintain,
+    [switch]$Optional,
     [string]$Answers,
     [switch]$Apply,
     [switch]$SelfTest,
@@ -96,7 +98,13 @@ function Get-Suggestion([string]$Name, [hashtable]$Chosen, [string]$Drive) {
             if (-not $root) { $root = "$Drive\dev" }
             return "$root\SKILLS"
         }
-        'DEVTOOLS' { return "$Drive\tools" }
+        'DEVTOOLS' {
+            if ($Chosen['DEVROOT']) {
+                $local = Join-Path $Chosen['DEVROOT'] 'tools'
+                if (Get-ChildItem -LiteralPath $local -Force -ErrorAction SilentlyContinue | Select-Object -First 1) { return $local }
+            }
+            return "$Drive\tools"
+        }
     }
     throw "unknown variable $Name"
 }
@@ -268,10 +276,11 @@ function Test-PythonExe([string]$Path) {
     return $null
 }
 
-function Find-Python([string]$Tools) {
+function Find-Python([string]$Tools, [string]$Root = $env:DEVROOT) {
     $candidates = New-Object System.Collections.Generic.List[string]
-    if ($Tools) {
-        Get-ChildItem -LiteralPath (Join-Path $Tools 'Python') -Directory -Filter 'Python3*' -ErrorAction SilentlyContinue |
+    foreach ($base in @($Root, $Tools)) {
+        if (-not $base) { continue }
+        Get-ChildItem -LiteralPath (Join-Path $base 'Python') -Directory -Filter 'Python3*' -ErrorAction SilentlyContinue |
             Sort-Object Name -Descending | ForEach-Object { $candidates.Add((Join-Path $_.FullName 'python.exe')) }
     }
     foreach ($hive in @('HKCU:', 'HKLM:')) {
@@ -430,12 +439,16 @@ function New-Venv([string]$Python, [string]$Venv) {
 
 function Invoke-Setup {
     if (-not [Environment]::Is64BitOperatingSystem) { throw [SetupStop]::new('setup needs 64-bit Windows') }
+    if ($Optional -and -not $Maintain) { throw [SetupStop]::new('-Optional requires -Maintain') }
+    if (($Detect -or $Maintain) -and ($Apply -or $Answers -or ($Detect -and $Maintain))) {
+        throw [SetupStop]::new('Use -Detect or -Maintain alone, without answers or apply')
+    }
     $interactive = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
     $answerTable = @{}
     if ($Answers) {
         $parsed = Get-Content -LiteralPath $Answers -Raw -Encoding UTF8 | ConvertFrom-Json
         foreach ($property in $parsed.PSObject.Properties) { $answerTable[$property.Name] = $property.Value }
-    } elseif (-not $Detect -and -not $interactive) {
+    } elseif (-not $Detect -and -not $Maintain -and -not $interactive) {
         throw [SetupStop]::new('this console takes no input: run setup.cmd -Detect, then setup.cmd -Answers <file> -Apply')
     }
 
@@ -451,29 +464,71 @@ function Invoke-Setup {
     $venvPython = Join-Path $venv 'Scripts\python.exe'
     $haveVenv = [bool](Test-PythonExe $venvPython)
     $python = $null
-    if (-not $haveVenv) { $python = Find-Python $tools }
+    if (-not $haveVenv) { $python = Find-Python $tools $chosen['DEVROOT'] }
+    $venvs = @()
+    if ($chosen['DEVROOT']) {
+        $venvs = @(Get-ChildItem -LiteralPath (Join-Path $chosen['DEVROOT'] 'Python\venvs') -Directory -ErrorAction SilentlyContinue |
+            Where-Object { (Test-Path -LiteralPath (Join-Path $_.FullName 'pyvenv.cfg')) -and
+                           (Test-Path -LiteralPath (Join-Path $_.FullName 'Scripts\python.exe')) } | ForEach-Object { $_.FullName })
+    }
+    $profiles = @(Get-CimInstance -ClassName Win32_UserProfile -Filter 'Special=False' -ErrorAction SilentlyContinue)
+    $shared = $profiles.Count -gt 1
     $pythonFolder = Join-Path $tools ('Python\Python' + $PythonSeries.Replace('.', ''))
     $needPython = -not $haveVenv -and -not $python
     # Always an array: under strict mode, Windows PowerShell 5.1 has no Count for no result or for a single object.
     $questions = @(Get-BootstrapQuestions $state $chosen $drive $needPython $pythonFolder $elevation $(if ($haveVenv) { '' } else { $venv }))
     $sac = Get-SmartAppControlState
 
+    foreach ($entry in $questions) {
+        if ($entry.id -eq 'variable_scope' -and $shared) { $entry.suggested = 'user' }
+        if ($entry.id -eq 'tools_venv' -and $venvs.Count -eq 1) { $entry.suggested = $venvs[0] }
+    }
+    $probe = if ($haveVenv) { $venvPython } else { $python }
+    if ($Maintain) {
+        if (-not $probe) { throw [SetupStop]::new('Maintenance needs an existing Python 3.12 or newer. Nothing installed.') }
+        $inspect = @('-X', 'utf8', '-I', '-B', $SetupPy, '--maintain')
+        if ($Optional) { $inspect += '--optional' }
+        return (Invoke-Native $probe $inspect)
+    }
     if ($Detect) {
         if ($questions.Count -eq 0 -and $haveVenv) {
             foreach ($name in $VariableNames) { Set-Item -Path "Env:$name" -Value $chosen[$name] }
             return (Invoke-Native $venvPython @('-X', 'utf8', '-I', '-B', $SetupPy, '--detect'))
         }
+        $second = $null
+        if ($probe) {
+            # Supply proposed roots only to the detection child. Keep the original variables in the report.
+            $before = @{}
+            $encoding = [Console]::OutputEncoding
+            try {
+                [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+                foreach ($name in $VariableNames) {
+                    $before[$name] = [Environment]::GetEnvironmentVariable($name)
+                    $value = $chosen[$name]
+                    if (-not $value) { $value = Get-Suggestion $name $chosen $drive }
+                    [Environment]::SetEnvironmentVariable($name, $value, 'Process')
+                }
+                $json = & $probe -X utf8 -I -B $SetupPy --detect
+                if ($LASTEXITCODE -ne 0) { throw [SetupStop]::new('Second stage detection failed') }
+                $second = ($json -join " ") | ConvertFrom-Json
+                $second.questions = @($second.questions | Where-Object { $_.id -notin $VariableNames -and $_.id -ne 'tools_venv' })
+            } finally {
+                [Console]::OutputEncoding = $encoding
+                foreach ($name in $before.Keys) { [Environment]::SetEnvironmentVariable($name, $before[$name], 'Process') }
+            }
+        }
         $report = [ordered]@{
+            other_profiles = $shared; existing_venvs = $venvs; next_stage = $second
             ok = $true; system = 'windows'; stage = 'bootstrap'; smart_app_control = $sac
             powershell = $PSVersionTable.PSVersion.ToString(); elevation = $elevation
             drives = @($drives | ForEach-Object { [ordered]@{ drive = $_.DeviceID; free_gb = [math]::Round($_.FreeSpace / 1GB, 1); size_gb = [math]::Round($_.Size / 1GB, 1) } })
             suggested_drive = $drive
             variables = $state; python = $python; venv = $(if ($haveVenv) { $venvPython } else { $null })
-            nuget_org = $(if ($needPython) { $reason = Test-Reachable $PythonIndex; if ($reason) { "unreachable: $reason" } else { 'reachable' } } else { $null })
+            nuget_org = 'not checked during detection'
             questions = $questions
             next = 'Ask the owner these questions, write the answers as one JSON object keyed by id, and run setup.cmd -Answers <file> to see the plan; show the owner the whole plan, and run again with -Apply only after the owner''s yes. setup.py may then ask its own questions in the same way.'
         }
-        Write-Line ($report | ConvertTo-Json -Depth 5)
+        Write-Line ($report | ConvertTo-Json -Depth 12)
         return 0
     }
 
@@ -500,7 +555,7 @@ function Invoke-Setup {
             }
         }
     }
-    $scope = Get-ScopeSuggestion $elevation
+    $scope = if ($shared) { 'user' } else { Get-ScopeSuggestion $elevation }
     $scopeQuestion = $questions | Where-Object { $_.id -eq 'variable_scope' }
     if ($scopeQuestion) {
         if ($Answers) {
@@ -607,6 +662,7 @@ function Invoke-Setup {
         Write-Line "CHECKS passed: $($checked -join ', ')."
     }
     if ($Answers -and -not $Apply) {
+        Write-Line ("After approval from the skill folder in PowerShell: .\setup.cmd -Answers '" + $Answers.Replace("'", "''") + "' -Apply")
         if (Test-PythonExe $venvPython) {
             foreach ($name in $VariableNames) { Set-Item -Path "Env:$name" -Value $chosen[$name] }
             return (Invoke-Native $venvPython @('-X', 'utf8', '-I', '-B', $SetupPy, '--answers', $Answers))
@@ -680,6 +736,9 @@ function Invoke-SelfTest([string]$Folder) {
         (Test-FolderAnswer "$env:windir\dev") -and -not (Test-FolderAnswer 'D:\dev'))
     $drives = @([pscustomobject]@{ DeviceID = 'C:'; FreeSpace = 100GB }, [pscustomobject]@{ DeviceID = 'E:'; FreeSpace = 1GB }, [pscustomobject]@{ DeviceID = 'D:'; FreeSpace = 80GB })
     Expect 'suggested_drive' ((Get-SuggestedDrive $drives 'C:') -eq 'D:' -and (Get-SuggestedDrive @($drives[0]) 'C:') -eq 'C:')
+    $populated = Join-Path $Folder 'dev\tools'
+    New-Item -ItemType Directory -Force -Path (Join-Path $populated 'Git') | Out-Null
+    Expect 'populated_tools' ((Get-Suggestion 'DEVTOOLS' @{ DEVROOT = (Join-Path $Folder 'dev') } 'F:') -eq $populated)
     Expect 'suggestions' ((Get-Suggestion 'DEVSKILLS' @{ DEVROOT = 'F:\work' } 'D:') -eq 'F:\work\SKILLS' -and (Get-Suggestion 'DEVTOOLS' @{} 'D:') -eq 'D:\tools')
     Expect 'folder_answers' ((Resolve-FolderAnswer 'DEVROOT' 'y' 'D:\dev') -eq 'D:\dev' -and (Resolve-FolderAnswer 'DEVROOT' 'E:\x' 'D:\dev') -eq 'E:\x' -and
         (Get-Stop { Resolve-FolderAnswer 'DEVROOT' 'n' 'D:\dev' }) -like '*declined*')

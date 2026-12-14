@@ -131,6 +131,8 @@ def arguments(parser: argparse.ArgumentParser, hidden: set[str]) -> list[str]:
                 continue
             option = max(action.option_strings, key=len)
             text = option if action.nargs == 0 else f"{option} {placeholder(action)}"
+            if action.nargs == "+":
+                text += "..."
             if isinstance(action, argparse._AppendAction):
                 text = f"[{text}]..."
             elif not action.required:
@@ -447,6 +449,9 @@ def run_self_test(work: Path) -> int:
     probe.add_argument("--pair", nargs=2, action="append", metavar=("NAME", "PATH"))
     probe.add_argument("--two", nargs=2)
     expect("map_fixed_nargs", arguments(probe, set()) == ["[--pair <name> <path>]...", "[--two <two> <two>]"], "an option taking a fixed number of values shows a placeholder for each")
+    probe.add_argument("--clients", nargs="+", choices=["a", "b"])
+    expect("map_many_choices", arguments(probe, set())[-1] == "[--clients {a|b}...]",
+           "an option taking one or more choices shows repetition inside its brackets")
     expect("map_fields", "    tags: [implementation]\n    lint: none\n    usage: references/fixture.md\n" in text, "tags, lint and usage come from TOOL_MAP")
     expect("map_check_clean", not check(skill, scripts, map_path), "a current map has no problems")
     (scripts / "mover.py").write_bytes(FIXTURE_TOOL.replace('move.add_argument("--apply", action="store_true")', 'move.add_argument("--apply", action="store_true")\n    move.add_argument("--task", required=True)').encode("utf-8"))
