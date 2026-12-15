@@ -59,8 +59,8 @@ A project with a [setup manifest](validation.md) declares its links there, so se
 
 ## What setup and the validator do
 
-Setup makes each declared link the way the script does, keeps a link that already resolves to its target, and treats anything else at that name as a conflict, so nothing is written. It also adds every link to the workspace's `search.exclude`, beside `workspace.required_search_exclusions`. With no links declared, the plan notes that skills load only from the user's folders.
+Setup makes each declared link the way the script does, keeps a link that already resolves to its target, and treats anything else at that name as a conflict, so nothing is written. In full mode it also adds every link to the workspace's `search.exclude`, beside `workspace.required_search_exclusions`. With no links declared, the plan notes that skills load only from the user's folders.
 
-The validator checks that each link sits directly in `.claude/skills` or `.agents/skills` inside the context root, resolves to its target, and that the target holds `SKILL.md`. It also checks that the workspace excludes each link from search.
+The validator checks that each link sits directly in `.claude/skills` or `.agents/skills` inside the context root, resolves to its target, and that the target holds `SKILL.md`. In full mode it also checks that the workspace excludes each link from search. Master setup in `codex-cli` mode creates project skill links only under `.agents/skills`. It creates no VS Code workspace.
 
 Setup never removes a link. To drop one, take it out of the manifest, or add its name to `exclude`, then remove the link by hand; a link is not [recycled](recycling.md), because moving it would not keep what it points to.

@@ -6,9 +6,11 @@ With no `--clients`, this is a project check. For a machine and project, add `--
 
 ## Manifest first
 
-Start from the [single-root manifest](../assets/setup-manifest.template.json) or the [split-root manifest](../assets/split-root.setup-manifest.template.json), both of schema 4 and both with an empty `project.name_prefix`. Copy it into the task's evidence folder, replace its placeholders with a tool that writes JSON, and parse it strictly before you set up the project.
+Use the manifest saved by master setup when one exists. For Codex CLI alone, choose `project_mode` of `codex-cli` in [master setup](master-setup.md) to generate the single provider manifest. Selecting `--clients codex-cli` limits validation and leaves the project layout unchanged. If the manifest is missing, [recover it](setup-readiness.md#completion) before claiming a complete setup.
 
-The manifest declares the roots, an optional name prefix for the project folder, the paths, a `providers` object for each harness with optional settings, optional Python settings, the required folders, optional skill links and skill sources, who maintains the routers, the role of each context document, the brief's purpose, boundaries and publication rules and each harness's first objective (each optional), the folder of the main documents, the router sections the harnesses share and each harness's own, a checkpoint for each harness, the launcher, the PATH policy and what setup must keep.
+For a full workspace, start from the [single-root manifest](../assets/setup-manifest.template.json) or the [split-root manifest](../assets/split-root.setup-manifest.template.json), both of schema 4 and both with an empty `project.name_prefix`. Copy it into the task's evidence folder, replace its placeholders with a tool that writes JSON, and parse it strictly before you set up the project.
+
+The manifest declares the roots, an optional name prefix for the project folder, the paths, a `providers` object with settings for each selected harness, optional Python settings, the required folders, optional skill links and skill sources, who maintains the routers, the role of each context document, the brief's purpose, boundaries and publication rules and each harness's first objective (each optional), the folder of the main documents, the router sections the harnesses share and each harness's own, a checkpoint for each selected harness, the launcher, the PATH policy and what setup must keep.
 
 To create the files a manifest declares, run [the initializer](initialization.md), then validate.
 
@@ -19,6 +21,8 @@ Keep the absolute paths of a particular machine out of the skill.
 Run `scripts\validate-project-setup.py` with Python 3.12 or newer, giving it the context root and the manifest's path.
 
 It refuses duplicate JSON keys, constants outside the JSON standard and TOML that does not parse, and it reads TOML with the standard library's `tomllib` in the interpreter that runs it.
+
+In `codex-cli` mode the validator checks the declared project roots, any selected Python environment, Codex settings, shared records and Codex router. It skips loading a VS Code workspace and Claude settings. The launcher must be disabled. The workspace file, terminal profile and Claude settings checks below apply to full mode.
 
 It resolves the workspace folders before comparing their order with the manifest's, and requires every declared root to exist. When `project.name_prefix` is not empty, the project folder's name must start with it. Python and harness settings are checked only where the manifest declares them. For the project's venv, `python_venv` fails while `workspace.python_venv` is undecided or names a folder with no `pyvenv.cfg`, and `python_path_resolved` fails when the workspace's interpreter is not the venv's. Each harness's access roots, Codex's `exclude_tmpdir_env_var` and the temp folders are checked separately.
 
@@ -40,13 +44,13 @@ When `context.work_root`, `context.session_log_copies` or `context.tools_root` i
 
 When `context.document_frontmatter` is `true`, `Document Type`, `description` and `last_modified` are checked in each Markdown document the manifest declares. The description must be under 1024 characters. The check names each path that fails, and it is skipped when the manifest leaves the option out or sets it to `false`. [Document frontmatter](document-frontmatter.md) describes the script that writes the frontmatter and its lint.
 
-When `skill_links` or `skill_sources` gives any links, each link must sit directly in `.claude/skills` or `.agents/skills` inside the context root and resolve to its absolute target, the target must hold `SKILL.md`, and the workspace's `search.exclude` must name the link. The validator expands `skill_sources` on each run, as [Skill links](skill-links.md) explains.
+When `skill_links` or `skill_sources` gives any links, each link must sit directly in `.claude/skills` or `.agents/skills` inside the context root and resolve to its absolute target, the target must hold `SKILL.md`, and a full workspace must name the link in `search.exclude`. The validator expands `skill_sources` on each run, as [Skill links](skill-links.md) explains.
 
 `context.docs_folder` must be a relative folder inside the context root that exists and holds `DEFINITIONS.md`, `UNIVERSAL.md`, `FEATURES.md`, `BLOCKERS.md`, `GOTCHA.md`, `DEBRIEF.md` and `VULNERABILITIES.md`. A manifest that still declares the retired `features_index`, `feature_documents`, `documents.workspace_feature` or `issue_records` fails. The lints of [`definitions.py`](context_management/definitions.md), [`universal.py`](context_management/universal.md), [`features.py`](context_management/features.md), [`blockers.py`](context_management/blockers.md), [`gotcha.py`](context_management/gotcha.md), [`debrief.py`](context_management/debrief.md) and [`vulnerabilities.py`](context_management/vulnerabilities.md) run on that folder, each reported under `definitions_documents`, `universal_documents`, `features_documents`, `blockers_documents`, `gotcha_documents`, `debrief_documents` or `vulnerabilities_documents` with the lint's own findings, and every router must link the seven main documents. The lints read no session log; each manual gives the lint's `--verify-sources`, which does.
 
 When the Windows launcher is enabled, it must be a `.cmd` file directly in the context root, with LF line endings and no BOM. Its workspace file, Claude temp folder and `launcher.code_exe` must match the manifest, and its lines must match the template exactly: it finds `Code.exe` from `launcher.code_exe`, then beside the `code.cmd` on PATH, then in the user and system installations, starts it with `--preserve-env`, and stops with a message when none is found instead of opening the workspace without the project's environment. The validator never runs the launcher.
 
-The hook files and Codex's trust in the project are the owner's steps after setup. `hooks_claude` and `hooks_codex` pass when `.claude/settings.local.json` or `.codex/hooks.json` runs `context_hooks.py`, are not run while the file is missing or runs no such hook, and fail when the harness cannot read the file, such as one with a byte order mark. `codex_project_trust` reads the user's Codex `config.toml`, under `CODEX_HOME` when it is set, and is not run until the project is trusted. Each not-run row names the step that completes it, and `check_hooks.py` checks every handler and whether the hooks fire.
+Master setup can install approved hook files. The owner reviews project and hook trust in each selected client. `hooks_claude` and `hooks_codex` pass when `.claude/settings.local.json` or `.codex/hooks.json` runs `context_hooks.py`, are not run while the file is missing or runs no such hook, and fail when the harness cannot read the file, such as one with a byte order mark. `codex_project_trust` reads the user's Codex `config.toml`, under `CODEX_HOME` when it is set, and is not run until the project is trusted. Each not-run row names the step that completes it, and `check_hooks.py` checks every handler and whether the hooks fire.
 
 Any persistent PATH change fails, as does a harness setting that replaces PATH and any change to a process's PATH, unless the manifest approves that file by the SHA-256 the owner reviewed.
 
@@ -60,7 +64,7 @@ The validator writes nothing but the `--report` file, and at the end it checks t
 - `not-run`: the evidence was not gathered, such as opening a window, starting a terminal, a hook file or trust the owner has not given yet, or, when the validator runs alone, a second setup run; setup's `--apply` plans that second run itself.
 - `warning`: something the owner should know that breaks nothing, such as a project sharing the context scripts' venv. It changes no exit status.
 
-Each result is printed with its reason, followed by the count of each kind; the exit code is not zero when a required check fails.
+Each result includes a reason. A project check can exit successfully with pending observations. With `--clients`, missing machine settings or required live evidence give exit 1. The combined check leaves terminal startup and a repeat plan for separate verification. A passing hook check also leaves task approval untested. See [completion](setup-readiness.md#completion).
 
 ## Self-test
 

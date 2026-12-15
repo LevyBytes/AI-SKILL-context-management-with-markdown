@@ -7,25 +7,52 @@
 >
 > I’m developing [SAVMI](https://github.com/LevyBytes/agent-kaizen) (Scope, Adapt, Verify, Manage, Improve). SAVMI is an engineering framework with human authority and continual improvement at its core. I am currently researching agent output performance improvements in this regard.
 
-Gives Claude Code, Codex and other coding agents the references, templates and scripts to keep a project's context in plain Markdown files in VS Code, without plugins. A project gets short `CLAUDE.md` and `AGENTS.md` routers, where each line says when to open which document; feature documents and checkpoints; a task list of the work the owner approved; session hooks that give each session the owner's rules and its task when it starts and after compaction, and the debrief, gotcha and blocker entries for each file it reads or edits; and a record of the owner's rules, each traced to the session log line it came from. The skill also covers VS Code workspaces with separate Claude and Codex access and temp folders, project skill links, a Windows launcher that gives each project's VS Code window its own Claude temp folder, a local research store, and how to organize and check a project's reference documentation. A setup script creates or completes a project from a setup manifest, and a validator checks the result against the same manifest.
+## What this skill provides
 
-**Status: work in progress.** The references, templates and scripts are in place, and each script has its own self-test except two kinds: the starters, `setup.cmd`, which starts `setup.ps1`, and `setup.sh`, which finds Python and starts `scripts/install/setup.py`; and the reference lints with their checkers, which come from the skill-drafting skill. Activation cases cover the routes; task evaluations are not written yet.
+Claude Code and Codex can share a project brief, the decisions behind it and a list of approved tasks. Each agent has its own checkpoint for resuming work. For example, Claude Code can record a change and the tests still needed, then Codex can compare that change with your original requirements.
+
+- **Project instructions.** Short Markdown files point agents to the relevant decisions, specifications and evidence. The full workspace includes `CLAUDE.md` and `AGENTS.md`. A project for Codex CLI alone uses `AGENTS.md`.
+- **Project records.** Python scripts maintain the task list in `context/TASKS.json` and the Markdown records in `context/`. A task cites the original approval in the session log.
+- **Optional hooks.** Once trusted, hooks can supply the active task, checkpoint and applicable rules at startup and after compaction. They can also surface prior findings about files an agent reads or edits.
+- **Setup and validation.** A manifest records the intended project layout. You can check the project against it and verify the machine and selected clients separately or together.
+
+The [Table of Context](#table-of-context) also covers VS Code workspaces, the Windows launcher, shared skills, local research and reference documentation.
+
+**Testing status.** The repository includes activation cases and script tests. Windows and Linux regression checks cover setup, task records and hooks. A fresh installation by an agent followed by a successful task in a new session still needs verification on the current revision.
 
 ## Install
 
+### Choose your installation method
+
+| Goal | Where to start |
+| --- | --- |
+| Set up a new machine and first project | [Master setup](#master-setup) checks what is available and proposes the missing pieces. |
+| Use an existing environment or adopt a project | [Setup and recovery](references/setup-readiness.md) helps you reuse installed tools, your Python environment and any existing project manifest. |
+| Use Codex CLI without VS Code or Claude Code files | Choose `codex-cli` for `project_mode` in [master setup](#master-setup). |
+| Let agents discover the skill without configuring a project | [This skill only](#this-skill-only) links a shared copy into your account. |
+
+### Ask an agent to set up your project
+
+You can paste this request into a fresh session. Adjust the client and project location to suit your setup.
+
+> Use the Context Management with Markdown skill at <https://github.com/LevyBytes/AI-SKILL-context-management-with-markdown> to set up my development environment and the project in this folder for Codex CLI only. Follow the skill’s setup and recovery guide. Check what I already have, ask about missing decisions and show me the plan before making changes. Wait for my approval. Keep the setup manifest and tell me what you verified, what failed and what I still need to do in the client.
+
 ### Master setup
 
-On a machine that has none of the tools yet, the master setup installs everything in one run and asks before each part. It sets `DEVROOT`, `DEVSKILLS` and `DEVTOOLS`, installs Python, VS Code, Git, Claude Code and Codex where they are missing, copies this skill into `DEVSKILLS`, links skills for every project, and sets up a first project with its hooks. [Master setup](references/master-setup.md) explains each question and what it changes.
+[Master setup](references/master-setup.md) checks `DEVROOT`, `DEVSKILLS` and `DEVTOOLS`, the Python environment and available tools. You can reuse an existing Python 3.12 or newer virtual environment for the context tools. Setup can offer missing tools, account links, project files and hooks. Review each choice, especially installations and changes to PATH.
 
-1. Download this repository as a ZIP from its GitHub page: Code, then Download ZIP. On Windows, open the ZIP's Properties and select Unblock before unpacking it; Smart App Control blocks setup scripts that still carry the downloaded-file mark.
-2. Unpack it and run the starter in its folder: `setup.cmd` on Windows, `sh setup.sh` on Linux.
-3. Answer the questions; Enter takes the suggested answer. Nothing changes until you answer y to the plan, and before that setup checks free space, the download sites, sudo on Linux and the install folders, and stops if one would fail.
+1. You can download the repository from GitHub with **Code → Download ZIP**. On Windows, check the source before using **Properties → Unblock** if the ZIP is marked as downloaded.
+2. After unpacking, the starter is `setup.cmd` on Windows or `sh setup.sh` on Linux. If Python is missing, the starter can ask separately about installing it.
+3. Choose the project layout. The default `full` mode prepares a VS Code workspace for both harnesses. The `codex-cli` mode omits the workspace, launcher and Claude Code files. Tool installs, account links, extensions and hooks are separate choices.
+4. Review the proposed changes before approving each stage. For a project, keep the path to `work/<stamp>_context_setup/setup-manifest.json` that setup reports. Then [verify the installation](#verify-your-installation).
 
-An agent runs `setup.cmd -Detect` or `sh setup.sh --detect`, asks you the questions in chat, shows you the plan your answers make, and applies it only after your yes, as the reference describes.
+For an agent, detection starts with `setup.cmd -Detect` on Windows or `sh setup.sh --detect` on Linux. Windows lists candidate interpreters without running them. Once you approve an executable, the agent can repeat detection with `-InspectionPython` and its absolute path to see the Python questions. Linux detection needs Python 3.12 or newer. [Setup and recovery](references/setup-readiness.md) explains what to do if a prerequisite is missing.
 
 ### This skill only
 
-These commands make a skills folder, copy this skill into it, and link it into the folders Claude Code and Codex load skills from. Linking saves storage space: every agent and project uses the one copy in the skills folder instead of keeping a duplicate of its own, and an update to that copy reaches all of them. The example keeps the skills folder at `D:\dev\SKILLS` on Windows and `~/dev/SKILLS` on Linux, and names it with an environment variable, `DEVSKILLS`; any folder works. Copying the repository needs [Git](https://git-scm.com/downloads).
+These directions make the skill available to Claude Code and Codex. They leave project initialization, hook installation and trust for later. A shared copy saves space and lets both agents see updates to the skill. Projects keep their own copies of scripts and manuals, which you can [refresh separately](#refresh-project-tools).
+
+The examples use `DEVSKILLS` for the shared folder, `D:\dev\SKILLS` on Windows or `~/dev/SKILLS` on Linux. You can choose another folder. Cloning the repository requires [Git](https://git-scm.com/downloads).
 
 <details>
 <summary>Windows directions - expand for commands</summary>
@@ -201,9 +228,35 @@ ln -s "$DEVSKILLS/context-management-with-markdown" ~/.agents/skills/context-man
 
 </details>
 
+## Verify your installation
+
+For a project set up with hooks, check these three things before relying on the next session.
+
+1. **Machine and project.** Keep the manifest and use the selected tools interpreter for [validation](references/validation.md). A project check alone can pass while machine settings are missing.
+2. **Client trust and activity.** Review the project and hook commands before granting trust. In Codex CLI, use `/hooks`. In Codex for VS Code, use **Settings → Hooks** or **Review hooks**. In Claude Code, review workspace trust. Start a fresh session in each selected client, send a message and let the turn finish.
+3. **Usable task records.** Ask the agent to run the [combined check](references/setup-readiness.md#completion) with `--clients` and the relevant names from `claude`, `codex-cli` and `codex-vscode`. Then approve a small task and confirm the agent can record it against your request. Hook activity alone cannot demonstrate that task approval works.
+
+If you omitted hooks, you can still check the project against its manifest. Report hook activity as unverified. If you installed only the skill, check that your agent can find it before requesting project setup.
+
 ## Use
 
-The copy script puts the skill's project tools and their manuals into your project's `context/` folder, so your agent runs them from inside the project. Give it the folder that holds your project's `CLAUDE.md` or `AGENTS.md`; the examples use `D:\dev\PROJECTS\Kaizen_Planner` and `~/dev/PROJECTS/Kaizen_Planner`. It needs Python 3.12 or newer, makes `context/` when the project has none, and without `--apply` only lists what it would copy.
+For a configured project, try a request like this.
+
+> Review the current change against the original specification and my recorded decisions. Show me which requirements have tests, what remains unverified and what needs a decision. Leave the files unchanged.
+
+To resume work in another session, you can ask for a readback before authorizing changes.
+
+> Read the active task and checkpoint. Summarize the last verified result, the remaining work and the first action you recommend. Wait for my approval.
+
+### Recover an incomplete installation
+
+If project files exist but the manifest is missing, master setup can restore it using the same project folder and answers. Review the plan even if the only proposed change is saving the manifest. If you already have a valid manifest, keep it and check the [machine preferences](references/machine-maintenance.md) before repeating setup. The [recovery guide](references/setup-readiness.md) covers missing tools, interrupted setup and client checks.
+
+### Refresh project tools
+
+Use `copy_tools.py` when you only need the project's scripts and manuals. It does not set machine variables, create the full set of project records, install hooks or grant trust. For a new project, start with [master setup](#master-setup).
+
+The copy script updates differing copies to the versions in the shared skill. Preview the plan before applying it if you have edited project copies. The script takes the folder containing `CLAUDE.md` or `AGENTS.md` and writes to `context/`, creating that folder if needed. It requires Python 3.12 or newer. Without `--apply` it previews the copies. The examples assume the Python command in your terminal runs the selected tools interpreter.
 
 On Windows, in PowerShell, this copies the tools into `D:\dev\PROJECTS\Kaizen_Planner\context\`:
 
@@ -217,9 +270,9 @@ On Linux, in bash, this copies the tools into `~/dev/PROJECTS/Kaizen_Planner/con
 python3 "$DEVSKILLS/context-management-with-markdown/scripts/copy_tools.py" --project-root ~/dev/PROJECTS/Kaizen_Planner --apply
 ```
 
-Then tell your agent, in that project:
+You can ask for a preview before refreshing. After applying the updates, repeat the [client checks](#verify-your-installation).
 
-> Use the context management methods from the context-management-with-markdown skill in this project.
+> Check whether this project’s context scripts and manuals match the shared skill. Report any differences and show me the proposed updates before changing files.
 
 ## Table of Context
 
@@ -241,7 +294,7 @@ Then tell your agent, in that project:
 | [Checkpoints](references/context_management/checkpoint.md) | `checkpoint.py`, which keeps a task's checkpoint as single dated entries, one JSON call at a time, inside a size limit, so the hooks can send it whole after a compaction. An entry that leaves goes word for word to an archive beside the file, and only the session holding the task can change its checkpoint; the manual cites the studies behind it |
 | [Freshness](references/context_management/freshness.md) | `freshness.py`, which checks that the file paths, functions and commands named in `CLAUDE.md`, `AGENTS.md` and similar instruction files still exist, and the line the hooks add at session start when one does not; the manual cites the studies behind it |
 | [Repository agent files](references/context_management/agents-files.md) | `agents_files.py`, which routes other repositories' `AGENTS.md` or `CLAUDE.md` from a project's routers, expands one into its full text with its headings moved down two levels when the owner asks, and collapses it back; the manual cites the studies behind it |
-| [Hooks](references/context_management/hooks.md) | `context_hooks.py`, which answers Claude Code and Codex hook events from the records: it sends the owner's rules, the task in progress, its checkpoint and the runtime universal rules when a session starts and after compaction, holds the first call after a compaction once with the task and its constraints as the reason, sends the constraints again after 60 tool calls, sends the debrief, gotcha and blocker entries that name a file a call reads or edits, warns before an edit of a file another active session changed, refuses a shell command that holds a heredoc and a direct edit of the task list, and asks for a task record before a turn ends. `check_hooks.py` prints the hook files to install and checks that both harnesses run them. Also why Codex's compaction prompt settings stay unset; the manual cites the studies behind it |
+| [Hooks](references/context_management/hooks.md) | `context_hooks.py`, which answers Claude Code and Codex hook events from the records: it sends the owner's rules, the task in progress, its checkpoint and the runtime universal rules when a session starts and after compaction, holds the first call after a compaction once with the task and its constraints as the reason, sends the constraints again after 60 tool calls, sends the debrief, gotcha and blocker entries that name a file a call reads or edits, warns before an edit of a file another active session changed, refuses a shell command that holds a heredoc and a direct edit of the task list, and asks for a task record before a turn ends. `check_hooks.py` prints the hook files to install and checks activity for the selected clients. Also why Codex's compaction prompt settings stay unset; the manual cites the studies behind it |
 | [VS Code workspace and access](references/vs-code-workspace-and-access.md) | Single-root, split-root and hub layouts; the VS Code workspace file and the terminal's starting folder; LF line endings; a Windows Developer PowerShell terminal that activates the project's Python environment; separate access lists and temp folders for Claude and Codex, and why every folder either agent writes to must be a workspace folder and in both agents' settings; provider settings; `settings.local.json` |
 | [Skill links](references/skill-links.md) | Keeping each skill once in a central folder such as `DEVSKILLS` and linking it into the folders Claude Code and Codex read, `.claude/skills` and `.agents/skills`, for the user or one project; `link_skills.py`, which plans, makes and checks the links and never replaces anything; a manifest's `skill_links` and `skill_sources`, which setup links and excludes from search; and why a skill in `.codex/skills` loads nowhere |
 | [Path variables](references/path-variables.md) | Naming top folders with environment variables such as `DEVROOT` and `DEVSKILLS` instead of one machine's absolute paths: the `$NAME` form for paths outside the project, while rules name the project's own copies in `context/` by project paths; the PowerShell and POSIX forms in commands; setting the variables for the user on Windows, macOS or Linux once the owner agrees; and the manifest's `context.path_variables`, which setup uses to write the router commands |
@@ -249,7 +302,9 @@ Then tell your agent, in that project:
 | [Recycling](references/recycling.md) | Moving a removed file into the current task folder instead of deleting it: the `recycle/<root folder name>/<relative path>` layout, the `recycle.sha256` list, updating every route that named the file, the script that moves and verifies files and refuses links and conflicts, and `custom_lint_recycle.py`, which reports any route, link or note that still names a recycled file |
 | [Session log copies](references/session-log-copies.md) | Keeping a copy of the active Claude Code or Codex session log that only grows, updated at each reconcile before compaction once 4 or more hours have passed, so cited lines survive when the log is deleted; the script and `check --copies`; the manual cites the studies behind it |
 | [Windows launcher](references/windows-launcher.md) | The project's CMD launcher, made at setup with LF line endings and no BOM: it opens the workspace with the project's Claude temp folder, leaves no console open, and finds VS Code without changing the saved PATH |
-| [Master setup](references/master-setup.md) | Setting up a machine from nothing with `setup.cmd` or `setup.sh`: the path variables, Python and its venv, VS Code, Git, Claude Code and Codex where they are missing, skill links, a first project and its hooks, each after its own question, and the questions an agent asks the owner instead |
+| [Setup and recovery](references/setup-readiness.md) | Choosing clients, adopting a project, restoring a missing manifest and checking what remains incomplete |
+| [Master setup](references/master-setup.md) | Detecting tools, selecting a Python environment, choosing a full workspace or Codex CLI alone, and reviewing the changes before each stage |
+| [Machine preferences and maintenance](references/machine-maintenance.md) | Recovering prior choices, inspecting installed tools and planning maintenance |
 | [Project venv](references/project-venv.md) | The project's own Python venv in `workspace.python_venv`, kept apart from the venv that runs the context scripts: an existing venv, a new one setup makes with `python -m venv` without changing PATH, or none; the two questions setup asks the owner, or prints for an agent to ask; switching venvs by resolving the conflicts in place; and the validator's checks |
 | [Initialization](references/initialization.md) | Running the setup script: the plan from its dry run, what it writes, the prefix on the project folder, the universal rules and definitions it starts with, the main documents it creates in `context/` and routes, the copies of the skill's context scripts and manuals it keeps in `context/scripts/` and `context/manuals/`, how it merges existing settings, how to resolve a conflict in place, when it refuses, and the placeholders it leaves to fill; the manual cites the studies behind it |
 | [Routers and starting rules](references/routers-and-rules.md) | What setup writes into a new project's routers, its starting universal rules and its brief: the documentation-and-code precedence section every router opens with, the routes to the main documents with the commands that run each script, the shell those commands are written for, and the safety rules that open `UNIVERSAL.md` |
@@ -257,7 +312,7 @@ Then tell your agent, in that project:
 | [Self-tests](references/self-tests.md) | `self_tests.py`, which runs the `--self-test` of every script in a codebase, or with `--changed` only those the new and modified files Git reports can affect, through a Python import or a file name in the code; `--files` names the files instead |
 | [Test machines](references/test-machines.md) | Trying a setup in a throwaway Windows Sandbox or WSL distribution instead of the owner's machine. `wsbctl.py` writes the sandbox's `.wsb` with a read-only stage and a writable evidence folder, turns Smart App Control off inside it, runs commands as System or as the user with their output kept and held to 2 processors, answers a console program's prompts in a pseudo console, and takes screenshots and lists dialogs with its window minimized. `wslctl.py` imports a distribution from an image whose SHA-256 it checks, without host drives or Windows interop, copies files in and out, runs commands held to 2 processors and stops only that distribution |
 | [Windows Sandbox .wsb files](references/windows-sandbox-wsb-files.md) | Writing or fixing a test sandbox's `.wsb` file by hand: the settings Windows Sandbox reads or skips without a word, mapped folders, XML escapes in the logon command, turning Smart App Control off with `CiTool.exe -r -json` instead of a `-r` that waits for a key on a hidden console, the logon command `wsbctl.py new` writes and when `connect` waits for it, and a parser check before starting |
-| [Validation](references/validation.md) | Preparing a setup manifest, running the validator, its result types, and the sample projects its `--self-test` builds |
+| [Validation](references/validation.md) | Checking a project against its manifest, adding machine and client checks, and interpreting failures and missing evidence |
 | [Self-improvement research](references/self-improvement-research.md) | Researching talks and articles before changing context, saving YouTube transcripts with the transcript script into `research/YouTube/`, the channel and video folders, and presenting numbered findings for approval |
 | [Research store](references/research-store.md) | The `research/` store, ignored by version control: studies in `research/studies/<main subject>/<sub topic>/<name>/`, published reports and articles that fall short of a study in `research/opinions/`, loose documentation in `research/documentation/` with the same layout, and transcripts in `research/YouTube/`; one `SUMMARY_<id>.md` per folder, searched before fetching anything; how a work is classed from its arXiv ID, title prefix, recorded type or page markers; folder names taken from each work's own records; saving studies and web pages with the study script; finding related studies on OpenAlex, arXiv and CORE within their limits and terms; and the summary's front matter |
 | [Research API keys](references/research-api-keys.md) | Free research API keys, such as CORE's and OpenAlex's: the owner types each one into the key script's hidden prompt, and it is kept encrypted for the current user, with DPAPI on Windows or `systemd-creds` on Linux, in a keys folder ignored by version control. Also the record formats, including the one PowerShell's `ConvertFrom-SecureString` shares, the study script's `--keys`, what the protection covers, replacing a key, and CORE's limits with and without a key |

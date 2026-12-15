@@ -6,19 +6,19 @@ Start with [setup and recovery](setup-readiness.md) for scope, prior decisions a
 
 ## What it sets up
 
-One run takes a machine from a downloaded copy of this skill to a project that Claude Code and Codex can work in. Each part waits for its own question:
+Master setup can prepare a new machine or complete an existing one. Choose the tools, account links, project layout and hooks separately. A project for Codex CLI alone does not require VS Code or Claude Code.
 
 1. The path variables `DEVROOT` (projects and development files), `DEVSKILLS` (skills) and `DEVTOOLS` (tools), first, because everything after them lives in their folders. Setup cannot go on without them.
 2. Python 3.12 or newer and the tools' venv, which runs the skill's scripts and every project command setup writes. While it has none, setup asks which venv to use: Enter makes `$DEVTOOLS/Python/venvs/cm`, and an existing venv's folder is used instead and saved in `$DEVTOOLS/cm-setup/tools-venv.txt`, so later runs use it without asking. A project shares this venv unless the owner asks for another ([Project venv](project-venv.md)).
-3. VS Code, Git, Claude Code and Codex, each only when it is not found.
+3. Setup offers missing tools. You can decline VS Code, Git, Claude Code or Codex individually or identify an existing installation.
 4. VS Code extensions. Set `vscode_extensions` to `claude` or `codex` for one client, `y` for both or `n` for neither. Select hooks separately.
-5. The installed tools' folders on the user PATH.
+5. Setup asks before adding tool folders to the user PATH.
 6. On Windows, Git Bash named for Claude Code when Claude Code would not find it by itself.
-7. This skill copied into `$DEVSKILLS`, and skills linked into `~/.claude/skills` and `~/.agents/skills` so every project loads them, as [Skill links](skill-links.md) describes.
+7. Setup copies the skill into `$DEVSKILLS` when needed. The `skills` answer selects all, none or named skills for the account. When linking, `skill_harnesses` selects `claude`, `codex` or `both`. See [Skill links](skill-links.md).
 8. A project, from a manifest that setup writes from the answers and passes to `scripts/initialize-project.py`, as [Initialization](initialization.md) describes; the manifest stays in the project's `work/<stamp>_context_setup/` folder with the setup report. Two questions choose the project's venv: `project_venv`, "Do you have an already existing venv you would like to use for this project?", answered with the venv's folder or n, and on n `project_venv_create`, "Would you like to create a new venv for this project at `$DEVROOT/Python/venvs/<project name>`?". Setup makes that venv with `python -m venv` and changes no PATH; n to both shares the tools venv.
-   Set `project_mode` to `codex-cli` for a project with only AGENTS.md, the Codex checkpoint and Codex configuration alongside shared project documents and tools. This skips Claude files, VS Code workspace files and the launcher. Omit `workspace_file`, `objective_claude` and `codex_clients` in this mode. Project skill links target Codex alone. Account links and tool installations are separate choices. Omit `project_mode` for the full workspace.
+   For Codex CLI alone, set `project_mode` to `codex-cli`. The project gets `AGENTS.md`, a Codex checkpoint and Codex configuration alongside shared records and tools. Setup omits Claude files, the VS Code workspace and the launcher. Omit `workspace_file`, `objective_claude` and `codex_clients` in this mode. Project skill links target Codex alone. Omit `project_mode` for the full workspace.
 
-9. In CLI mode `hooks` accepts `y` or `codex` for Codex CLI hooks and `n` to omit them. In a full workspace, `hooks` accepts `y` for both, `n` for neither, `claude` or `codex`. Setup uses `check_hooks.py --install`. The optional `codex_clients` answer selects `cli`, `vscode` or `both` (default) when Codex hooks are selected. The installer checks existing hook contents before skipping an installation. See [the hooks manual](context_management/hooks.md).
+9. In CLI mode `hooks` accepts `y` or `codex` for Codex CLI hooks and `n` to omit them. In a full workspace, `hooks` accepts `y` for both harnesses, `n` for neither, `claude` or `codex`. For Codex in a full workspace, `codex_clients` selects `cli`, `vscode` or `both` (default) for verification. Setup uses `check_hooks.py --install` and checks existing settings before skipping an installation. See the [hooks manual](context_management/hooks.md).
 
 Setup changes no folder permissions and runs no Git command, and the only PATH change it makes is the one its PATH question names.
 
@@ -27,15 +27,15 @@ Setup changes no folder permissions and runs no Git command, and the only PATH c
 - Windows: run `setup.cmd` from the skill's folder. A double-clicked `.ps1` opens in Notepad, so `setup.cmd` starts `setup.ps1`, which sets the variables, asks which venv runs the tools, finds Python or installs it when that venv is to be made, makes it and hands over to `setup.py`.
 - Linux: run `sh setup.sh`. It finds Python 3.12 or newer, or offers the package manager's command to install it, and hands over to `setup.py`, which asks for the variables itself.
 
-A skill downloaded as a ZIP in a browser carries the downloaded-file mark into every file, and Smart App Control blocks `.cmd` and `.ps1` files that have it. Clear the mark on the ZIP before unpacking it: open its Properties and select Unblock, or run `Unblock-File` on it.
+Windows can mark a downloaded ZIP and its extracted files as coming from the internet. If you trust the source and your machine permits it, you can select Unblock in the ZIP’s Properties or use `Unblock-File` before extraction.
 
 ## Questions and answers
 
-In a console, setup asks each question there; Enter takes the suggested answer shown in brackets. Answering n to a path variable warns once and stops on the second n. A tool question also takes c, to install into another folder, or p, to give the path of an existing installation, which setup checks and asks for again until it is one; Enter at that prompt looks again, taking an installation made meanwhile or asking the question again. After the questions setup prints its plan, and nothing changes until the answer to "Apply this plan?" is y.
+In a console, setup asks each question there; Enter takes the suggested answer shown in brackets. Answering n to a path variable warns once and stops on the second n. A tool question also takes c, to install into another folder, or p, to give the path of an existing installation, which setup checks and asks for again until it is one; Enter at that prompt looks again, taking an installation made meanwhile or asking the question again. Review each plan before answering y. Python installation on Linux and the Windows bootstrap can require approval before the project plan is available.
 
 An agent's shell takes no input, so an agent never waits on a prompt:
 
-1. Run `setup.cmd -Detect` or `sh setup.sh --detect`. It prints what it found, each question with its id, its suggested answer and when it applies, as JSON, and changes nothing.
+1. Run `setup.cmd -Detect` or `sh setup.sh --detect`. Windows first lists Python candidates. Linux requires Python 3.12 or newer for detection. The JSON report gives the questions available at that stage, their IDs, suggestions and conditions.
 2. Reuse recorded answers. Ask the owner only unresolved questions in chat. Review each condition after earlier answers, skipping all project questions when `project` is `n`. Write one JSON object keyed by id. Use the answer forms shown for each tool. Claude Code's native installer has a fixed destination. Decline it or identify an existing executable if portability is required.
 3. Run with `-Answers <file>` or `--answers <file>` to see the plan, and show the owner the whole plan and exact apply command, including the answers path. Explain each install, write, variable scope and PATH change. A separate harness approval can still be required. Stop on denial. With an answers file, setup does not ask "Apply this plan?", so the owner's yes in chat takes its place: run again with `-Apply` or `--apply` only after it. A question that applies and has no answer stops setup before anything is written, and names the ids it needs.
 
@@ -70,9 +70,11 @@ Every download is checked before it runs or is unpacked, Python's against the SH
 
 ## Running it again
 
-A second run finds what the first one made and asks only about what is still missing, VS Code's extensions included, which it reads from the `extensions.json` VS Code keeps beside them; the questions on skills and a project come every time. Setup and `initialize-project.py` keep every existing file. A different copy of this skill already in `$DEVSKILLS` is kept unless the answer is replace, which moves the old folder to `$DEVTOOLS/cm-setup/replaced/`.
+A second run checks installed tools and reads VS Code’s `extensions.json` to identify missing extensions. Skill and project questions still apply. Review proposed updates to managed files. Setup keeps a different skill copy in `$DEVSKILLS` unless the owner chooses replacement, which moves the old folder to `$DEVTOOLS/cm-setup/replaced/`.
 
-Project setup stops if a retained initializer lacks support for `workspace.python_venv` or `context.hook_clients`. Even an empty client selection matters because older versions can print instructions for both harnesses. Ask the owner before replacing the retained copy.
+For manifest recovery, select the same project folder, layout and answers. When the initializer plans no file changes, master setup reuses a matching `work/*_context_setup/setup-manifest.json` or proposes saving one separately. This preserves previous setup records. After applying, use the reported path for [validation](validation.md).
+
+Project setup stops if the retained initializer lacks support for `workspace.python_venv`, `context.hook_clients` or the requested `codex-cli` layout. Even an empty client selection matters because older versions can print instructions for both harnesses. Ask the owner before replacing a retained copy.
 
 ## Self-test
 
