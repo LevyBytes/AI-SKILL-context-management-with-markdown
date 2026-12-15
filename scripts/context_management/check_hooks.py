@@ -267,7 +267,7 @@ def codex_clients(root: Path, since: datetime, runs: list):
                    sessions.items()), key=lambda item: (item[3], item[0]))
 
 
-CLIENT_NAMES = {"codex-cli": {"codex-tui", "codex_cli_rs", "codex_cli"},
+CLIENT_NAMES = {"codex-cli": {"codex-tui", "codex_cli_rs", "codex_cli", "codex_exec"},
                 "codex-vscode": {"codex_vscode"}}
 
 
@@ -588,6 +588,8 @@ def run_self_test(work: Path) -> int:
         latest = selected_sessions(sessions + [("three", "codex-tui 1", 0, "3")], ["codex-cli"])
         expect("newest_session", list(client_evidence(latest, ["codex-cli"], runs))[0][0] == "WARN",
                "old activity cannot mask a silent session")
+        latest = selected_sessions(sessions + [("exec", "codex_exec 0.177.4", 3, "3")], CLIENT_NAMES)
+        expect("cli_exec", latest == {"codex-cli": "exec", "codex-vscode": "two"}, str(latest))
         expect("claude_only", not list(selected_rows(states, ["claude"])), "no Codex requirement")
         only = check(temporary / "project with spaces", ("claude",))
         expect("claude_without_codex", not any("codex" in name or name.endswith(" path") for _, name, _, _ in only),

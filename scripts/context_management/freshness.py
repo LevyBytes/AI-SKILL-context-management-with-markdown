@@ -26,6 +26,7 @@ and runs no Git. Exit status: 0 when nothing is stale, 1 when a name is stale, 2
 import argparse
 import hashlib
 import json
+import errno
 import os
 import re
 import shlex
@@ -121,6 +122,15 @@ def present(path: Path) -> bool:
 
 
 def path_target(token: str, own: list, bases: list):
+    try:
+        return classify_path(token, own, bases)
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
+        return "checked", False
+
+
+def classify_path(token: str, own: list, bases: list):
     """("skip", None), ("unchecked", None), or ("checked", exists) for one token that may name a path. own holds the
     root and the file's folder; bases adds the workspace folders. A relative path whose first folder is in an own
     folder is looked for there; any other in each base folder, and when it is in none of them, no base holds its

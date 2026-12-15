@@ -359,7 +359,25 @@ def owner_text(record: dict):
         if isinstance(origin, dict) and origin.get("kind") not in (None, "human"):
             return None
         return content_text(attachment.get("prompt"))
-    payload = record.get("payload") or {}
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    if record.get("type") == "response_item" and payload.get("type") == "message" and payload.get("role") == "user":
+        # Codex also stores injected instructions as user messages. Only typed parts establish an origin.
+        metadata = record.get("metadata", {})
+        source = payload.get("internal_chat_message_metadata_passthrough")
+        parts = payload.get("content")
+        if (not isinstance(metadata, dict) or metadata.get("inherited_user_message")
+                or not isinstance(source, dict) or not isinstance(parts, list) or not parts
+                or source.get("content_item_kinds") != ["user.text"] * len(parts)):
+            return None
+        if all(isinstance(p, dict) and p.get("type") == "input_text" and isinstance(p.get("text"), str)
+               for p in parts):
+            text = "\n".join(p["text"] for p in parts)
+            if text.lstrip().startswith(("# Files mentioned by the user:", "# Context from my IDE setup:")):
+                sections = re.split(r"^## My request(?: for Codex)?:[ \t]*\r?\n", text, flags=re.MULTILINE)
+                return sections[-1] if len(sections) > 1 else None
+            return text
     if record.get("type") == "event_msg" and payload.get("type") == "user_message":
         return payload.get("message") if isinstance(payload.get("message"), str) else None
     return None
@@ -377,6 +395,17 @@ def check_origin(origin, field="origin"):
         raise Refusal("origin", f"{log} is not on disk", field, "give the session log's absolute path")
     with log.open(encoding="utf-8", errors="replace") as handle:
         for number, text in enumerate(handle, 1):
+            if number == 1 and "session_meta" in text:
+                try:
+                    header = json.loads(text)
+                except ValueError:
+                    header = None
+                if isinstance(header, dict) and header.get("type") == "session_meta":
+                    meta = header.get("payload")
+                    source = meta.get("source") if isinstance(meta, dict) else None
+                    if isinstance(source, dict) and "subagent" in source:
+                        raise Refusal("origin", "subagent logs hold no owner messages", field,
+                                      "cite the owner's request in the parent session")
             if number == line:
                 break
         else:
@@ -1035,6 +1064,18 @@ def self_test(work: Path) -> int:
                                                    "prompt": [{"type": "text", "text": "also fix the queued message"}]}},
              {"type": "attachment", "attachment": {"type": "queued_command", "origin": {"kind": "task-notification"},
                                                    "prompt": "<task-notification>agent finished</task-notification>"}}]
+    typed = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "approve checklist"}]}
+    source_key = "internal_chat_message_metadata_passthrough"
+    request = {"type": "response_item", "payload": {**typed, source_key: {"content_item_kinds": ["user.text"]}}}
+    ide = {**typed, source_key: {"content_item_kinds": ["user.text"]}, "content": [{
+        "type": "input_text", "text": "# Context from my IDE setup:\nunrelated file\n## My request:\ncheck links"}]}
+    lines.extend([request,
+                  {**request, "metadata": {"inherited_user_message": True}},
+                  {**request, "payload": {**typed, source_key: {"content_item_kinds": ["agents_md.instructions"]}}},
+                  {**request, "payload": typed}, {**request, "payload": ide}])
+    child = work / "child.jsonl"
+    meta = {"type": "session_meta", "payload": {"source": {"subagent": {}}}}
+    child.write_text(json.dumps(meta) + "\n" + json.dumps(request), encoding="utf-8")
     log.write_text("".join(json.dumps(l) + "\n" for l in lines), encoding="utf-8")
     tasks = TaskList(root)
     results = []
@@ -1060,9 +1101,17 @@ def self_test(work: Path) -> int:
     expect("add_hook_prompt_line", {"action": "add", "text": "Other", "origin": {**origin, "line": 4,
            "words": "Task has changes"}, **base}, False, "origin")
     for case, line, words, ok in (("origin_queued_owner_message", 6, "fix the queued message", True),
-                                  ("origin_task_notification_refused", 7, "agent finished", False)):
+                                  ("origin_task_notification_refused", 7, "agent finished", False),
+                                   ("codex_typed", 8, "approve checklist", True),
+                                   ("codex_inherited", 9, "approve checklist", False),
+                                   ("codex_injected", 10, "approve checklist", False),
+                                   ("codex_unknown", 11, "approve checklist", False),
+                                   ("codex_ide_context", 12, "unrelated file", False),
+                                   ("codex_ide_request", 12, "check links", True),
+                                   ("codex_child", 2, "approve checklist", False)):
         try:
-            reply, passed = check_origin({"log": str(log), "line": line, "words": words}), ok
+            source = child if case == "codex_child" else log
+            reply, passed = check_origin({"log": str(source), "line": line, "words": words}), ok
         except Refusal as refusal:
             reply, passed = {"error": refusal.code, "message": refusal.message}, not ok
         results.append({"case": case, "passed": passed, "reply": reply})

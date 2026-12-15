@@ -579,6 +579,8 @@ def check_answer(s: Session, q: Question, raw: Any) -> Any:
         raise SetupStop(f"{q.id} takes y or n, not {raw!r}")
     if q.kind == "choice":
         text = str(raw).strip().lower()
+        if q.id == "hooks" and s.value("project_mode") == "codex-cli" and text == "claude":
+            raise SetupStop("codex-cli project mode cannot install Claude hooks")
         if q.id in ("hooks", "vscode_extensions") and text in YES | NO:
             return "y" if text in YES else "n"
         if text not in q.options:
@@ -702,9 +704,12 @@ QUESTIONS: list[Question] = [
              options=("single", "split"), when="project is y"),
     Question("source_root", lambda s: "The existing folder that holds the project's code", "path", lambda s: None,
              lambda s: s.value("project") == "y" and s.value("layout") == "split", when="layout is split"),
+    Question("project_mode", lambda s: "Project files for Codex CLI alone (codex-cli) or the full workspace (full)?",
+             "choice", lambda s: "full", lambda s: s.value("project") == "y", options=("full", "codex-cli"),
+             when="project is y", required=False),
     Question("workspace_file", lambda s: "The VS Code workspace file, relative to the project folder", "line",
              lambda s: f".vscode/{s.value('project_name') or 'project'}.code-workspace",
-             lambda s: s.value("project") == "y", when="project is y"),
+             lambda s: s.value("project") == "y" and s.value("project_mode") == "full", when="full workspace"),
     Question("project_venv", lambda s: "Do you have an already existing venv you would like to use for this project? "
              "Give its folder, the one holding pyvenv.cfg, or n", "venv", lambda s: "n",
              lambda s: s.value("project") == "y", when="project is y"),
@@ -719,17 +724,21 @@ QUESTIONS: list[Question] = [
     Question("publication", lambda s: "Where its work is published, if anywhere (Enter leaves a placeholder)", "line",
              lambda s: "", lambda s: s.value("project") == "y", when="project is y", required=False),
     Question("objective_claude", lambda s: "Claude Code's first objective, one line (Enter leaves a placeholder)",
-             "line", lambda s: "", lambda s: s.value("project") == "y", when="project is y", required=False),
+             "line", lambda s: "", lambda s: s.value("project") == "y" and s.value("project_mode") == "full",
+             when="full workspace", required=False),
     Question("objective_codex", lambda s: "Codex's first objective, one line (Enter leaves a placeholder)", "line",
              lambda s: "", lambda s: s.value("project") == "y", when="project is y", required=False),
     Question("project_skills", lambda s: "Skills to link inside the project as well: all, none, or names separated by "
              "commas", "skills", lambda s: "none", lambda s: s.value("project") == "y", when="project is y"),
-    Question("hooks", lambda s: "Install project hooks for both (y), neither (n), claude or codex?",
+    Question("hooks", lambda s: ("Install Codex CLI hooks (y or n)?" if s.value("project_mode") == "codex-cli"
+                                 else "Install project hooks for both (y), neither (n), claude or codex?"),
              "choice", lambda s: "y", lambda s: s.value("project") == "y",
              options=("y", "n", "claude", "codex"), when="project is y"),
     Question("codex_clients", lambda s: "Which Codex clients should verify the project hooks?", "choice",
-             lambda s: "both", lambda s: s.value("project") == "y" and s.value("hooks") in ("y", "codex"),
-             options=("both", "cli", "vscode"), when="project is y and hooks include codex", required=False),
+             lambda s: "cli" if s.value("project_mode") == "codex-cli" else "both",
+             lambda s: s.value("project") == "y" and s.value("project_mode") == "full"
+             and s.value("hooks") in ("y", "codex"),
+             options=("both", "cli", "vscode"), when="full workspace and hooks include codex", required=False),
 ]
 QUESTIONS_BY_ID = {question.id: question for question in QUESTIONS}
 
@@ -886,8 +895,10 @@ def detect(s: Session) -> dict[str, Any]:
             entry["answers"] = "y, n, {\"folder\": <folder>} or {\"existing\": <executable or folder>}"
             if s.default_folder(q.id) is None:
                 entry["answers"] = 'y, n or {"existing": <executable or folder>}'
-        if q.id == "codex_clients":
-            entry["optional"] = "omit for both Codex clients"
+        if q.id == "project_mode":
+            entry["optional"] = "omit for a full workspace"
+        elif q.id == "codex_clients":
+            entry["optional"] = "omit for both Codex clients in a full workspace"
         elif not q.required:
             entry["optional"] = "an empty string leaves a placeholder or nothing"
         questions.append(entry)
@@ -959,7 +970,8 @@ def console_ask(s: Session, read: Callable[[str], str] = input) -> None:
             elif q.kind == "venv":
                 hint = "[N, or the venv's folder]"
             elif q.options:
-                hint = f"[{' / '.join(q.options)}; Enter = {suggested}]"
+                options = ("y", "n") if q.id == "hooks" and s.value("project_mode") == "codex-cli" else q.options
+                hint = f"[{' / '.join(options)}; Enter = {suggested}]"
             else:
                 hint = f"[Enter = {suggested}]" if suggested not in (None, "") else ""
             reply = read(f"{hint} > ").strip()
@@ -1008,6 +1020,8 @@ def tool_detail(s: Session, q: Question, letter: str, read: Callable[[str], str]
 
 def hook_targets(s: Session):
     choice = s.value("hooks")
+    if s.value("project_mode") == "codex-cli":
+        return ["codex"] if choice in ("y", "codex") else []
     return [name for name in ("claude", "codex") if choice in ("y", name)]
 
 
@@ -1525,7 +1539,7 @@ def skill_script(s: Session, relative: str) -> Path:
     return s.skill_root / relative
 
 
-def check_initializer(script: Path) -> None:
+def check_initializer(script: Path, cli_only: bool = False) -> None:
     """A retained initializer must read both setup choices before it can plan a project."""
     validator = script.with_name("validate-project-setup.py")
     try:
@@ -1537,6 +1551,8 @@ def check_initializer(script: Path) -> None:
         missing = "workspace.python_venv"
     elif 'manifest["context"].get("hook_clients")' not in source:
         missing = "context.hook_clients"
+    elif cli_only and ("V.cli_only(" not in source or "def cli_only(" not in validation):
+        missing = "context.project_mode"
     else:
         return
     raise StepFailed(f"{script} lacks support for {missing}. Update the skill's DEVSKILLS copy instead of "
@@ -1608,7 +1624,23 @@ def project_manifest(s: Session) -> dict[str, Any]:
         if chosen != "all":
             source["include"] = chosen.split(",")
         manifest["skill_sources"] = [source]
-    if s.m.windows:
+    if s.value("project_mode") == "codex-cli":
+        context = manifest["context"]
+        context["project_mode"] = "codex-cli"
+        context["router_parity"] = None
+        for field in ("objectives", "router_targets", "checkpoints"):
+            del context[field]["CLAUDE.md"]
+        context["required_documents"].remove("context/CHECKPOINT_CLAUDE.md")
+        manifest["required_folders"] = [name for name in manifest["required_folders"]
+                                        if name not in (".claude", ".agent-temp/claude")]
+        del manifest["providers"]["claude"]
+        del manifest["paths"]["claude_settings"], manifest["paths"]["workspace"]
+        manifest["workspace"]["terminal"] = None
+        manifest["paths"]["launcher"] = None
+        manifest["launcher"]["enabled"] = False
+        for source in manifest["skill_sources"]:
+            source["harnesses"] = ["codex"]
+    elif s.m.windows:
         code = s.paths.get("vscode") or s.found("vscode")
         manifest["launcher"]["code_exe"] = str(code) if code and code.name.lower() == "code.exe" else None
     else:
@@ -1638,7 +1670,7 @@ def initialize_command(s: Session, manifest: Path, apply: bool, report: Path | N
     if report:
         args += ["--report", str(report)]
     script = skill_script(s, "scripts/initialize-project.py")
-    check_initializer(script)
+    check_initializer(script, s.value("project_mode") == "codex-cli")
     return python_command(s, script, *args)
 
 
@@ -1706,13 +1738,16 @@ def closing(s: Session, failed: int) -> str:
     lines.append("2. Sign in to each selected client once.")
     if s.paths.get("project"):
         root = s.paths["project"]
-        if s.m.windows:
+        if s.value("project_mode") == "codex-cli":
+            opener = f"Open Codex CLI in {root}"
+        elif s.m.windows:
             opener = f"Open the project with {root / f'open_{root.name}_vscode.cmd'}"
         else:
             opener = f"Open the project with: code {root / str(s.value('workspace_file'))}"
         done = " Setup installed the selected hook files. Skip those installation steps." if s.hooks_installed else ""
         lines.append(f"3. {opener}, then follow the NEXT list that initialize-project.py printed.{done}")
-    lines.append("Record lasting decisions with their source. Setup steps alone do not prove readiness.")
+    lines.append("Record lasting decisions with their source. Readiness remains unverified until machine, "
+                 "manifest and selected client checks pass.")
     clients = hook_clients(s) if s.value("project") == "y" else None
     if clients is None or "claude" in clients:
         lines.append("Claude Code: accept workspace trust if selected.")
@@ -1916,6 +1951,52 @@ def self_test(work: Path) -> int:
     solo = Session(sample, {"project": "y", "hooks": "codex", "codex_clients": "cli"})
     expect("selected_clients", hook_clients(solo) == ["codex-cli"] and closing(solo, 0).endswith("--clients codex-cli")
            and "Claude Code:" not in closing(solo, 0) and "VS Code:" not in closing(solo, 0))
+    cli_root = work / "cli" / "Startup"
+    cli = Session(machine("cli", system="windows" if os.name == "nt" else "linux"), {
+        "project": "y", "project_mode": "codex-cli", "project_folder": str(cli_root), "hooks": "y",
+        "project_skills": "none", "purpose": "Record the environment.", "boundaries": "This folder.",
+        "publication": "Local only.", "objective_codex": "Check the interpreter.", "project_venv": str(sys.prefix)})
+    cli.paths["project"] = cli_root
+    expect("cli_questions", all(not QUESTIONS_BY_ID[key].applies(cli)
+                                for key in ("workspace_file", "objective_claude", "codex_clients")))
+    expect("cli_opener", "Open Codex CLI" in closing(cli, 0) and "vscode" not in closing(cli, 0).lower())
+    check_initializer(SKILL_ROOT / "scripts/initialize-project.py", True)
+    cli_data = project_manifest(cli)
+    expect("cli_hooks", cli_data["context"]["hook_clients"] == ["codex-cli"])
+    cli.answers["hooks"] = "n"
+    expect("cli_no_hooks", project_manifest(cli)["context"]["hook_clients"] == [])
+    if sys.prefix == sys.base_prefix:
+        cli_data["workspace"]["python_venv"] = None
+    cli_manifest = work / "cli" / "setup-manifest.json"
+    cli_manifest.write_text(json.dumps(cli_data), encoding="utf-8")
+    cli_env = {**os.environ, "CODEX_HOME": str(cli.m.home / ".codex")}
+    for name in VARIABLES:
+        directory = work / "cli" / name
+        directory.mkdir()
+        cli_env[name] = str(directory)
+    missing = subprocess.run([sys.executable, "-X", "utf8", "-I", "-B",
+                              str(SKILL_ROOT / "scripts/validate-project-setup.py"), "--project-root",
+                              str(cli_root), "--clients", "codex-cli"], env={**cli_env, "DEVTOOLS": ""},
+                             capture_output=True, text=True, encoding="utf-8")
+    expect("cli_incomplete", missing.returncode == 1 and "INCOMPLETE" in missing.stdout
+           and "missing --manifest" in missing.stdout and "DEVTOOLS is missing" in missing.stdout, missing.stdout)
+    args = [sys.executable, "-X", "utf8", "-I", "-B", str(SKILL_ROOT / "scripts/initialize-project.py"),
+            "--manifest", str(cli_manifest), "--project-root", str(cli_root)]
+    def cli_run(*extra):
+        return subprocess.run([*args, *extra], env=cli_env, capture_output=True, text=True, encoding="utf-8")
+    applied = cli_run("--apply")
+    expect("cli_apply", applied.returncode == 0, (applied.stdout + applied.stderr)[-2800:])
+    expect("cli_files", all((cli_root / name).is_file() for name in (
+        ".codex/config.toml", "AGENTS.md", "context/CHECKPOINT_CODEX.md", "context/scripts/tasks.py"))
+        and not any((cli_root / name).exists() for name in (
+            "CLAUDE.md", ".claude", ".agent-temp/claude", "context/CHECKPOINT_CLAUDE.md", ".vscode"))
+        and not list(cli_root.glob("*.cmd")))
+    router = cli_root / "AGENTS.md"
+    expect("cli_router", router.is_file() and "Codex updates Current Objectives and Resume State."
+           in router.read_text(encoding="utf-8"))
+    repeated = cli_run()
+    expect("cli_repeat", repeated.returncode == 0 and "PLAN create=0 update=0 mkdir=0 link=0 conflicts=0"
+           in repeated.stdout, (repeated.stdout + repeated.stderr)[-500:])
     sample_root = work / "existing-settings"
     settings = sample_root / ".claude" / "settings.local.json"
     settings.parent.mkdir(parents=True)

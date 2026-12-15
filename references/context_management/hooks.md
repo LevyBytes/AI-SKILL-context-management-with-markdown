@@ -70,7 +70,7 @@ Its live part reads `runs.log` for each harness from the later of the hook file 
 
 - It **fails** when no event has fired at all, which usually means the trust is missing.
 - It **warns** while SessionStart, UserPromptSubmit or Stop has not fired yet.
-- It **names each Codex session's client** and its hook runs, such as `codex_vscode` for the VS Code extension or `codex-tui` for the terminal, read from the first line of the session's rollout file in the Codex sessions folder. It warns when a client's newest session in the project made no run, because that client loaded no hook. An older session from before the hooks were trusted in that client stays listed without a warning. A run in one client is never proof for another.
+- It **names each Codex session's client** and its hook runs, such as `codex_vscode` for the VS Code extension or `codex-tui` for the terminal and `codex_exec` for noninteractive runs, read from the first line of the session's rollout file in the Codex sessions folder. It warns when a client's newest session in the project made no run, because that client loaded no hook. An older session from before the hooks were trusted in that client stays listed without a warning. For `codex-cli`, the newest interactive or noninteractive CLI session counts. Neither can establish VS Code activity.
 
 Claude Code's workspace trust cannot be read from a file, and a Codex trust entry may hold a hook's old hash, so these runs are what confirm that each harness loads the hooks.
 

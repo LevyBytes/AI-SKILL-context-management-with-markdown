@@ -706,7 +706,7 @@ def plan_folders(plan: Plan, manifest: dict[str, Any]) -> None:
         folder = manifest["context"].get(key)
         if isinstance(folder, str) and folder.strip():
             wanted.append(V.project_path(plan.root, folder))
-    for provider in ("claude", "codex"):
+    for provider in ("codex",) if V.cli_only(manifest) else ("claude", "codex"):
         temp = manifest["providers"][provider].get("temp_dir")
         if isinstance(temp, str) and temp.strip():
             if V.lexically_within(plan.root, temp):
@@ -959,6 +959,8 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
                 f"Hand-maintained router. Keep every section except {owned} identical in {router_list}; "
                 f"Setup fills initial objectives from owner approved text. After setup {harness} alone updates {owned} here."
             )
+            if len(routers) == 1:
+                note = f"Hand-maintained router. After setup {harness} updates Current Objectives and Resume State."
             # The document routes in the owner's order: the tree documents as TREE_LINTS lists them, then the decisions.
             tree_routes = "\n".join(tree_route(router, root, docs, trees[kind][0], kind, form) for kind in TREE_TOOLS)
             values = {
@@ -1007,9 +1009,10 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
             return ", ".join(f"`{item}`" for item in roots)
 
         access = "\n".join(
-            [
+            ([] if V.cli_only(manifest) else [
                 f"- Claude Code access roots: {roots_text(providers['claude']['access_roots'])}. Claude Code edits and writes only inside workspace folders, so each of its access roots is also a workspace folder.",
                 f"- Claude Code temp files: `{native_path(providers['claude']['temp_dir'])}`.",
+            ]) + [
                 f"- Codex writable roots: {roots_text(providers['codex']['access_roots'])}. Each is also a workspace folder or inside one.",
                 f"- Codex TEMP and TMP: `{native_path(providers['codex']['temp_dir'])}`.",
             ]
@@ -1138,7 +1141,8 @@ def check_manifest(manifest: Any, root: Path) -> dict[str, Any]:
     project = manifest["project"]
     if V.canonical(project.get("context_root", "")) != V.canonical(root):
         raise SetupError(f"--project-root {root} differs from project.context_root {project.get('context_root')}")
-    for provider in ("claude", "codex"):
+    providers = ("codex",) if V.cli_only(manifest) else ("claude", "codex")
+    for provider in providers:
         V.require_mapping(manifest["providers"].get(provider), f"providers.{provider}")
     if V.python_venv(manifest["workspace"]) == V.VENV_ASK:
         raise venv_questions(root, str(project.get("name_prefix") or ""))
@@ -1148,7 +1152,7 @@ def check_manifest(manifest: Any, root: Path) -> dict[str, Any]:
         raise SetupError(f"workspace folders outside the context root must already exist; this script never creates them: {missing}")
     outside = [
         f"{provider}: {item}"
-        for provider in ("claude", "codex")
+        for provider in providers
         for item in V.require_list(manifest["providers"][provider].get("access_roots"), f"providers.{provider}.access_roots")
         if not any(V.is_within(folder, str(item)) for folder in order)
     ]
@@ -1220,8 +1224,9 @@ def build_plan(manifest_path: Path, root: Path, name_prefix: str | None = None, 
         plan.act("UPDATE", manifest_path, "; ".join(changes))
     plan_folders(plan, manifest)
     plan_venv(plan, manifest)
-    plan_workspace(plan, manifest)
-    plan_claude(plan, manifest)
+    if not V.cli_only(manifest):
+        plan_workspace(plan, manifest)
+        plan_claude(plan, manifest)
     plan_codex(plan, manifest)
     plan_launcher(plan, manifest)
     plan_context(plan, manifest)
