@@ -1001,6 +1001,21 @@ def check_main_documents(root: Path, context: dict[str, Any], inputs: Inputs, re
         report.fail("main_document_routes", str(exc))
 
 
+def cli_only(manifest: dict[str, Any]) -> bool:
+    """Old manifests describe a full workspace. Hook selection is independent of the project layout."""
+    context = manifest["context"]
+    mode = context.get("project_mode", "full")
+    if mode not in ("full", "codex-cli"):
+        raise ValueError("context.project_mode must be full or codex-cli")
+    if mode == "full":
+        return False
+    if (set(manifest["providers"]) != {"codex"} or manifest["launcher"].get("enabled") is not False
+            or context.get("hook_clients") not in ([], ["codex-cli"])
+            or set(require_mapping(context.get("router_targets"), "router targets")) != {"AGENTS.md"}):
+        raise ValueError("codex-cli requires only Codex, AGENTS.md, no launcher and CLI hooks or no hooks")
+    return True
+
+
 def machine_problems():
     """Inspect configuration without executing a recorded interpreter."""
     problems = []
@@ -1084,6 +1099,12 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
         launcher_contract = require_mapping(manifest.get("launcher"), "launcher")
         path_policy = require_mapping(manifest.get("path_policy"), "path_policy")
         preservation = require_mapping(manifest.get("preservation"), "preservation")
+        cli = cli_only(manifest)
+        if cli:
+            if clients and set(clients) != {"codex-cli"}:
+                raise ValueError("a codex-cli project can verify only the Codex CLI")
+            if clients is None:
+                clients = context["hook_clients"]
     except ValueError as exc:
         report.fail("manifest_shape", str(exc))
         inputs.unchanged(report)
@@ -1148,15 +1169,16 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
         report.fail("topology_roots_exist", f"declared roots are missing or are not folders: {missing_topology_roots}")
     else:
         report.pass_("topology_roots_exist", "every declared root exists as a folder")
-    missing_provider_contracts = [name for name in ("claude", "codex") if not isinstance(providers.get(name), dict)]
+    required_providers = ("codex",) if cli else ("claude", "codex")
+    missing_provider_contracts = [name for name in required_providers if not isinstance(providers.get(name), dict)]
     if missing_provider_contracts:
         report.fail("manifest_provider_contracts", f"the manifest needs a providers object for each harness; missing: {missing_provider_contracts}")
     else:
-        report.pass_("manifest_provider_contracts", "providers.claude and providers.codex are objects")
+        report.pass_("manifest_provider_contracts", "each selected provider has a configuration object")
 
     try:
-        workspace_path = project_path(root, str(paths["workspace"]))
-        claude_path = project_path(root, str(paths["claude_settings"]))
+        workspace_path = None if cli else project_path(root, str(paths["workspace"]))
+        claude_path = None if cli else project_path(root, str(paths["claude_settings"]))
         codex_path = project_path(root, str(paths["codex_config"]))
         launcher_enabled = launcher_contract.get("enabled")
         if not isinstance(launcher_enabled, bool):
@@ -1173,8 +1195,8 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
         return report
     report.pass_("configured_paths", "the settings files and any enabled launcher are inside the context root")
 
-    workspace = load_json(workspace_path, "VS Code workspace", inputs, report, "workspace_json")
-    claude = load_json(claude_path, "Claude settings", inputs, report, "claude_json")
+    workspace = None if cli else load_json(workspace_path, "VS Code workspace", inputs, report, "workspace_json")
+    claude = None if cli else load_json(claude_path, "Claude settings", inputs, report, "claude_json")
     codex = load_toml(codex_path, inputs, report)
 
     workspace_raw = ""
@@ -1182,7 +1204,22 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
     codex_raw = ""
     launcher_raw = ""
     workspace_folders: dict[str, Path] = {}
-    workspace_folder_roots: list[str] = []
+    workspace_folder_roots: list[str] = list(expected_roots) if cli else []
+    if cli:
+        try:
+            choice = python_venv(workspace_contract)
+            if choice == VENV_ASK:
+                report.fail("python_venv", "select the project venv before setup")
+            elif choice:
+                names = require_list(workspace_contract.get("folder_names"), "workspace.folder_names")
+                roots = {str(name): Path(str(path)) for name, path in zip(names, declared_order, strict=True)}
+                folder = Path(expand_workspace_value(choice["path"], roots))
+                if (folder / "pyvenv.cfg").is_file() and Path(venv_interpreter(str(folder))).is_file():
+                    report.pass_("python_venv", f"project interpreter exists in {folder}")
+                else:
+                    report.fail("python_venv", f"missing project venv or interpreter at {folder}")
+        except ValueError as exc:
+            report.fail("python_venv", str(exc))
     if workspace is not None:
         try:
             workspace_raw = inputs.read(workspace_path).decode("utf-8")
@@ -1821,11 +1858,10 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
         report.fail("persistent_path_policy", "allow_persistent_mutation must be false: a manifest cannot approve persistent PATH changes, the owner authorizes each one")
     else:
         report.pass_("persistent_path_policy", "the manifest forbids persistent PATH changes")
-    path_sources = {
-        str(paths.get("workspace", "")).replace("\\", "/"): workspace_raw,
-        str(paths.get("claude_settings", "")).replace("\\", "/"): claude_raw,
-        str(paths.get("codex_config", "")).replace("\\", "/"): codex_raw,
-    }
+    path_sources = {str(paths["codex_config"]).replace("\\", "/"): codex_raw}
+    if not cli:
+        path_sources[str(paths["workspace"]).replace("\\", "/")] = workspace_raw
+        path_sources[str(paths["claude_settings"]).replace("\\", "/")] = claude_raw
     if launcher_enabled:
         path_sources[str(paths.get("launcher", "")).replace("\\", "/")] = launcher_raw
     configured_path_keys: dict[str, list[str]] = {relative: [] for relative in path_sources}
@@ -2905,6 +2941,13 @@ def validate_main(args: argparse.Namespace) -> int:
             print(f"FAILED   self_test_exception: {type(exc).__name__}: {exc}")
             print("SUMMARY passed=0 failed=1 skipped=0 not-run=0")
             return 2
+    if args.clients and args.manifest is None and args.project_root is not None:
+        report = Report()
+        report.fail("manifest_json", "missing --manifest. Run master setup and keep its setup-manifest.json")
+        combined_checks(report, args.project_root.resolve(), args.clients)
+        emit(report)
+        print("MACHINE + PROJECT + CLIENTS: INCOMPLETE")
+        return 1
     if args.manifest is None or args.project_root is None:
         print("FAILED   arguments: --manifest and --project-root are required unless --self-test is used")
         print("SUMMARY passed=0 failed=1 skipped=0 not-run=0")

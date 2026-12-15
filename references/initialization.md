@@ -6,6 +6,8 @@ Open when creating a new project from a setup manifest, or adding the files a ma
 
 For a machine and project, start with [setup and recovery](setup-readiness.md) and run [master setup](master-setup.md) detection before preparing a manifest. Project initialization alone cannot verify the machine.
 
+Master setup generates a Codex CLI project when `project_mode` is `codex-cli`. Its manifest sets `context.project_mode` to `codex-cli`, declares only the Codex provider and AGENTS.md router, and disables the launcher. The workspace section still supplies project roots and the Python environment. Setup leaves any existing Claude Code or VS Code files alone. The full workspace defaults below apply when the mode is omitted or `full`.
+
 Collect the brief's purpose, boundaries and publication, plus one objective for each router, before applying. Use recorded decisions to draft missing wording and show it to the owner. Leave unconfirmed fields null. Setup fills both initial objectives from approved text. Preserve existing objectives on adoption. Each harness owns its later updates.
 
 Master setup writes `context.hook_clients` in the manifest. An explicit list can contain `claude`, `codex-cli` and `codex-vscode`. An empty list omits hook steps. With no list the initializer uses the declared providers. New routers and closing commands follow `context.command_shell` and the same client selection. With no selected clients, the router links the manual without a check command.
