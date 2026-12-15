@@ -346,22 +346,21 @@ def content_text(content):
 
 def codex_text(text: str):
     """Exclude attachment labels, IDE context and dialog questions from task citations."""
-    text = re.sub(r"\A(?:\s*<image\b[^>]*>\s*</image>)+\s*", "", text)
+    image_labels = re.compile(r"\A(?:\s*<image\b[^>]*>\s*</image>)+\s*")
+    text = image_labels.sub("", text)
     if text.lstrip().startswith(("# Files mentioned by the user:", "# Context from my IDE setup:")):
         sections = re.split(r"^## My request(?: for Codex)?:[ \t]*\r?\n", text, flags=re.MULTILINE)
         if len(sections) == 1:
             return None
-        text = sections[-1]
+        text = image_labels.sub("", sections[-1])
     start, end = "<send_user_message_question_reply>", "</send_user_message_question_reply>"
     if text.lstrip().startswith(start):
-        body, closed, _ = text.lstrip()[len(start):].partition(end)
-        if not closed:
-            return None
+        body = text.lstrip()[len(start):].lstrip()
         try:
-            items = json.loads(body)
+            items, offset = json.JSONDecoder().raw_decode(body)
         except ValueError:
             return None
-        if not isinstance(items, list):
+        if not isinstance(items, list) or not body[offset:].lstrip().startswith(end):
             return None
         answers = [item["answer"] for item in items if isinstance(item, dict) and isinstance(item.get("answer"), str)]
         return "\n\n".join(answers).strip() or None
@@ -1112,6 +1111,9 @@ def self_test(work: Path) -> int:
         codex_line("<send_user_message_question_reply>Publish now?", ["user.text"]),
         codex_line("Unattributed", ["user.text"], {"type": "input_text", "text": "extra"}),
         codex_line('<image name="screenshot"></image>', ["user.text", "user.image"]),
+        codex_line(dialog.replace("Wait for review", "Document </send_user_message_question_reply> here"), ["user.text"]),
+        codex_line('# Context from my IDE setup:\n## My request:\n<image name="label"></image>Check notes',
+                   ["user.text", "user.image"]),
     ])
     child = work / "child.jsonl"
     meta = {"type": "session_meta", "payload": {"source": {"subagent": {}}}}
@@ -1161,6 +1163,9 @@ def self_test(work: Path) -> int:
                                    ("dialog_truncated", 20, "Publish now", False),
                                    ("codex_mismatched_parts", 21, "extra", False),
                                    ("codex_image_only", 22, "screenshot", False),
+                                   ("dialog_literal_end", 23, "Document </send_user_message_question_reply> here", True),
+                                   ("ide_image_label", 24, "label", False),
+                                   ("ide_image_text", 24, "Check notes", True),
                                    ("codex_child", 2, "approve checklist", False)):
         try:
             source = child if case == "codex_child" else log

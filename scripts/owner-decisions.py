@@ -337,16 +337,15 @@ def strip_wrappers(text: str) -> str:
 
 def plain_text(text: str) -> str:
     """Reduce harness markup to what the owner typed: dialog answers, a slash command and its arguments, pasted text."""
+    text = IMAGE_TAGS.sub("", text, count=1)
     stripped = text.lstrip()
     if stripped.startswith(QUESTION_REPLY[0]):
-        body, closed, _ = stripped[len(QUESTION_REPLY[0]):].partition(QUESTION_REPLY[1])
-        if not closed:
-            return ""
+        body = stripped[len(QUESTION_REPLY[0]):].lstrip()
         try:
-            items = json.loads(body)
+            items, offset = json.JSONDecoder().raw_decode(body)
         except ValueError:
-            items = None
-        if not isinstance(items, list):
+            return ""
+        if not isinstance(items, list) or not body[offset:].lstrip().startswith(QUESTION_REPLY[1]):
             return ""
         answers = [item["answer"] for item in items if isinstance(item, dict) and isinstance(item.get("answer"), str)]
         return "\n\n".join(answers).strip()
@@ -355,7 +354,7 @@ def plain_text(text: str) -> str:
         if name:
             extra = arguments.group(1).strip() if arguments else ""
             return name.group(1).strip() + (f" {extra}" if extra else "")
-    return PASTE_TAG.sub("", IMAGE_TAGS.sub("", text, count=1))
+    return PASTE_TAG.sub("", text)
 
 
 def claude_content(content: Any) -> tuple[str, bool]:
@@ -418,7 +417,7 @@ def claude_messages(path: Path) -> list[Message]:
 
 
 def codex_typed(text: str) -> str:
-    stripped = text.lstrip()
+    stripped = IMAGE_TAGS.sub("", text, count=1).lstrip()
     if stripped.startswith(IDE_PREFIXES):
         requests = list(IDE_REQUEST.finditer(stripped))
         if requests:
@@ -1303,6 +1302,12 @@ def run_self_test(work: Path) -> int:
             unanswered = json.dumps([{"question": "Which folder?"}])
             assert not plain_text(QUESTION_REPLY[0] + unanswered + QUESTION_REPLY[1])
             assert not plain_text(QUESTION_REPLY[0] + reply)
+            literal = f"Document {QUESTION_REPLY[1]} here"
+            wrapped = QUESTION_REPLY[0] + json.dumps([{"answer": literal}])
+            assert plain_text(wrapped + QUESTION_REPLY[1]) == literal
+            assert not plain_text(wrapped)
+            assert codex_typed('# Context from my IDE setup:\n## My request:\n<image name="label"></image>'
+                               + wrapped + QUESTION_REPLY[1]) == literal
             return "slash commands, pasted text, dialog answers and messages with only an image reduce to what was typed; interruption notices are skipped"
 
         def session_folder() -> str:
