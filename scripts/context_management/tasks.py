@@ -344,6 +344,30 @@ def content_text(content):
     return None
 
 
+def codex_text(text: str):
+    """Exclude attachment labels, IDE context and dialog questions from task citations."""
+    text = re.sub(r"\A(?:\s*<image\b[^>]*>\s*</image>)+\s*", "", text)
+    if text.lstrip().startswith(("# Files mentioned by the user:", "# Context from my IDE setup:")):
+        sections = re.split(r"^## My request(?: for Codex)?:[ \t]*\r?\n", text, flags=re.MULTILINE)
+        if len(sections) == 1:
+            return None
+        text = sections[-1]
+    start, end = "<send_user_message_question_reply>", "</send_user_message_question_reply>"
+    if text.lstrip().startswith(start):
+        body, closed, _ = text.lstrip()[len(start):].partition(end)
+        if not closed:
+            return None
+        try:
+            items = json.loads(body)
+        except ValueError:
+            return None
+        if not isinstance(items, list):
+            return None
+        answers = [item["answer"] for item in items if isinstance(item, dict) and isinstance(item.get("answer"), str)]
+        return "\n\n".join(answers).strip() or None
+    return text or None
+
+
 def owner_text(record: dict):
     """The text of an owner's message in a Claude Code or Codex session log record, or None for anything else."""
     if record.get("type") == "user" and not record.get("isMeta"):
@@ -366,20 +390,20 @@ def owner_text(record: dict):
         # Codex also stores injected instructions as user messages. Only typed parts establish an origin.
         metadata = record.get("metadata", {})
         source = payload.get("internal_chat_message_metadata_passthrough")
+        kinds = source.get("content_item_kinds") if isinstance(source, dict) else None
         parts = payload.get("content")
         if (not isinstance(metadata, dict) or metadata.get("inherited_user_message")
-                or not isinstance(source, dict) or not isinstance(parts, list) or not parts
-                or source.get("content_item_kinds") != ["user.text"] * len(parts)):
+                or not isinstance(kinds, list) or "user.text" not in kinds
+                or any(kind not in ("user.text", "user.image") for kind in kinds)
+                or not isinstance(parts, list)):
             return None
-        if all(isinstance(p, dict) and p.get("type") == "input_text" and isinstance(p.get("text"), str)
-               for p in parts):
-            text = "\n".join(p["text"] for p in parts)
-            if text.lstrip().startswith(("# Files mentioned by the user:", "# Context from my IDE setup:")):
-                sections = re.split(r"^## My request(?: for Codex)?:[ \t]*\r?\n", text, flags=re.MULTILINE)
-                return sections[-1] if len(sections) > 1 else None
-            return text
+        texts = [p["text"] for p in parts if isinstance(p, dict) and p.get("type") == "input_text"
+                 and isinstance(p.get("text"), str)]
+        if len(texts) != kinds.count("user.text"):
+            return None
+        return codex_text("".join(texts))
     if record.get("type") == "event_msg" and payload.get("type") == "user_message":
-        return payload.get("message") if isinstance(payload.get("message"), str) else None
+        return codex_text(payload["message"]) if isinstance(payload.get("message"), str) else None
     return None
 
 
@@ -1073,6 +1097,22 @@ def self_test(work: Path) -> int:
                   {**request, "metadata": {"inherited_user_message": True}},
                   {**request, "payload": {**typed, source_key: {"content_item_kinds": ["agents_md.instructions"]}}},
                   {**request, "payload": typed}, {**request, "payload": ide}])
+    def codex_line(text, kinds, *extra):
+        return {"type": "response_item", "payload": {**typed, source_key: {"content_item_kinds": kinds},
+                "content": [{"type": "input_text", "text": text}, *extra]}}
+    dialog = '<send_user_message_question_reply>[{"question":"Publish now?","answer":"Wait for review"}]</send_user_message_question_reply>'
+    lines.extend([
+        codex_line(dialog, ["user.text"]),
+        {"type": "event_msg", "payload": {"type": "user_message", "message": dialog}},
+        codex_line('<send_user_message_question_reply>[{"question":"Publish now?"}]</send_user_message_question_reply>', ["user.text"]),
+        codex_line('Review this screenshot', ["user.text", "user.image"], {"type": "input_image"}),
+        codex_line('<image name="screenshot"></image>Check the notes', ["user.text", "user.image"]),
+        codex_line("Reject this context", ["user.text", "agents_md.instructions"]),
+        codex_line("Review the check", ["user.text", "user.text"], {"type": "input_text", "text": "list"}),
+        codex_line("<send_user_message_question_reply>Publish now?", ["user.text"]),
+        codex_line("Unattributed", ["user.text"], {"type": "input_text", "text": "extra"}),
+        codex_line('<image name="screenshot"></image>', ["user.text", "user.image"]),
+    ])
     child = work / "child.jsonl"
     meta = {"type": "session_meta", "payload": {"source": {"subagent": {}}}}
     child.write_text(json.dumps(meta) + "\n" + json.dumps(request), encoding="utf-8")
@@ -1108,6 +1148,19 @@ def self_test(work: Path) -> int:
                                    ("codex_unknown", 11, "approve checklist", False),
                                    ("codex_ide_context", 12, "unrelated file", False),
                                    ("codex_ide_request", 12, "check links", True),
+                                   ("dialog_question", 13, "Publish now", False),
+                                   ("dialog_answer", 13, "Wait for review", True),
+                                   ("event_question", 14, "Publish now", False),
+                                   ("event_answer", 14, "Wait for review", True),
+                                   ("dialog_unanswered", 15, "Publish now", False),
+                                   ("image_caption", 16, "Review this screenshot", True),
+                                   ("image_label", 17, "screenshot", False),
+                                   ("image_tagged_text", 17, "Check the notes", True),
+                                   ("codex_mixed", 18, "Reject this context", False),
+                                   ("codex_parts", 19, "Review the checklist", True),
+                                   ("dialog_truncated", 20, "Publish now", False),
+                                   ("codex_mismatched_parts", 21, "extra", False),
+                                   ("codex_image_only", 22, "screenshot", False),
                                    ("codex_child", 2, "approve checklist", False)):
         try:
             source = child if case == "codex_child" else log

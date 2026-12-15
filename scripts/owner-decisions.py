@@ -339,14 +339,17 @@ def plain_text(text: str) -> str:
     """Reduce harness markup to what the owner typed: dialog answers, a slash command and its arguments, pasted text."""
     stripped = text.lstrip()
     if stripped.startswith(QUESTION_REPLY[0]):
-        body = stripped[len(QUESTION_REPLY[0]):].rsplit(QUESTION_REPLY[1], 1)[0]
+        body, closed, _ = stripped[len(QUESTION_REPLY[0]):].partition(QUESTION_REPLY[1])
+        if not closed:
+            return ""
         try:
             items = json.loads(body)
         except ValueError:
             items = None
-        answers = [str(item["answer"]) for item in items or [] if isinstance(item, dict) and item.get("answer")] if isinstance(items, list) else []
-        if answers:
-            return "\n\n".join(answers)
+        if not isinstance(items, list):
+            return ""
+        answers = [item["answer"] for item in items if isinstance(item, dict) and isinstance(item.get("answer"), str)]
+        return "\n\n".join(answers).strip()
     if stripped.startswith(("<command-name>", "<command-message>")):
         name, arguments = COMMAND_NAME.search(stripped), COMMAND_ARGS.search(stripped)
         if name:
@@ -1297,6 +1300,9 @@ def run_self_test(work: Path) -> int:
             codex_texts = [item.text for item in codex_messages(codex_log)]
             assert claude_texts == ["/model opus", "\nTraceback: build failed\n\nplease explain this"], claude_texts
             assert codex_texts == ["Use the docs folder", ""], codex_texts
+            unanswered = json.dumps([{"question": "Which folder?"}])
+            assert not plain_text(QUESTION_REPLY[0] + unanswered + QUESTION_REPLY[1])
+            assert not plain_text(QUESTION_REPLY[0] + reply)
             return "slash commands, pasted text, dialog answers and messages with only an image reduce to what was typed; interruption notices are skipped"
 
         def session_folder() -> str:

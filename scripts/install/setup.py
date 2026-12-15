@@ -1093,10 +1093,9 @@ def build_plan(s: Session) -> list[Step]:
                           lambda: link_user_skills(s)))
     if s.value("project") == "y":
         s.project_dry_run = plan_project(s)
-        if not re.search(r"^PLAN create=0 update=0 mkdir=0 link=0 conflicts=0$", s.project_dry_run, re.M):
-            steps.append(Step(f"Set up the project {s.project_root()}", lambda: setup_project(s)))
-        else:
-            s.paths["project"] = s.project_root()
+        project_step = project_change(s, s.project_dry_run)
+        if project_step:
+            steps.append(project_step)
         root = s.project_root()
         targets = [name for name in hook_targets(s) if root and hook_change_needed(s, root, name)]
         if targets:
@@ -1602,6 +1601,7 @@ def project_manifest(s: Session) -> dict[str, Any]:
     leftover = re.findall(r"__[A-Z][A-Z0-9_]*__", json.dumps(manifest))
     if leftover:
         raise StepFailed(f"the manifest template kept placeholders: {sorted(set(leftover))}")
+    manifest["project"]["name_prefix"] = s.value("name_prefix") or ""
     manifest["paths"]["workspace"] = workspace
     manifest["context"]["path_variables"] = list(VARIABLES)
     manifest["context"]["hook_clients"] = hook_clients(s)
@@ -1663,8 +1663,7 @@ def fill(value: Any, values: dict[str, str]) -> Any:
 def initialize_command(s: Session, manifest: Path, apply: bool, report: Path | None = None) -> list[str]:
     root = s.project_root()
     args = ["--manifest", str(manifest), "--project-root", str(root)]
-    if s.value("name_prefix"):
-        args += ["--name-prefix", str(s.value("name_prefix"))]
+    # project_root() and the generated manifest already include the chosen prefix.
     if apply:
         args.append("--apply")
     if report:
@@ -1674,19 +1673,54 @@ def initialize_command(s: Session, manifest: Path, apply: bool, report: Path | N
     return python_command(s, script, *args)
 
 
-def setup_project(s: Session) -> str:
+def project_change(s: Session, plan: str) -> Step | None:
+    root = s.project_root()
+    if not re.search(r"^PLAN create=0 update=0 mkdir=0 link=0 conflicts=0$", plan, re.M):
+        return Step(f"Set up the project {root}", lambda: setup_project(s))
+    s.paths["project"] = root
+    expected = project_manifest(s)
+    matching = matching_manifest(root, expected)
+    if matching:
+        s.paths["manifest"] = matching
+        return None
+    return Step(f"Save the missing setup manifest for {root}", lambda: f"saved {save_manifest(s, expected)}")
+
+
+def matching_manifest(root: Path, expected: dict[str, Any]) -> Path | None:
+    """Only a saved plan for these answers makes a repeat run complete."""
+    for path in sorted((root / "work").glob("*_context_setup/setup-manifest.json"), reverse=True):
+        try:
+            if path.is_file() and json.loads(path.read_text(encoding="utf-8-sig")) == expected:
+                return path
+        except (OSError, ValueError):
+            continue  # Preserve unreadable or malformed history.
+    return None
+
+
+def save_manifest(s: Session, data: dict[str, Any]) -> Path:
     root = s.project_root()
     assert root is not None
     folder = root / "work" / f"{s.stamp}_context_setup"
+    try:
+        folder.mkdir(parents=True)
+    except FileExistsError:
+        # A second apply in the same minute must not overwrite the first run's evidence.
+        folder = Path(tempfile.mkdtemp(prefix=f"{s.stamp}_", suffix="_context_setup", dir=folder.parent))
     manifest = folder / "setup-manifest.json"
-    folder.mkdir(parents=True, exist_ok=True)
-    write_text(manifest, json.dumps(project_manifest(s), indent=2, ensure_ascii=False) + "\n")
-    done = s.runner.run(initialize_command(s, manifest, True, folder / "initialize-report.txt"), env=child_env(s))
+    write_text(manifest, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    s.paths["manifest"] = manifest
+    return manifest
+
+
+def setup_project(s: Session) -> str:
+    root = s.project_root()
+    assert root is not None
+    manifest = save_manifest(s, project_manifest(s))
+    done = s.runner.run(initialize_command(s, manifest, True, manifest.parent / "initialize-report.txt"), env=child_env(s))
     print(done.stdout or "", end="")
     if done.returncode not in (0, 3):
         raise StepFailed(f"initialize-project.py exited {done.returncode}: {(done.stderr or '').strip()[-600:]}")
     s.paths["project"] = root
-    s.paths["manifest"] = manifest
     note = "; the brief or objectives still hold placeholders (see NEXT above)" if done.returncode == 3 else ""
     return f"set up {root}, manifest {manifest}{note}"
 
@@ -1736,6 +1770,8 @@ def closing(s: Session, failed: int) -> str:
     lines = [f"SUMMARY steps failed={failed}", "NEXT:"]
     lines.append("1. Open a new terminal, so it has the path variables and PATH changes.")
     lines.append("2. Sign in to each selected client once.")
+    if s.paths.get("manifest"):
+        lines.append(f"Project manifest: {s.paths['manifest']}")
     if s.paths.get("project"):
         root = s.paths["project"]
         if s.value("project_mode") == "codex-cli":
@@ -1953,7 +1989,7 @@ def self_test(work: Path) -> int:
            and "Claude Code:" not in closing(solo, 0) and "VS Code:" not in closing(solo, 0))
     cli_root = work / "cli" / "Startup"
     cli = Session(machine("cli", system="windows" if os.name == "nt" else "linux"), {
-        "project": "y", "project_mode": "codex-cli", "project_folder": str(cli_root), "hooks": "y",
+        "project": "y", "project_mode": "codex-cli", "project_folder": str(cli_root), "name_prefix": "Start", "hooks": "y",
         "project_skills": "none", "purpose": "Record the environment.", "boundaries": "This folder.",
         "publication": "Local only.", "objective_codex": "Check the interpreter.", "project_venv": str(sys.prefix)})
     cli.paths["project"] = cli_root
@@ -1980,8 +2016,7 @@ def self_test(work: Path) -> int:
                              capture_output=True, text=True, encoding="utf-8")
     expect("cli_incomplete", missing.returncode == 1 and "INCOMPLETE" in missing.stdout
            and "missing --manifest" in missing.stdout and "DEVTOOLS is missing" in missing.stdout, missing.stdout)
-    args = [sys.executable, "-X", "utf8", "-I", "-B", str(SKILL_ROOT / "scripts/initialize-project.py"),
-            "--manifest", str(cli_manifest), "--project-root", str(cli_root)]
+    args = initialize_command(cli, cli_manifest, False)
     def cli_run(*extra):
         return subprocess.run([*args, *extra], env=cli_env, capture_output=True, text=True, encoding="utf-8")
     applied = cli_run("--apply")
@@ -1997,6 +2032,21 @@ def self_test(work: Path) -> int:
     repeated = cli_run()
     expect("cli_repeat", repeated.returncode == 0 and "PLAN create=0 update=0 mkdir=0 link=0 conflicts=0"
            in repeated.stdout, (repeated.stdout + repeated.stderr)[-500:])
+    # The initializer returned an empty plan, but the only manifest so far is outside the project.
+    cli.answers["hooks"] = "y"
+    recovery = project_change(cli, repeated.stdout)
+    expect("cli_manifest_plan", recovery is not None and not list(cli_root.glob("work/*_context_setup/setup-manifest.json")))
+    if recovery and repeated.returncode == 0:
+        recovery.act()
+        saved = cli.paths["manifest"]
+        expect("cli_manifest_restored", json.loads(saved.read_text(encoding="utf-8")) == project_manifest(cli)
+               and str(saved) in closing(cli, 0) and project_change(cli, repeated.stdout) is None)
+        saved.write_text("{}", encoding="utf-8")
+        replacement = project_change(cli, repeated.stdout)
+        if replacement:
+            replacement.act()
+        expect("cli_preserve_history", saved.read_text(encoding="utf-8") == "{}"
+               and cli.paths["manifest"] != saved and project_change(cli, repeated.stdout) is None)
     sample_root = work / "existing-settings"
     settings = sample_root / ".claude" / "settings.local.json"
     settings.parent.mkdir(parents=True)
@@ -2458,7 +2508,8 @@ def self_test(work: Path) -> int:
                     "layout": "single", "workspace_file": ".vscode/Win.code-workspace", "project_skills": "all"})
     s.paths["vscode"] = Path("D:/tools/VSCode/Code.exe")
     manifest = project_manifest(s)
-    expect("windows_manifest", manifest["launcher"]["enabled"] is True
+    expect("windows_manifest", manifest["project"]["name_prefix"] == "K_"
+           and manifest["launcher"]["enabled"] is True
            and manifest["launcher"]["workspace_relative"] == ".vscode\\Win.code-workspace"
            and manifest["paths"]["launcher"] == "open_K_Win_vscode.cmd"
            and manifest["launcher"]["code_exe"] == str(Path("D:/tools/VSCode/Code.exe"))
