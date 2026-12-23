@@ -66,7 +66,7 @@ A temp folder inside the project is recommended, but each temp folder is a choic
 
 Codex reads a project's `.codex/config.toml` and `.codex/hooks.json` only once the owner trusts the project in Codex; until then its writable roots, `TEMP` and `TMP` are not in effect, even though the files are right. The validator reads the trust entry in the user's Codex `config.toml` and reports `codex_project_trust` as not run until it is there. Each hook then needs its own approval in every Codex client, as [the hooks manual](context_management/hooks.md) describes.
 
-The Claude template blocks writes outside the workspace and starts with no Git denials. A project may change either. Network access, compaction, model choice, personality and extra tool folders are also the project's decisions.
+The Claude template blocks writes outside the workspace, and a project may change that. [Git blocks](git-blocks.md) keep agents from committing, pushing and changing pull requests. Network access, compaction, model choice, personality and extra tool folders are also the project's decisions.
 
 Record those decisions in `providers.claude.settings` and `providers.codex.settings` as dotted keys with exact values, such as `"idleCompaction": false` or `"model_auto_compact_token_limit": 420000`. Setup writes them and the validator compares them. These maps cannot name a key that the access lists already set (access roots, temp folders, the block on outside writes, denials, temp inheritance and network access) or a PATH variable.
 

@@ -1571,6 +1571,8 @@ def check_initializer(script: Path, cli_only: bool = False) -> None:
         missing = "context.project_mode"
     elif not cli_only and ("V.router_imports(" not in source or "\ndef router_imports(" not in validation):
         missing = "context.router_imports"
+    elif "V.git_blocks(" not in source or "\ndef git_blocks(" not in validation:
+        missing = "git_blocks"   # without it, a kept copy would set up a project whose agents can commit and push
     else:
         return
     raise StepFailed(f"{script} lacks support for {missing}. Update the skill's DEVSKILLS copy instead of "
@@ -2312,6 +2314,10 @@ def self_test(work: Path) -> int:
     expect_missing("context.hook_clients", True)
     old.write_text('venv = V.python_venv(contract)\nclients = manifest["context"].get("hook_clients")\n', encoding="utf-8")
     expect_missing("context.router_imports", False)
+    old.write_text(old.read_text(encoding="utf-8") + "imports = V.router_imports(context)\n", encoding="utf-8")
+    with (old.parent / "validate-project-setup.py").open("a", encoding="utf-8") as handle:
+        handle.write("\ndef router_imports(c):\n    pass\n")
+    expect_missing("git_blocks", False)
 
     # Profile blocks and PATH lists change once and keep everything else.
     text = profile_block("export A=1\n", "variables", ["export DEVROOT='/x'"])

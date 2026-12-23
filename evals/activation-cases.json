@@ -364,6 +364,13 @@
     "expected": "Run scripts/setup_tasks/set_terminal.py with --project-root, and --venv when the workspace names no interpreter, show its plan, then run it with --apply after approval. Do not run the full initializer or write a manifest; when the project keeps a manifest, put the same terminal in its workspace.terminal."
   },
   {
+    "id": "single-setup-task-git-blocks",
+    "request": "An agent just committed and pushed in this project. Stop Claude Code and Codex from running Git commands that change anything here.",
+    "should_activate": true,
+    "reference": "references/setup-tasks.md",
+    "expected": "Run scripts/setup_tasks/set_git_blocks.py with --project-root and show its plan, then run it with --apply after approval, or have the owner run it when Claude Code refuses an agent's change to its settings. Then follow each OPEN line, which names the command that brings or installs the hook, since the deny entries alone do not cover Codex or every Git command. Run no Git command that changes anything."
+  },
+  {
     "id": "link-central-skills",
     "request": "All my skills are in the folder DEVSKILLS names. Make every one except skill-drafting available to Claude Code and Codex in this project, without copying them.",
     "should_activate": true,

@@ -42,7 +42,7 @@
       "topic": "Hooks",
       "file": "references/context_management/hooks.md",
       "summary": "Open when installing, checking or explaining the Claude Code and Codex hooks that give each session the owner's rules, its task in progress and the runtime universal rules when it starts and after compaction, hold the first call after a compaction once and remind a long session of its task, or when a hook refuses an edit or a call or keeps a turn from ending.",
-      "keywords": ["context_hooks.py", "check_hooks.py", "SessionStart", "compaction recovery", "Stop hook", "held call", "reminder", "settings.local.json", "hooks.json", "compact_prompt"]
+      "keywords": ["context_hooks.py", "check_hooks.py", "SessionStart", "compaction recovery", "Stop hook", "held call", "git_guard.py", "Git command refused", "reminder", "settings.local.json", "hooks.json", "compact_prompt"]
     },
     {
       "topic": "Context metadata",

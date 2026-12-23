@@ -19,7 +19,7 @@ Master setup can prepare a new machine or complete an existing one. Choose the t
    For Codex CLI alone, set `project_mode` to `codex-cli`. The project gets `AGENTS.md`, a Codex checkpoint and Codex configuration alongside shared records and tools. Setup omits Claude files, the VS Code workspace and the launcher. Omit `workspace_file`, `objective_claude`, `gemini`, `objective_gemini`, `agent_context` and `codex_clients` in this mode. Project skill links target Codex alone. Omit `project_mode` for the full workspace.
    In a full workspace, `gemini` (`y` by default) writes `GEMINI.md` and its checkpoint for Google's agents, Antigravity and Gemini CLI. Setup installs neither of them, and their settings, hooks and task claims are not supported yet. `agent_context` is `shared` by default; `separate` gives each agent a full router of its own, as [Shared or separate contexts](routers-and-rules.md#shared-or-separate-contexts) explains.
 
-9. In CLI mode `hooks` accepts `y` or `codex` for Codex CLI hooks and `n` to omit them. In a full workspace, `hooks` accepts `y` for both harnesses, `n` for neither, `claude` or `codex`. For Codex in a full workspace, `codex_clients` selects `cli`, `vscode` or `both` (default) for verification. Setup uses `check_hooks.py --install` and checks existing settings before skipping an installation. See the [hooks manual](context_management/hooks.md).
+9. In CLI mode `hooks` accepts `y` or `codex` for Codex CLI hooks and `n` to omit them. In a full workspace, `hooks` accepts `y` for both harnesses, `n` for neither, `claude` or `codex`. For Codex in a full workspace, `codex_clients` selects `cli`, `vscode` or `both` (default) for verification. Setup uses `check_hooks.py --install` and checks existing settings before skipping an installation. See the [hooks manual](context_management/hooks.md). Setup always turns on [the Git blocks](git-blocks.md), and its plan says so: agents can read Git, and the owner runs every command that changes it. Without hooks, only Claude Code's deny entries hold, and nothing blocks Codex.
 
 Setup changes no folder permissions and runs no Git command, and the only PATH change it makes is the one its PATH question names.
 
@@ -75,7 +75,7 @@ A second run checks installed tools and reads VS Code’s `extensions.json` to i
 
 For manifest recovery, select the same project folder, layout and answers. When the initializer plans no file changes, master setup reuses a matching `work/*_context_setup/setup-manifest.json` or proposes saving one separately. This preserves previous setup records. After applying, use the reported path for [validation](validation.md).
 
-Project setup stops if the retained initializer lacks support for `workspace.python_venv`, `context.hook_clients`, `context.router_imports` or the requested `codex-cli` layout. Even an empty client selection matters because older versions can print instructions for both harnesses. Ask the owner before replacing a retained copy.
+Project setup stops if the retained initializer lacks support for `workspace.python_venv`, `context.hook_clients`, `context.router_imports`, `git_blocks` or the requested `codex-cli` layout. Even an empty client selection matters because older versions can print instructions for both harnesses. Ask the owner before replacing a retained copy.
 
 ## Self-test
 

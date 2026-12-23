@@ -782,6 +782,39 @@ def project_skill_links(manifest: dict[str, Any]) -> list[dict[str, str]]:
 
 # The hook file each harness reads. Setup never writes them: installing hooks needs the owner's approval.
 HOOK_FILES = {"claude": ".claude/settings.local.json", "codex": ".codex/hooks.json"}
+GIT_FLAG = "--allow-git-changes"   # what check_hooks.py writes in a hook file that turns the Git blocks off
+CLAUDE_SETTINGS_TEMPLATE = Path(__file__).resolve().parent.parent / "assets" / "claude-settings.template.json"
+
+
+def git_blocks(manifest: dict[str, Any]) -> bool:
+    """Whether agents are kept from Git and gh commands that change something: yes, unless git_blocks is false."""
+    value = manifest.get("git_blocks", True)
+    if not isinstance(value, bool):
+        raise ValueError("git_blocks must be true or false")
+    return value
+
+
+def git_denials() -> list[str]:
+    """The Git and gh commands that Claude Code's settings refuse while the blocks are on, from the settings template."""
+    return json.loads(CLAUDE_SETTINGS_TEMPLATE.read_text(encoding="utf-8"))["permissions"]["deny"]
+
+
+def check_git_hook(report: Report, harness: str, relative: str, hooks: Any, manifest: dict[str, Any], root: Path) -> None:
+    """Whether an installed hook file does to Git commands what the manifest's git_blocks says."""
+    code, blocked = f"git_blocks_{harness}", manifest.get("git_blocks", True) is not False
+    allowed = GIT_FLAG in json.dumps(hooks)
+    if allowed == blocked:
+        flag = "" if blocked else f" {GIT_FLAG}"
+        report.fail(code, f"git_blocks is {json.dumps(blocked)} for this project, but {relative} "
+                          f"{'lets agents change Git' if allowed else 'still refuses Git changes'}; once the owner approves, "
+                          f"run {hook_command(manifest)} --install {harness}{flag} --replace --apply")
+    elif not blocked:
+        report.skip(code, f"git_blocks is false in the manifest, so {harness} can commit, push and open pull requests")
+    elif not (root / "context" / "scripts" / "git_guard.py").is_file():
+        report.fail(code, "context/scripts/git_guard.py is missing, so the hook refuses no Git command; copy the skill's "
+                          "scripts again with copy_tools.py")
+    else:
+        report.pass_(code, f"{relative} refuses Git and gh commands that change something")
 
 
 def codex_home() -> Path:
@@ -810,12 +843,19 @@ def check_hook_setup(report: Report, manifest: dict[str, Any], root: Path, clien
         if harness not in providers:
             continue
         code, path = f"hooks_{harness}", root / relative
+        chosen = (manifest.get("context") or {}).get("hook_clients")
+        if manifest.get("git_blocks", True) and not path.is_file() and isinstance(chosen, list) and not any(
+                str(client).startswith(harness) for client in chosen):
+            report.warn(f"git_blocks_{harness}", f"the manifest asks for no {harness} hook, so " + (
+                "only the deny entries in Claude's settings hold, and a Git command they do not name runs"
+                if harness == "claude" else "nothing refuses a Git command that Codex runs"))
         if code in ignored:
             report.skip(code, "client outside the requested scope")
             continue
-        install = f"once the owner approves, run {hook_command(manifest)} --install {harness} --apply"
+        flag = "" if manifest.get("git_blocks", True) else f" {GIT_FLAG}"
+        install = f"once the owner approves, run {hook_command(manifest)} --install {harness}{flag} --apply"
         if not path.is_file():
-            report.not_run(code, f"{relative} is missing, so no {harness} hook runs; {install}")
+            report.not_run(code, f"{relative} is missing, so no {harness} hook runs and none refuses a Git command; {install}")
             continue
         try:
             data = json.loads(path.read_bytes().decode("utf-8"))
@@ -829,6 +869,7 @@ def check_hook_setup(report: Report, manifest: dict[str, Any], root: Path, clien
         hooks = data.get("hooks") if isinstance(data, dict) else None
         if "context_hooks.py" in json.dumps(hooks or {}):
             report.pass_(code, f"{relative} runs context_hooks.py; check_hooks.py compares each handler and whether they fire")
+            check_git_hook(report, harness, relative, hooks, manifest, root)
         else:
             report.not_run(code, f"{relative} holds no hook that runs context_hooks.py; {install}")
     if "codex" not in providers:
@@ -1165,6 +1206,7 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
         path_policy = require_mapping(manifest.get("path_policy"), "path_policy")
         preservation = require_mapping(manifest.get("preservation"), "preservation")
         router_imports(context)
+        blocked = git_blocks(manifest)
         cli = cli_only(manifest)
         if cli:
             if clients and set(clients) != {"codex-cli"}:
@@ -1471,11 +1513,19 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
             compare(report, "claude_write_block", permissions.get("blockWritesOutsideWorkingDirectories"), claude_contract.get("block_writes_outside"), "whether Claude blocks writes outside its access roots matches the manifest")
             actual_denials = require_list(permissions.get("deny"), "Claude deny")
             required_denials = require_list(claude_contract.get("required_denials"), "Claude required_denials")
-            missing_denials = [item for item in required_denials if item not in actual_denials]
+            wanted_denials = [*required_denials, *(git_denials() if blocked else [])]
+            missing_denials = [item for item in wanted_denials if item not in actual_denials]
             if missing_denials:
-                report.fail("claude_git_denials", f"Claude's settings lack denials the manifest requires: {missing_denials}")
+                shown = ", ".join(missing_denials[:4]) + (f" and {len(missing_denials) - 4} more" if len(missing_denials) > 4 else "")
+                report.fail("claude_git_denials", f"Claude's settings lack {len(missing_denials)} of the {len(wanted_denials)} "
+                            f"denials this project needs: {shown}. The skill's scripts/setup_tasks/set_git_blocks.py adds the Git "
+                            "blocks; only a manifest with git_blocks set to false goes without them")
+            elif not blocked:
+                report.skip("claude_git_denials", "git_blocks is false in the manifest, so Claude's settings need not stop agents "
+                            f"from changing Git; the {len(required_denials)} other denials the manifest requires are there")
             else:
-                report.pass_("claude_git_denials", "Claude's settings hold every Git and metadata denial the manifest requires")
+                report.pass_("claude_git_denials", f"Claude's settings hold all {len(wanted_denials)} denials this project needs, "
+                             "the Git blocks among them")
             try:
                 claude_settings = settings_contract(claude_contract.get("settings"), "providers.claude.settings", MANAGED_CLAUDE_SETTINGS)
                 if claude_settings is None:
@@ -2088,19 +2138,6 @@ def summary_line(report: Report) -> str:
             f"not-run={report.count('not-run')} warning={report.count('warning')}")
 
 
-DENIALS = [
-    "Edit(/.git/**)",
-    "Bash(git commit *)",
-    "Bash(git push *)",
-    "Bash(git reset *)",
-    "Bash(git add *)",
-    "PowerShell(git commit *)",
-    "PowerShell(git push *)",
-    "PowerShell(git reset *)",
-    "PowerShell(git add *)",
-]
-
-
 def write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8", newline="\n")
@@ -2258,7 +2295,8 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
             "permissions": {
                 "additionalDirectories": [str(path) for path in claude_roots],
                 "blockWritesOutsideWorkingDirectories": True,
-                "deny": [] if mutation == "single-root" else DENIALS,
+                "deny": {"single-root": [], "git-blocks-missing": [], "git-block-one-missing": git_denials()[1:]}.get(
+                    str(mutation), ["Read(/secret/**)", *git_denials()]),
             },
         },
     )
@@ -2450,7 +2488,7 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
         workspace_names.append("source")
     workspace_roots.append(str(auxiliary))
     workspace_names.append("auxiliary")
-    fixture_denials = [] if mutation == "single-root" else DENIALS
+    fixture_denials = [] if mutation in {"single-root", "git-blocks-missing", "git-block-one-missing"} else ["Read(/secret/**)"]
     required_context_documents = list(context_documents)
     router_targets = {
         router_name: [*required_context_documents, checkpoint] for router_name, checkpoint in checkpoints.items()
@@ -2458,6 +2496,7 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
     required_context_documents.extend(dict.fromkeys(checkpoints.values()))
     manifest = {
         "schema_version": 3 if mutation == "legacy-schema-3" else 4,
+        **({"git_blocks": False} if mutation == "single-root" else {}),   # a manifest that says nothing has them on
         "project": {
             "identity": "fixture",
             "name_prefix": {"invalid-name-prefix": None, "name-prefix-not-on-folder": "Kaizen_"}.get(mutation, ""),
@@ -2749,9 +2788,9 @@ def run_self_test(work: Path) -> int:
     hook_root, codex_folder = temporary / "hook-rows", temporary / "hook-rows-codex"
     handler = b'{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python context/scripts/context_hooks.py"}]}]}}'
 
-    def hook_rows() -> dict[str, str]:
+    def hook_rows(**manifest: Any) -> dict[str, str]:
         report = Report()
-        check_hook_setup(report, {"providers": {"claude": {}, "codex": {}}}, hook_root)
+        check_hook_setup(report, {"providers": {"claude": {}, "codex": {}}, **manifest}, hook_root)
         return {check.code: check.status for check in report.checks}
 
     try:
@@ -2762,7 +2801,20 @@ def run_self_test(work: Path) -> int:
         (hook_root / ".claude" / "settings.local.json").write_bytes(b"\xef\xbb\xbf" + handler)
         (hook_root / ".codex" / "hooks.json").write_bytes(handler)
         (codex_folder / "config.toml").write_bytes(f"[projects.'{hook_root}']\ntrust_level = \"trusted\"\n".encode("utf-8"))
+        unguarded = hook_rows()
+        (hook_root / "context" / "scripts").mkdir(parents=True)
+        (hook_root / "context" / "scripts" / "git_guard.py").write_bytes(b"")
         after = hook_rows()
+        rows = {"unguarded": unguarded, "off, still refusing": hook_rows(git_blocks=False)}
+        (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(b"context_hooks.py", b"context_hooks.py " + GIT_FLAG.encode()))
+        rows.update({"on, but allowed": hook_rows(), "off": hook_rows(git_blocks=False)})
+        (hook_root / ".codex" / "hooks.json").unlink()
+        rows["no hooks"] = hook_rows(context={"hook_clients": []})
+        (hook_root / ".codex" / "hooks.json").write_bytes(handler)
+        said = {name: value.get("git_blocks_codex") for name, value in rows.items()}
+        (summary.pass_ if said == {"unguarded": "failed", "off, still refusing": "failed", "no hooks": "warning",
+                                   "on, but allowed": "failed", "off": "skipped"} else summary.fail)(
+            "git_block_rows", f"the hook file and the manifest must agree on whether agents may change Git ({said})")
         from unittest.mock import patch
         original_read = Path.read_bytes
         attempts = []
@@ -2796,7 +2848,7 @@ def run_self_test(work: Path) -> int:
         else:
             os.environ["CODEX_HOME"] = saved
     wanted_before = {"hooks_claude": "not-run", "hooks_codex": "not-run", "codex_project_trust": "not-run"}
-    wanted_after = {"hooks_claude": "failed", "hooks_codex": "passed", "codex_project_trust": "passed"}
+    wanted_after = {"hooks_claude": "failed", "hooks_codex": "passed", "git_blocks_codex": "passed", "codex_project_trust": "passed"}
     (summary.pass_ if before == wanted_before and after == wanted_after else summary.fail)(
         "hook_setup_rows",
         "missing hook files and an untrusted project are not run; a hook file that runs context_hooks.py and a trusted "
@@ -2832,6 +2884,8 @@ def run_self_test(work: Path) -> int:
         ("valid-launcher-disabled", "launcher-disabled", None),
         ("valid-launcher-code-exe", "launcher-code-exe", None),
         ("valid-hand-maintained-router", "hand-maintained-router", None),
+        ("git-blocks-missing", "git-blocks-missing", "claude_git_denials"),
+        ("git-block-one-missing", "git-block-one-missing", "claude_git_denials"),
         ("legacy-schema-3", "legacy-schema-3", "manifest_schema"),
         ("trees-missing-docs-folder", "trees-missing-docs-folder", "docs_folder"),
         ("trees-retired-keys", "trees-retired-keys", "docs_folder"),
@@ -2964,6 +3018,8 @@ def run_self_test(work: Path) -> int:
         "skill-link-wrong-folder": {"skill_links"},
         "skill-link-unexcluded": {"search_exclusions"},
         "skill-source-unknown-include": {"skill_links"},
+        "git-blocks-missing": {"claude_git_denials"},
+        "git-block-one-missing": {"claude_git_denials"},
         "legacy-schema-3": {"manifest_schema"},
         "trees-missing-docs-folder": {"docs_folder"},
         "trees-retired-keys": {"docs_folder"},

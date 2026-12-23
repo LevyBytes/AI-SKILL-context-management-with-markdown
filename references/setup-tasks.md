@@ -13,6 +13,7 @@ Each script does one task and needs only the project's folder:
 | Point the workspace at a Python venv, or make the venv first | `set_venv.py` | the workspace file, and the venv with `--create` |
 | Add a folder to the workspace and to what each agent may write to | `add_folder.py` | the workspace file, `.claude/settings.json`, `.codex/config.toml` |
 | Give each agent a temp folder in the project | `set_temp_folders.py` | the temp folders, `.claude/settings.json`, `.codex/config.toml` |
+| Keep agents from committing, pushing and changing pull requests | `set_git_blocks.py` | `.claude/settings.json` |
 | Write the Windows launcher | `make_launcher.py` | `open_<project>_vscode.cmd` |
 | Add missing routers, brief, checkpoints and records | `add_context.py` | the missing documents, the tool map, and the copies in `context/scripts/` and `context/manuals/` |
 
@@ -34,7 +35,9 @@ python scripts/setup_tasks/set_terminal.py --project-root <project folder> --ven
 2. Show the owner the plan. Settings, access and hook changes need the owner's approval.
 3. Run the same command with `--apply`. The script writes its files, then plans again and fails if a second run would still change anything.
 
-The scripts find the project's workspace file when it is the only one in the project folder or one level down. Name it with `--workspace` when there are several. `add_folder.py` and `set_temp_folders.py` change the settings of each agent whose settings file the project already has; name others with `--harness`.
+The scripts find the project's workspace file when it is the only one in the project folder or one level down. Name it with `--workspace` when there are several. `add_folder.py`, `set_temp_folders.py` and `set_git_blocks.py` change the settings of each agent whose settings file the project already has; name others with `--harness`.
+
+`set_git_blocks.py` writes only Claude Code's deny entries. The hook that refuses every other Git command that changes something, and the only block Codex has, comes with the project's hooks. When a project lacks that hook, or its copy is older than the blocks, the script prints an `OPEN` line with the command that adds it. [Git blocks](git-blocks.md) explains both layers.
 
 `add_context.py` writes the routers and checkpoints of Claude Code, Codex and Gemini, or only of the agents that `--harness` names. `--harness gemini` adds `GEMINI.md` to a project that has an `AGENTS.md`, which it imports and leaves as it is. `--separate` writes a full router for each agent instead, as [Shared or separate contexts](routers-and-rules.md#shared-or-separate-contexts) explains.
 

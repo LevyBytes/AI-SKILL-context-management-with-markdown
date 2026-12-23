@@ -5,6 +5,7 @@ Usage:
   python check_hooks.py --project-root <root>                       static and live checks, a table, exit 1 on a failure
   python check_hooks.py --project-root <root> --print-expected claude|codex   the exact hook file to install
   python check_hooks.py --project-root <root> --install claude|codex [--replace] [--apply]   write that hook file
+  python check_hooks.py ... --install claude|codex --allow-git-changes   the same, with the Git blocks turned off
   python check_hooks.py --self-test --work <folder>
 
 The expected hooks run context/scripts/context_hooks.py by absolute paths, with the interpreter that runs this check, so
@@ -22,6 +23,9 @@ mark, with LF, by atomic replace, so no shell can change its bytes on the way. I
 only the hooks object and keeps the other settings. Hooks that differ from the expected ones are refused unless --replace
 is given, and a Claude settings file that is not valid JSON is always refused. A file that holds the expected hooks in a
 byte order mark, UTF-16 or carriage returns, as Windows PowerShell 5.1's > and Out-File write, is rewritten clean.
+
+The hooks refuse Git and gh commands that change something. --allow-git-changes writes a hook file that lets them run,
+for a project whose owner wants that; the check accepts such a file and says that the blocks are off.
 
 --report <file> also saves the output to that new file, headed by the command line, the interpreter and the exit status.
 
@@ -56,6 +60,7 @@ CLAUDE_MIN = (2, 1, 295)   # onFailure needs this Claude Code version
 CLAUDE_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "PreCompact",
                  "PostCompact", "SessionEnd")
 EVERY_TURN = ("SessionStart", "UserPromptSubmit", "Stop")
+GIT_FLAG = "--allow-git-changes"   # in the PreToolUse handler of a project that turned the Git blocks off
 
 
 def interpreter() -> Path:
@@ -72,7 +77,7 @@ def codex_home() -> Path:
     return Path(os.environ["CODEX_HOME"]) if os.environ.get("CODEX_HOME") else home() / ".codex"
 
 
-def expected(harness: str, root: Path, planned_python: Path | None = None) -> dict:
+def expected(harness: str, root: Path, planned_python: Path | None = None, git_changes: bool = False) -> dict:
     py, script = planned_python or interpreter(), root / "context" / "scripts" / "context_hooks.py"
     if harness == "claude":
         def handler(part=None, block=False):
@@ -81,6 +86,7 @@ def expected(harness: str, root: Path, planned_python: Path | None = None) -> di
                     "timeout": 10}
             if block:
                 hook["onFailure"] = "block"
+                hook["args"] += [GIT_FLAG] if git_changes else []
             return hook
         edits = "Edit|Write|MultiEdit|NotebookEdit"
         return {"hooks": {
@@ -95,8 +101,9 @@ def expected(harness: str, root: Path, planned_python: Path | None = None) -> di
             "PostCompact": [{"hooks": [handler()]}],
             "SessionEnd": [{"hooks": [handler()]}]}}
 
-    def command(part=None, timeout=10, message=None, limit=None):
+    def command(part=None, timeout=10, message=None, limit=None, flag=""):
         text = f"{py} -X utf8 -I -B {script} --harness codex --project-root {root}" + (f" --part {part}" if part else "")
+        text += flag
         hook = {"type": "command", "command": text, "commandWindows": text, "timeout": timeout}
         if message:
             hook["statusMessage"] = message
@@ -115,7 +122,8 @@ def expected(harness: str, root: Path, planned_python: Path | None = None) -> di
                 # 3000, as for SessionStart: the safety rules go with every prompt. PreToolUse gets 1000, which
                 # context_hooks.py keeps everything it adds to one call under, counted in UTF-8 bytes.
                 "UserPromptSubmit": [{"hooks": [command(limit=3000)]}],
-                "PreToolUse": [{"matcher": "apply_patch|Bash", "hooks": [command(limit=1000)]}],
+                "PreToolUse": [{"matcher": "apply_patch|Bash", "hooks": [
+                    command(limit=1000, flag=f" {GIT_FLAG}" if git_changes else "")]}],
                 "PostToolUse": [{"matcher": "apply_patch", "hooks": [command()]}],
                 "Stop": [{"hooks": [command()]}],
                 "PreCompact": [{"hooks": [command()]}],
@@ -181,6 +189,22 @@ def differences(installed, wanted, where="hooks"):
 
 def mentions_script(value) -> bool:
     return "context_hooks.py" in json.dumps(value)
+
+
+def git_changes_allowed(data) -> bool:
+    """Whether an installed hook file turns the Git blocks off."""
+    return GIT_FLAG in json.dumps(data.get("hooks") if isinstance(data, dict) else None)
+
+
+def git_row(harness: str, root: Path, data):
+    """The row that says whether the installed hooks refuse Git and gh commands that change something."""
+    name = f"{harness} git blocks"
+    if git_changes_allowed(data):
+        return "PASS", name, f"OFF, by {GIT_FLAG} in the hook file: agents can commit, push and open pull requests", ""
+    if not (root / "context" / "scripts" / "git_guard.py").is_file():
+        return "FAIL", name, "context/scripts/git_guard.py is missing, so no Git command is refused", (
+            "copy the skill's scripts again with copy_tools.py")
+    return "PASS", name, "on: Git and gh commands that change something are refused", ""
 
 
 def handler_keys(root: Path):
@@ -315,9 +339,11 @@ def check_claude(root, local, row):
     if error:
         row("FAIL", "claude hooks file", f"{local}: {error}", "write it from --print-expected claude")
     else:
-        diff = differences(data.get("hooks"), expected("claude", root)["hooks"])
+        diff = differences(data.get("hooks"), expected("claude", root, None, git_changes_allowed(data))["hooks"])
         row("FAIL" if diff else "PASS", "claude hooks match", "; ".join(diff[:4]) or "every event and handler",
             "rewrite the hooks object from --print-expected claude" if diff else "")
+        if mentions_script(data.get("hooks")):
+            row(*git_row("claude", root, data))
     for other in (root / ".claude" / "settings.json", home() / ".claude" / "settings.json"):
         content, error = load_json(other)
         if content is None:
@@ -343,9 +369,11 @@ def check_codex(root, hooks_file, row):
     if error:
         row("FAIL", "codex hooks file", f"{hooks_file}: {error}", "write it from --print-expected codex")
     else:
-        diff = differences(data, expected("codex", root), "hooks.json")
+        diff = differences(data, expected("codex", root, None, git_changes_allowed(data)), "hooks.json")
         row("FAIL" if diff else "PASS", "codex hooks match", "; ".join(diff[:4]) or "every event and handler",
             "rewrite it from --print-expected codex" if diff else "")
+        if mentions_script(data):
+            row(*git_row("codex", root, data))
     project_config, error = load_toml(root / ".codex" / "config.toml")
     if project_config is not None:
         if "hooks" in project_config:
@@ -500,10 +528,10 @@ def decode_json_bytes(raw: bytes):
     return text, problems
 
 
-def install_plan(harness: str, root: Path, replace: bool, planned_python: Path | None = None):
+def install_plan(harness: str, root: Path, replace: bool, planned_python: Path | None = None, git_changes: bool = False):
     """What --install does to the harness's hook file: (action, path, the bytes to write or None, why). The action is
     CREATE, UPDATE, REPAIR, KEEP or REFUSED."""
-    wanted = expected(harness, root, planned_python)
+    wanted = expected(harness, root, planned_python, git_changes)
     path = root / HOOK_FILES[harness]
     if not path.exists():
         return "CREATE", path, file_bytes(wanted), "from the expected hooks"
@@ -543,9 +571,10 @@ def install_plan(harness: str, root: Path, replace: bool, planned_python: Path |
                                              if harness == "claude" else "replacing the file")
 
 
-def install(harness: str, root: Path, replace: bool, apply: bool, out=print, *, planned_python=None) -> int:
+def install(harness: str, root: Path, replace: bool, apply: bool, out=print, *, planned_python=None,
+            git_changes=False) -> int:
     """Print the plan for the harness's hook file and, with apply, write it. Exit status 1 when it is refused."""
-    action, path, data, detail = install_plan(harness, root, replace, planned_python)
+    action, path, data, detail = install_plan(harness, root, replace, planned_python, git_changes)
     out(f"{action:<8} {path}: {detail}")
     if action == "REFUSED":
         out("Nothing was written.")
@@ -664,6 +693,26 @@ def run_self_test(work: Path) -> int:
         replaced = install("codex", root, True, True, quiet)
         expect("install_codex_replace", refused == 1 and replaced == 0 and codex_file.read_bytes() == written["codex"],
                f"a different Codex file is refused, then replaced with --replace (exits {refused} and {replaced})")
+        # The Git blocks: on in the expected files, reported missing without the guard, and off only by the flag.
+        claude_file.write_bytes(file_bytes(other))   # the file that is not valid JSON, above, is always refused
+        install("claude", root, True, True, quiet)
+        rows = lambda: {name: (status, detail) for status, name, detail, _ in check(root)}
+        missing = rows()
+        (root / "context" / "scripts" / "git_guard.py").write_bytes(b"")
+        on = rows()
+        refused = [install(harness, root, False, True, quiet, git_changes=True) for harness in HOOK_FILES]
+        turned = [install(harness, root, True, True, quiet, git_changes=True) for harness in HOOK_FILES]
+        off = rows()
+        texts = [path.read_text(encoding="utf-8") for path in (claude_file, codex_file)]
+        back = [install(harness, root, True, True, quiet) for harness in HOOK_FILES]
+        names = [f"{harness} git blocks" for harness in HOOK_FILES]
+        expect("git_blocks", all(missing[n][0] == "FAIL" and on[n] == ("PASS", "on: Git and gh commands that change "
+               "something are refused") and off[n][1].startswith("OFF") for n in names) and refused == [1, 1]
+               and turned == back == [0, 0] and texts[0].count(GIT_FLAG) == 1 and texts[1].count(GIT_FLAG) == 2
+               and off["claude hooks match"][0] == off["codex hooks match"][0] == "PASS"
+               and codex_file.read_bytes() == written["codex"],
+               f"the check says whether Git changes are refused, and only --allow-git-changes turns that off ({missing[names[0]]}, "
+               f"{off[names[1]]}, refused {refused})")
         expect("install_no_leftovers", not list(root.rglob("*.writing")), "no partly written file is left behind")
         # A failed step is warned about whether the call ran or a guard denied it.
         (root / "work" / "hooks").mkdir(parents=True, exist_ok=True)
@@ -736,6 +785,8 @@ def main() -> int:
                         help="plan that harness's hook file from the expected one; --apply writes it")
     parser.add_argument("--replace", action="store_true", help="with --install, replace hooks that differ")
     parser.add_argument("--apply", action="store_true", help="with --install, write the planned file")
+    parser.add_argument(GIT_FLAG, dest="git_changes", action="store_true", help="with --install or --print-expected, a hook "
+                        "file that lets agents run Git and gh commands that change something")
     parser.add_argument("--report", type=Path, help="also save the output to this new file, headed by the command "
                         "line, the interpreter and the exit status")
     parser.add_argument("--self-test", action="store_true")
@@ -783,11 +834,15 @@ def run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     if args.planned_python is not None and (args.apply or not args.planned_python.is_absolute()
                                             or not (args.install or args.print_expected)):
         parser.error("--planned-python needs an absolute path and --install or --print-expected without --apply")
+    if args.git_changes and not (args.install or args.print_expected):
+        parser.error(f"{GIT_FLAG} is for --install and --print-expected only")
     if args.install:
-        return install(args.install, root, args.replace, args.apply, planned_python=args.planned_python)
+        return install(args.install, root, args.replace, args.apply, planned_python=args.planned_python,
+                       git_changes=args.git_changes)
     if args.print_expected:
         # Bytes, so Windows does not turn the line endings into CRLF when the output is saved as the hook file.
-        sys.stdout.buffer.write((json.dumps(expected(args.print_expected, root, args.planned_python), indent=2) + "\n").encode("utf-8"))
+        wanted = expected(args.print_expected, root, args.planned_python, args.git_changes)
+        sys.stdout.buffer.write((json.dumps(wanted, indent=2) + "\n").encode("utf-8"))
         return 0
     rows = check(root, args.clients or ())
     width = max(len(r[1]) for r in rows)

@@ -7,6 +7,40 @@
       "__CLAUDE_ACCESS_ROOT__"
     ],
     "blockWritesOutsideWorkingDirectories": true,
-    "deny": []
+    "deny": [
+      "Edit(/.git/**)",
+      "Bash(git commit *)",
+      "Bash(git push *)",
+      "Bash(git reset *)",
+      "Bash(git add *)",
+      "PowerShell(git commit *)",
+      "PowerShell(git push *)",
+      "PowerShell(git reset *)",
+      "PowerShell(git add *)",
+      "Bash(git -C * commit *)",
+      "Bash(git -C * push *)",
+      "Bash(git -C * reset *)",
+      "Bash(git -C * add *)",
+      "PowerShell(git -C * commit *)",
+      "PowerShell(git -C * push *)",
+      "PowerShell(git -C * reset *)",
+      "PowerShell(git -C * add *)",
+      "Bash(gh pr create *)",
+      "Bash(gh pr edit *)",
+      "Bash(gh pr merge *)",
+      "Bash(gh pr close *)",
+      "Bash(gh pr reopen *)",
+      "Bash(gh pr ready *)",
+      "Bash(gh pr comment *)",
+      "Bash(gh pr review *)",
+      "PowerShell(gh pr create *)",
+      "PowerShell(gh pr edit *)",
+      "PowerShell(gh pr merge *)",
+      "PowerShell(gh pr close *)",
+      "PowerShell(gh pr reopen *)",
+      "PowerShell(gh pr ready *)",
+      "PowerShell(gh pr comment *)",
+      "PowerShell(gh pr review *)"
+    ]
   }
 }

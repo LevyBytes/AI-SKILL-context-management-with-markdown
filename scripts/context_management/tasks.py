@@ -46,7 +46,7 @@ BLOCK_KINDS = ("owner", "blocker", "dependency")
 ACTIVE_HOURS = 2
 CHECK_TIMEOUT = 600
 # The Git subcommands a check may run, each of which only reads. Any other subcommand is refused, since it could
-# change a repository, its configuration or another file.
+# change a repository, its configuration or another file. git_guard.py holds every agent's shell to the same list.
 READ_ONLY_GIT = frozenset({
     "annotate", "blame", "cat-file", "check-attr", "check-ignore", "check-ref-format", "cherry", "count-objects",
     "describe", "diff", "diff-files", "diff-index", "diff-tree", "for-each-ref", "grep", "log", "ls-files",
@@ -473,7 +473,7 @@ def git_change_reason(argv):
         elif rest[0] in GIT_GLOBAL_FLAGS or rest[0].startswith(GIT_GLOBAL_VALUES):
             rest = rest[1:]
         else:
-            return f"the option {rest[0]} before the subcommand is not one a check may use"
+            return f"the option {rest[0]} before the subcommand is not on the read-only list"
     if not rest:
         return "it names no subcommand"
     if rest[0] not in READ_ONLY_GIT:

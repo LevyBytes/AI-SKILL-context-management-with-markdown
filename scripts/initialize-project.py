@@ -634,7 +634,13 @@ def plan_claude(plan: Plan, manifest: dict[str, Any]) -> None:
     if contract.get("block_writes_outside") is not None:
         merge_value(data, ["permissions", "blockWritesOutsideWorkingDirectories"], contract["block_writes_outside"], added, conflicts)
     if contract.get("required_denials", []) is not None:
-        merge_list(data, ["permissions", "deny"], contract.get("required_denials", []), added, conflicts)
+        blocks = V.git_denials() if V.git_blocks(manifest) else []
+        denied: list[str] = []
+        merge_list(data, ["permissions", "deny"], [*contract.get("required_denials", []), *blocks], denied, conflicts)
+        lines = {f"permissions.deny += {item!r}" for item in blocks}
+        added += [line for line in denied if line not in lines]
+        if count := sum(line in lines for line in denied):   # one line for the plan, not one for each
+            added.append(f"permissions.deny += {count} Git and gh blocks")
     extra = V.settings_contract(contract.get("settings"), "providers.claude.settings", V.MANAGED_CLAUDE_SETTINGS) or {}
     for key, value in extra.items():
         merge_value(data, key.split("."), value, added, conflicts)
@@ -1178,6 +1184,7 @@ def check_manifest(manifest: Any, root: Path) -> dict[str, Any]:
     if not isinstance(manifest["context"].get("document_frontmatter", False), bool):
         raise SetupError("context.document_frontmatter must be a boolean")
     command_form(manifest["context"])
+    V.git_blocks(manifest)
     project = manifest["project"]
     if V.canonical(project.get("context_root", "")) != V.canonical(root):
         raise SetupError(f"--project-root {root} differs from project.context_root {project.get('context_root')}")
@@ -1239,6 +1246,21 @@ def with_name_prefix(manifest: Any, root: Path, prefix: str) -> tuple[Path, dict
     return new_root, None if updated == manifest else updated
 
 
+def git_note(manifest: dict[str, Any], clients: list[str] | None) -> str:
+    """What the plan says about agents and Git, so nobody has to find out from an empty list."""
+    if not V.git_blocks(manifest):
+        return ("Git blocks OFF, as the manifest's git_blocks says: agents can commit, push and open pull requests. Setup "
+                "removes no deny entry that Claude's settings already have")
+    text = ("Git blocks ON: agents may run only Git and gh commands that read. Claude's settings refuse the usual changes, "
+            "and the hooks, once installed, refuse every other one")
+    bare = [name for name in ("claude", "codex") if name in manifest["providers"] and clients is not None
+            and not any(client.startswith(name) for client in clients)]
+    if bare:
+        text += f". No hook was chosen for {' or '.join(bare)}, so " + (
+            "nothing refuses Codex's Git commands" if "codex" in bare else "only the deny entries hold there")
+    return text
+
+
 def build_plan(manifest_path: Path, root: Path, name_prefix: str | None = None, venv: Any = NOT_ASKED) -> Plan:
     """venv is the owner's answer at the terminal, saved in the manifest; NOT_ASKED when nobody was asked."""
     root = Path(os.path.abspath(root))
@@ -1262,6 +1284,7 @@ def build_plan(manifest_path: Path, root: Path, name_prefix: str | None = None, 
     if updated is not None and updated != data:
         plan.writes[manifest_path] = json_bytes(updated)
         plan.act("UPDATE", manifest_path, "; ".join(changes))
+    plan.actions.append(("NOTE", git_note(manifest, plan.hook_clients)))
     plan_folders(plan, manifest)
     plan_venv(plan, manifest)
     if not V.cli_only(manifest):
@@ -1377,6 +1400,7 @@ def closing_steps(report: V.Report, manifest_path: Path, clients=None) -> list[s
         launcher = False
         manifest = {}
     command = V.hook_command(manifest)
+    git_flag = "" if manifest.get("git_blocks", True) else f" {V.GIT_FLAG}"
     if clients is None:
         clients = [name for name in ("claude", "codex-cli", "codex-vscode")
                    if "hooks_" + name.split("-")[0] in statuses]
@@ -1388,7 +1412,7 @@ def closing_steps(report: V.Report, manifest_path: Path, clients=None) -> list[s
     missing = [harness for harness in ("claude", "codex") if harness in harnesses and statuses.get(f"hooks_{harness}") == "not-run"]
     if missing:
         steps.append("(owner approves, agent runs) install the hook files: " + "; ".join(
-            f"{command} --install {harness} --apply" for harness in missing))
+            f"{command} --install {harness}{git_flag} --apply" for harness in missing))
     if "codex" in harnesses and "codex_project_trust" in statuses and statuses["codex_project_trust"] != "passed":
         steps.append("(owner) trust the project in Codex, which ignores .codex/config.toml and .codex/hooks.json until then")
     if "codex" in harnesses:
@@ -1575,7 +1599,7 @@ EVERY_PROJECT_RULES = (
     "Do not make uninformed decisions.",
     "Before removing anything, find in the project records why it exists and keep its purpose served; with no record, ask the owner first.",
     "Read and write a project's context only inside that project; other projects stay read only unless the owner asks for edits.",
-    "Staging, commits, pushes and publication belong to the owner.",
+    "Run no Git command that changes anything, directly or through a script; read-only Git commands are fine. Staging, commits, pushes and publication belong to the owner. Opening a PR is a mutating git command.",
     "LLM settings, hooks, permissions, configuration and PATH changes require exact owner authorization.",
     "Start child processes hidden and browsers headless unless the owner asks for a window.",
     "Close every process you started once it is no longer needed.",
@@ -1917,6 +1941,30 @@ def run_self_test(work: Path) -> int:
         merged = json.loads(claude_path.read_text(encoding="utf-8"))
         kept = merged.get("model") == "fixture-model" and "Bash(fixture *)" in merged["permissions"]["deny"]
         expect("init_merge_preserves", status == PLACEHOLDERS_LEFT and kept, "Claude keys and denials the manifest does not name are kept in the merge")
+
+        # The Git blocks: on for a manifest that says nothing, said in the plan, and off only when the manifest says so.
+        outcomes = {}
+        for label, value in (("silent", None), ("off", False), ("wrong", "no")):
+            manifest, root = fixture_manifest(temporary / f"git-{label}", "setup-manifest.template.json")
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            shipped = data.pop("git_blocks")
+            if value is not None:
+                data["git_blocks"] = value
+            manifest.write_bytes(json_bytes(data))
+            lines: list[str] = []
+            status = initialize(manifest, root, apply=True, out=lines.append)
+            settings = root / ".claude" / "settings.json"
+            denied = json.loads(settings.read_text(encoding="utf-8"))["permissions"].get("deny", []) if settings.is_file() else None
+            outcomes[label] = (status, denied, next((line for line in lines if "Git blocks O" in line), ""),
+                               next((line for line in lines if "claude_git_denials" in line), "")[:7], shipped)
+        expect(
+            "init_git_blocks",
+            outcomes["silent"][:2] == (PLACEHOLDERS_LEFT, V.git_denials()) and "Git blocks ON" in outcomes["silent"][2]
+            and outcomes["silent"][3:] == ("PASSED ", True) and outcomes["off"][:2] == (PLACEHOLDERS_LEFT, [])
+            and "Git blocks OFF" in outcomes["off"][2] and outcomes["off"][3] == "SKIPPED" and outcomes["wrong"][:2] == (2, None),
+            f"setup installs the Git blocks unless the manifest turns them off, says which in its plan, and refuses "
+            f"another value ({[(name, value[0], len(value[1] or []), value[3]) for name, value in outcomes.items()]})",
+        )
 
         outcomes = []
         for label, relative in (("relative-python", "tools"), ("relative-python-other", "other")):

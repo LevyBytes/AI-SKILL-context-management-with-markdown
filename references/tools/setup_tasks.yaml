@@ -28,6 +28,15 @@ tools:
     tags: [implementation]
     lint: none
     usage: references/setup-tasks.md
+  - name: set_git_blocks
+    path: scripts/setup_tasks/set_git_blocks.py
+    purpose: "Keep a project's agents from running Git and gh commands that change something."
+    commands:
+      run: "python scripts/setup_tasks/set_git_blocks.py [--project-root <project-root>] [--apply] [--harness {claude|codex}]..."
+      self_test: "python scripts/setup_tasks/set_git_blocks.py --self-test --work <work>"
+    tags: [implementation]
+    lint: none
+    usage: references/setup-tasks.md
   - name: set_temp_folders
     path: scripts/setup_tasks/set_temp_folders.py
     purpose: "Give Claude Code and Codex temp folders of their own inside a project."
