@@ -664,13 +664,14 @@ def plan_codex(plan: Plan, manifest: dict[str, Any]) -> None:
     conflicts: list[str] = []
     sandbox = ["sandbox_workspace_write"]
     # A setup task gives None for each setting it leaves alone.
-    if contract.get("exclude_tmpdir_env_var") is not None:
-        merge_value(data, [*sandbox, "exclude_tmpdir_env_var"], contract["exclude_tmpdir_env_var"], added, conflicts)
+    for key in ("exclude_tmpdir_env_var", "exclude_slash_tmp"):
+        if contract.get(key) is not None:
+            merge_value(data, [*sandbox, key], contract[key], added, conflicts)
     if contract.get("access_roots", []) is not None:
         merge_list(data, [*sandbox, "writable_roots"], contract.get("access_roots", []), added, conflicts, V.canonical)
     if contract.get("network_access") is not None:
         merge_value(data, [*sandbox, "network_access"], contract["network_access"], added, conflicts)
-    for variable in ("TEMP", "TMP") if contract.get("temp_dir") is not None else ():
+    for variable in V.CODEX_TEMP_VARIABLES if contract.get("temp_dir") is not None else ():
         merge_value(data, ["shell_environment_policy", "set", variable], native_path(contract["temp_dir"]), added, conflicts, same_path_value)
     extra = V.settings_contract(contract.get("settings"), "providers.codex.settings", V.MANAGED_CODEX_SETTINGS) or {}
     for key, value in extra.items():
@@ -694,8 +695,8 @@ def plan_launcher(plan: Plan, manifest: dict[str, Any]) -> None:
         return
     path = V.project_path(plan.root, str(manifest["paths"].get("launcher") or ""))
     template = (ASSETS / "open-project-vscode.cmd.template").read_text(encoding="utf-8")
-    text = template.replace("__WORKSPACE_RELATIVE__", str(contract["workspace_relative"]).replace("/", "\\"))
-    text = text.replace("__CLAUDE_TEMP_RELATIVE__", str(contract["temp_relative"]).replace("/", "\\"))
+    text = template.replace("__WORKSPACE_RELATIVE__", V.launcher_relative(contract["workspace_relative"]))
+    text = text.replace("__CLAUDE_TEMP_RELATIVE__", V.launcher_relative(contract["temp_relative"]))
     try:
         text = text.replace("__CODE_EXE__", V.launcher_code_exe(contract))
     except ValueError as exc:
@@ -1501,9 +1502,6 @@ def fixture_manifest(
         "__PROJECT_NAME__": "Fixture_Project",
         "__CONTEXT_NAME__": "Fixture_Project",
         "__SOURCE_NAME__": "fixture-source",
-        "__WINDOW_TITLE__": "Fixture${separator}${appName}",
-        "__WORKSPACE_RELATIVE_TO_LAUNCHER__": ".vscode\\project.code-workspace",
-        "__CLAUDE_TEMP_RELATIVE_TO_LAUNCHER__": ".agent-temp\\claude",
         "__LAUNCHER_FILE__": "open_Fixture_vscode.cmd",
     }
     manifest = substitute(V.strict_json((ASSETS / template).read_bytes(), template), replacements)
@@ -1683,7 +1681,7 @@ def run_self_test(work: Path) -> int:
         claude_temp = json.loads(read_text(root / ".claude" / "settings.json") or "{}").get("env", {}).get("CLAUDE_CODE_TMPDIR", "")
         expect(
             "init_temp_native",
-            claude_temp == os.path.normpath(claude_temp) and claude_temp.endswith(os.path.join(".agent-temp", "claude")),
+            claude_temp == os.path.normpath(claude_temp) and claude_temp.endswith(os.path.join("work", "temp")),
             f"the template's temp folder, written with /, reaches Claude's settings in this system's own form ({claude_temp})",
         )
         expect("init_hub_apply", status == PLACEHOLDERS_LEFT and codes == {"context_placeholders"}, f"hub setup leaves only placeholders (exit {status}, failed {sorted(codes)})")
@@ -1707,7 +1705,8 @@ def run_self_test(work: Path) -> int:
             templates_enable
             and launcher_bytes.count(b'start "') == 1
             and b'start "" "%VSCODE_EXE%" --preserve-env "%WS%"\n' in launcher_bytes
-            and b'set "CLAUDE_CODE_TMPDIR=%~dp0.agent-temp\\claude"\n' in launcher_bytes
+            and b'set "CLAUDE_CODE_TMPDIR=%~dp0work\\temp"\n' in launcher_bytes
+            and b'set "WS=%~dp0_workspace\\project.code-workspace"\n' in launcher_bytes
             and b'set "VSCODE_EXE="\n' in launcher_bytes and b"exit /b 1\n" in launcher_bytes
             and b"call " not in launcher_bytes and b"\r" not in launcher_bytes,
             "both manifest templates enable the launcher, and setup renders it with the Claude temp folder, one "
@@ -2167,7 +2166,7 @@ def run_self_test(work: Path) -> int:
         manifest, root = fixture_manifest(base, "setup-manifest.template.json", terminal=True,
                                           venv={"path": str(made), "create": True})
         status = initialize(manifest, root, apply=True, out=quiet)
-        settings = json.loads(V.project_path(root, ".vscode/project.code-workspace").read_text(encoding="utf-8"))["settings"]
+        settings = json.loads(V.project_path(root, "_workspace/project.code-workspace").read_text(encoding="utf-8"))["settings"]
         again = build_plan(manifest, root)
         expect(
             "init_venv_created",
@@ -2186,7 +2185,7 @@ def run_self_test(work: Path) -> int:
         printed = []
         refused = initialize(manifest, root, apply=False, out=printed.append)
         conflicts = [line for line in printed if line.startswith("CONFLICT")]
-        workspace_file = V.project_path(root, ".vscode/project.code-workspace")
+        workspace_file = V.project_path(root, "_workspace/project.code-workspace")
         workspace = json.loads(workspace_file.read_text(encoding="utf-8"))
         workspace["settings"]["python.defaultInterpreterPath"] = V.venv_interpreter(str(other))
         workspace["settings"][V.WINDOWS_TERMINAL_ENV]["PROJECT_PYTHON_VENV"] = str(other)
@@ -2314,6 +2313,20 @@ def run_self_test(work: Path) -> int:
         before, saved_bytes = tree_hashes(prefixed), manifest.read_bytes()
         again = initialize(manifest, prefixed, apply=True, out=quiet, name_prefix="Kaizen_")
         repeat = again == PLACEHOLDERS_LEFT and tree_hashes(prefixed) == before and manifest.read_bytes() == saved_bytes
+        # A title or launcher that repeats the prefix is a warning that gives the name to use.
+        warned = []
+        for title, name in ((saved["workspace"]["window_title"], saved["paths"]["launcher"]),
+                            ("Kaizen_Fixture_Project${separator}${appName}", "open_Kaizen_Fixture_Project_vscode.cmd")):
+            other = copy.deepcopy(saved)
+            other["workspace"]["window_title"], other["paths"]["launcher"] = title, name
+            (base / "repeats-prefix.json").write_bytes(json_bytes(other))
+            warned.append([check.detail for check in V.validate_setup(base / "repeats-prefix.json", prefixed).checks
+                           if check.code == "project_prefix_shown"])
+        expect(
+            "init_prefix_not_shown",
+            warned[0] == [] and len(warned[1]) == 1 and "use 'Fixture_Project'" in warned[1][0],
+            f"a window title or launcher that repeats the project folder's prefix is a warning ({warned})",
+        )
         refusals = []
         manifest, root = fixture_manifest(temporary / "name-prefix-existing", "setup-manifest.template.json")
         root.mkdir(parents=True)
@@ -2402,7 +2415,7 @@ def run_self_test(work: Path) -> int:
         )
 
         # The workspace file's folder comes from paths.workspace: a workspace file in the project folder leaves no
-        # empty .vscode behind.
+        # empty _workspace behind.
         base = temporary / "workspace-in-root"
         manifest, root = fixture_manifest(base, "setup-manifest.template.json")
         data = json.loads(manifest.read_text(encoding="utf-8"))
@@ -2412,10 +2425,10 @@ def run_self_test(work: Path) -> int:
         codes = failed_codes(manifest, root)
         expect(
             "init_workspace_folder",
-            status == PLACEHOLDERS_LEFT and (root / "Fixture.code-workspace").is_file() and not (root / ".vscode").exists()
+            status == PLACEHOLDERS_LEFT and (root / "Fixture.code-workspace").is_file() and not (root / "_workspace").exists()
             and codes == {"context_placeholders"},
-            f"a workspace file in the project folder makes no .vscode folder (exit {status}, .vscode "
-            f"{(root / '.vscode').exists()}, failed {sorted(codes)})",
+            f"a workspace file in the project folder makes no _workspace folder (exit {status}, _workspace "
+            f"{(root / '_workspace').exists()}, failed {sorted(codes)})",
         )
 
         # A manifest that gives the brief's sections and each harness's first objective leaves no placeholder, so a

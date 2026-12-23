@@ -232,6 +232,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import codecs
+import contextlib
 import email.utils
 import hashlib
 import html.parser
@@ -239,6 +240,7 @@ import json
 import os
 import random
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -319,6 +321,11 @@ WORK_PAUSE = (25.0, 50.0)
 PAUSE_SLOW_DOWN, PAUSE_SPEED_UP, PAUSE_FACTOR_MAX, PAUSE_WALL_MARGIN = 2.0, 1.2, 8.0, 1.25
 PAUSE_RETEST_FIRST, PAUSE_RETEST_MAX, PAUSE_WAIT_MAX = 300.0, 1200.0, 3600.0
 PAUSE_FILE = ".study_fetch_last_save"  # in the store: when its last save ended and the pace now in force
+STORE_LOCK = ".study_fetch.lock"  # in the store: held by a save from its wait to its last file, one save at a time
+# In the store: each service's next free time, the owner's interval for it and its refusals, which every queue and every
+# run on the store shares, so that two of them never ask a service sooner than one would, or after it refused the other.
+SERVICES_FILE = ".study_services.json"
+STAGE = ".study-stage-"  # starts the name of a file or folder a save is still writing
 _refusals = [0, 0.0]  # refusals answered in this process, and the longest Retry-After among them, in seconds
 # Sites whose pages are never requested as a study's copy. ScienceDirect, where doi.org sends Elsevier's DOIs through
 # linkinghub.elsevier.com, sells access to most studies it holds and refuses scripted requests. ResearchGate holds many
@@ -904,12 +911,13 @@ _last_arxiv = [0.0]  # when the last request to any arXiv address ended
 _stopped = {}  # each service that refused a request, and why no later request goes to it in this process
 _on_refusal = [None]  # called with (service, HTTP code) at a refusal, so a caller such as the queue can keep it
 _arxiv_cache = {}  # prefetched API answers by arXiv ID, for this process
-_last_core = [0.0]
-_last_s2 = [0.0]
-_last_crossref = [0.0]
-_last_openalex = [0.0]
-_last_openaire = [0.0]
-_last_pubmed = [0.0]
+_store = [None, True]  # the store whose SERVICES_FILE this process keeps to, and whether its requests are paced by it
+_last_core = [0.0, "api.core.ac.uk"]  # when an API was last asked, and its name in SERVICES_FILE
+_last_s2 = [0.0, "api.semanticscholar.org"]
+_last_crossref = [0.0, "api.crossref.org"]
+_last_openalex = [0.0, "api.openalex.org"]
+_last_openaire = [0.0, "api.openaire.eu"]
+_last_pubmed = [0.0, "eutils.ncbi.nlm.nih.gov"]
 _keys = {"folder": None, "read": {}}
 _pace_lock, _arxiv_lock, _crossref_lock = threading.Lock(), threading.Lock(), threading.Lock()
 _core_cache, _s2_cache, _openaire_cache = {}, {}, {}  # prefetched answers by lowercase DOI, for this process
@@ -978,12 +986,116 @@ def stop_service(url: str, code: int) -> None:
 
 
 def check_service(url: str) -> None:
-    """Raise before a request to a service that refused an earlier one."""
-    why = _stopped.get(service_of(url))
+    """Raise before a request to a service that refused an earlier one, in this process or, by the store's record, in a
+    queue on the same store."""
+    service = service_of(url)
+    if service not in _stopped and _store[0] is not None:
+        why = refusal_of(_store[0], service)
+        if why:
+            _stopped[service] = why
+    why = _stopped.get(service)
     if why:
-        refusal = StudyError(why + "; wait hours before one new request.")
+        refusal = StudyError(why + ("." if why.endswith("allows it") else "; wait hours before one new request."))
         refusal.temporary = True
         raise refusal
+
+
+@contextlib.contextmanager
+def locked(path: Path, busy: str, wait: Optional[float] = None):
+    """Hold the operating system's lock on a file for a whole step. It ends with the process, so a stopped one never
+    leaves it held. Without wait, say busy once and wait for the holder to end; with it, raise busy after so many
+    seconds."""
+    if _is_link(path):
+        raise StudyError("The lock file must not be a link: {0}".format(path))
+    handle, told = os.open(os.fspath(path), os.O_RDWR | os.O_CREAT, 0o666), False
+    deadline = None if wait is None else time.monotonic() + wait
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise StudyError(busy)
+                if deadline is None and not told:
+                    print(busy, file=sys.stderr, flush=True)
+                    told = True
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(handle)  # closing the handle drops the lock
+
+
+@contextlib.contextmanager
+def services(root: Path):
+    """The store's SERVICES_FILE as {service: entry}, read and written back under a lock; see service_entry."""
+    root = Path(root)
+    check_store(root)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / SERVICES_FILE
+    with locked(root / (SERVICES_FILE + ".lock"), "{0} is held by another command.".format(path), 30.0):
+        try:
+            entries = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+            known = isinstance(entries, dict) and all(isinstance(entry, dict) for entry in entries.values())
+        except ValueError:
+            known = False
+        if not known:  # a refusal could be lost in it, so no request goes on without it
+            raise StudyError("{0} is not the record of services this script wrote; restore it, or remove it once no "
+                             "service it could name is stopped.".format(path))
+        before = json_text(entries)
+        yield entries
+        if json_text(entries) != before:
+            _write(path, json_text(entries).encode("utf-8"))
+
+
+def service_entry(entries: dict, name: str) -> dict:
+    """A service's entry: the owner's interval or None, the time its next request may start, and its refusals."""
+    return entries.setdefault(name, {"interval": None, "last": None, "next_at": 0.0, "refused": None, "refusals": []})
+
+
+def read_services(root: Path) -> dict:
+    """The store's services as they stand, without making anything."""
+    if not (Path(root) / SERVICES_FILE).is_file():
+        return {}
+    with services(root) as entries:
+        return entries
+
+
+def refusal_of(root: Path, name: str) -> str:
+    """Why no request goes to a service now, as the store records it, or ""."""
+    stop = (read_services(root).get(name) or {}).get("refused")
+    return "" if not stop else "{0} refused a request at {1} ({2}), so no request goes to it until the owner allows it".format(
+        name, stop["when"], stop["sign"])
+
+
+def take_turn(root: Path, name: str, shortest: float, longest: Optional[float] = None) -> float:
+    """Take a service's next free time in the store's record and return the seconds to wait for it. The turn after it
+    starts at random from shortest to longest seconds later. A clock set back never makes a wait longer than that."""
+    longest = shortest if longest is None else longest
+    with services(root) as entries:
+        entry, now = service_entry(entries, name), time.time()
+        start = max(now, min(entry["next_at"], now + longest))
+        entry["last"] = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(start))
+        entry["next_at"] = start + random.uniform(shortest, longest)
+        return start - now
+
+
+def turn_ended(root: Path, name: str, shortest: float, longest: Optional[float] = None) -> None:
+    """Count a service's interval from its answer, so that a slow one never shortens it."""
+    with services(root) as entries:
+        entry = service_entry(entries, name)
+        entry["next_at"] = max(entry["next_at"], time.time() + random.uniform(shortest, longest or shortest))
+
+
+def use_store(root: Optional[Path], paced: bool = True) -> None:
+    """Keep this process's requests to a store's record of its services, or, with None, to this process alone. A plan,
+    which writes nothing, is not paced by it but still sends nothing to a service that refused."""
+    _store[:] = [root, paced]
 
 
 def _request(url: str, label: str, accept: Optional[str] = None, limit: Optional[int] = None,
@@ -1033,7 +1145,13 @@ def retry_seconds(headers) -> Optional[float]:
 
 
 def _reserve(last: list, interval: float, sleep: Optional[Callable], clock: Optional[Callable]) -> None:
-    """Wait for this caller's turn: turns start at least interval seconds apart, however many threads ask."""
+    """Wait for this caller's turn: turns start at least interval seconds apart, however many threads ask, and however
+    many commands on the store that use_store names."""
+    if _store[0] is not None and _store[1] and len(last) > 1 and sleep is None and clock is None:
+        wait = take_turn(_store[0], last[1], interval)
+        if wait > 0:
+            time.sleep(wait)
+        return
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     with _pace_lock:
         now = clock()
@@ -1135,11 +1253,16 @@ def browser_get(url: str, label: str = "arXiv", accept: Optional[str] = None, **
 
 def arxiv_get(url: str, sleep: Optional[Callable] = None, clock: Optional[Callable] = None):
     """Send one request to arXiv's API and return browser_get's bytes. Requests go one at a time from any thread,
-    ARXIV_INTERVAL seconds after the previous one ends, as arXiv's API terms ask. A refusal, HTTP 403, 429 or 503, is
-    never retried: no later arXiv request is sent in this process, and each raises the reason instead."""
+    ARXIV_INTERVAL seconds after the previous one ends, as arXiv's API terms ask, also when another command on the store
+    sent it. A refusal, HTTP 403, 429 or 503, is never retried: no later arXiv request is sent in this process, and each
+    raises the reason instead."""
+    store = _store[0] if _store[1] and sleep is None and clock is None else None
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     with _arxiv_lock:
         check_service(url)
+        shared = take_turn(store, "export.arxiv.org", ARXIV_INTERVAL) if store is not None else 0.0
+        if shared > 0:
+            sleep(shared)
         now = clock()
         start = _last_arxiv[0] + ARXIV_INTERVAL if _last_arxiv[0] else now
         if start > now:
@@ -1152,6 +1275,8 @@ def arxiv_get(url: str, sleep: Optional[Callable] = None, clock: Optional[Callab
             raise
         finally:
             _last_arxiv[0] = clock()
+            if store is not None:
+                turn_ended(store, "export.arxiv.org", ARXIV_INTERVAL)
 
 
 def use_keys(folder: Optional[Path]) -> None:
@@ -1966,7 +2091,9 @@ def _is_link(path: Path) -> bool:
 
 
 def _plain_dirs(folder: Path) -> list:
-    return sorted(p for p in folder.iterdir() if p.is_dir() and not _is_link(p)) if folder.is_dir() else []
+    """The folders in a folder, without links and without one a save is still writing or left when it was stopped."""
+    return sorted(p for p in folder.iterdir() if p.is_dir() and not _is_link(p) and not p.name.startswith(STAGE)
+                  ) if folder.is_dir() else []
 
 
 def record_files(folder: Path) -> list:
@@ -2017,6 +2144,27 @@ def _require_plain(path: Path, label: str, root: Path) -> None:
         raise StudyError("{0} is not a directory: {1}".format(label, path))
     if path.exists() and path.resolve() != root.resolve() and root.resolve() not in path.resolve().parents:
         raise StudyError("{0} escapes the research store root: {1}".format(label, path))
+
+
+def check_store(root: Path) -> None:
+    """Stop before anything waits, asks or writes when a path cannot be the research store."""
+    if root.name.lower() in TREES.values():
+        raise StudyError("--out-dir is the research store, which holds studies/, opinions/ and documentation/, "
+                         "not {0}".format(root))
+    _require_plain(root, "research store root", root)
+
+
+def complete(folder: Path, digest: Optional[str] = None) -> bool:
+    """Whether a work's folder holds a whole save: one record, the document it names with the digest it lists, and the
+    summary. A save that was stopped lacks one of them. digest, when given, must be the document's."""
+    records = record_files(folder)
+    record = json.loads(records[0].read_text(encoding="utf-8")) if len(records) == 1 else {}
+    name = record.get("document") or ""
+    if not name or not (folder / name).is_file() or not (folder / "SUMMARY_{0}.md".format(record["id"])).is_file():
+        return False
+    held = sha256_bytes((folder / name).read_bytes())
+    listed = next((f.get("sha256") for f in record.get("files", []) if f["name"] == name), None)
+    return listed in (None, held) and digest in (None, held)
 
 
 def split_summary(text: str) -> str:
@@ -2235,7 +2383,7 @@ def render_summary(record: dict, fetched: str, body: str) -> str:
 
 
 def _write(path: Path, data: bytes) -> None:
-    fd, temp = tempfile.mkstemp(prefix=".study-stage-", suffix=".tmp", dir=os.fspath(path.parent))
+    fd, temp = tempfile.mkstemp(prefix=STAGE, suffix=".tmp", dir=os.fspath(path.parent))
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
@@ -2244,6 +2392,18 @@ def _write(path: Path, data: bytes) -> None:
         if os.path.lexists(temp):
             os.unlink(temp)
         raise
+
+
+def _rename(old: Path, new: Path) -> None:
+    """Rename a folder just written; on Windows a scanner that still reads a file in it delays the rename."""
+    for attempt in range(50):
+        try:
+            os.rename(os.fspath(old), os.fspath(new))
+            return
+        except PermissionError:
+            if attempt == 49:
+                raise
+            time.sleep(0.1)
 
 
 # --------------------------------------------------------------------------- command
@@ -2280,15 +2440,27 @@ def gather(identifier: dict) -> dict:
     return fetched
 
 
-def gather_web(identifier: dict, page_path: Optional[str], choice: Optional[str] = None) -> dict:
+def read_checked(source: Path, digest: Optional[str]) -> bytes:
+    """A file's bytes, which must still be the ones a caller compared and approved when it gives their SHA-256."""
+    data = source.read_bytes()
+    if digest is not None and sha256_bytes(data) != digest:
+        raise StudyError("{0} changed after it was checked; nothing was saved.".format(source))
+    return data
+
+
+def gather_web(identifier: dict, page_path: Optional[str], choice: Optional[str] = None,
+               page_from: Optional[dict] = None) -> dict:
     """Read a web article from its address or from a page saved earlier; nothing is written here. choice is
-    --page-address, as page_url takes it."""
+    --page-address, as page_url takes it. page_from says what is known about a saved page: "served", the address that
+    answered, "charset", which its headers declared, and "sha256", its digest when it was checked."""
     fetched = {"arxiv_xml": None, "arxiv": None, "openalex_raw": None, "openalex": None, "csl": None}
     if page_path is not None:
         source = Path(page_path)
         if not source.is_file() or _is_link(source):
             raise StudyError("--page is not a plain file: {0}".format(page_path))
-        data, served, charset = source.read_bytes(), identifier["value"], None
+        known = page_from or {}
+        data, served, charset = (read_checked(source, known.get("sha256")), known.get("served") or identifier["value"],
+                                 known.get("charset"))
         origin = "downloaded from {0}, copied from {1}".format(served, Path(os.path.abspath(source)).as_posix())
     else:
         data, served, charset = fetch_page(identifier["value"])
@@ -2509,7 +2681,26 @@ def mark_work_done(root: Path, refused: bool = False, retry_after: float = 0.0,
     factor = 1.0 if factor < 1.02 else factor
     record = {"ended": round(now, 3), "factor": round(factor, 4), "wall": wall, "retest_after": retest_after,
               "retest_at": None if retest_at is None else round(retest_at, 3), "not_before": round(not_before, 3)}
-    (root / PAUSE_FILE).write_text(json.dumps(record) + "\n", encoding="utf-8", newline="\n")
+    _write(root / PAUSE_FILE, (json.dumps(record) + "\n").encode("utf-8"))
+
+
+@contextlib.contextmanager
+def store_turn(root: Path, record: bool = True):
+    """One turn in a store: wait for a save another command has running there, then as pause_before_work says, and
+    record at the end when it ended and whether a service refused a request during it; record False keeps only a refusal.
+    A store that does not exist yet has no turns: save_study makes it, and only one save can."""
+    root = Path(root)
+    check_store(root)
+    busy = "another save in {0} is running; waiting for it to end".format(root)
+    with locked(root / STORE_LOCK, busy) if root.is_dir() else contextlib.nullcontext():
+        pause_before_work(root)
+        refusals, _refusals[1] = _refusals[0], 0.0
+        try:
+            yield
+        finally:
+            refused = _refusals[0] > refusals
+            if refused or record:
+                mark_work_done(root, refused=refused, retry_after=_refusals[1])
 
 
 def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files: tuple = (), want_document: bool = True,
@@ -2517,21 +2708,18 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
                page: Optional[str] = None, name: Optional[str] = None, links: tuple = (),
                title: Optional[str] = None, downloaded_from: Optional[str] = None,
                page_address: Optional[str] = None, confirmed: Optional[str] = None,
-               version: Optional[str] = None) -> dict:
-    """Save one work as _save_one does, starting a random pause after the previous save in the same store ended (see
-    pause_before_work) and recording when this one ends and whether a service refused a request during it, whether it
-    succeeds or fails; --plan neither waits nor records."""
+               version: Optional[str] = None, page_from: Optional[dict] = None) -> dict:
+    """Save one work as _save_one does, in a turn of its own in the store (see store_turn), starting a random pause after
+    the previous save there ended and recording when this one ends and whether a service refused a request during it,
+    whether it succeeds or fails; --plan neither waits nor records."""
     options = dict(field=field, add_files=add_files, want_document=want_document, plan=plan, today=today, kind=kind,
                    page=page, name=name, links=links, title=title, downloaded_from=downloaded_from,
-                   page_address=page_address, confirmed=confirmed, version=version)
+                   page_address=page_address, confirmed=confirmed, version=version, page_from=page_from)
     if plan:
         return _save_one(value, out_dir, **options)
-    pause_before_work(Path(out_dir))
-    refusals, _refusals[1] = _refusals[0], 0.0
-    try:
-        return _save_one(value, out_dir, **options)
-    finally:
-        mark_work_done(Path(out_dir), refused=_refusals[0] > refusals, retry_after=_refusals[1])
+    new_store = not Path(out_dir).exists()
+    with store_turn(Path(out_dir)):
+        return _save_one(value, out_dir, new_store=new_store, **options)
 
 
 def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files: tuple = (), want_document: bool = True,
@@ -2539,7 +2727,7 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
               page: Optional[str] = None, name: Optional[str] = None, links: tuple = (),
               title: Optional[str] = None, downloaded_from: Optional[str] = None,
               page_address: Optional[str] = None, confirmed: Optional[str] = None,
-              version: Optional[str] = None) -> dict:
+              version: Optional[str] = None, page_from: Optional[dict] = None, new_store: bool = False) -> dict:
     """Fetch one study, opinion or documentation page and save or update its folder; return what was written. links,
     (label, address) pairs, are tried for the study itself after the platforms find no copy. title, the work's title
     as published, replaces the source's and is recorded as given. downloaded_from, the web address the added files
@@ -2547,7 +2735,8 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
     "declared" or "served", settles which address names a web page (see page_url and find_page). An added file that
     becomes the study itself must match the record (see check_identity): another work's is refused, and a doubtful one
     is saved only with confirmed, who decided that it is the study and why. version names the version of that file, one
-    of study_identity.VERSIONS, when a person or an agent read it there."""
+    of study_identity.VERSIONS, when a person or an agent read it there. An added file is a path, (name, path) or (name,
+    path, its SHA-256 when it was checked); page_from says as much about page, as gather_web takes it."""
     given_name = name
     given_title = None if title is None else re.sub(r"\s+", " ", title).strip()
     if given_title is not None and not comparable_title(given_title):
@@ -2578,7 +2767,7 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
             raise StudyError("{0} says something about the file --add-file brings; give both.".format(flag))
     locals_read = []
     for item in add_files:
-        name, path = item if isinstance(item, tuple) else (None, item)
+        name, path, digest = (item + (None,))[:3] if isinstance(item, tuple) else (None, item, None)
         source = Path(path)
         if not source.is_file() or _is_link(source):
             raise StudyError("--add-file is not a plain file: {0}".format(path))
@@ -2586,12 +2775,13 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
         if not FILE_NAME_RE.match(name):
             raise StudyError("File name must be letters, digits, '.', '_' or '-', start with a letter or digit and be at "
                              "most 120 characters: {0!r}".format(name))
-        data = source.read_bytes()
+        data = read_checked(source, digest)
         reason = unfinished(source.name, data) or (not_work_page(data) if _is_html(name, data) else "")
         if reason:
             raise StudyError("--add-file {0} is {1}, not the work; nothing was saved.".format(path, reason))
         locals_read.append((name, data, Path(os.path.abspath(source)).as_posix()))
-    fetched = gather_web(identifier, page, page_address) if identifier["type"] == "web" else gather(identifier)
+    fetched = (gather_web(identifier, page, page_address, page_from) if identifier["type"] == "web"
+               else gather(identifier))
     web = fetched.get("web")
     ids = build_ids(identifier, fetched)
     existing, moves = find_page(root, fetched, ids, page_address) if web else (find_existing(root, ids), False)
@@ -2704,18 +2894,24 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
     record_name = folder_id + RECORD_SUFFIXES[new_kind]
     reserved = ({name for name, _, _ in writes} | {folder_id + suffix for suffix in RECORD_SUFFIXES.values()}
                 | {"SUMMARY_{0}.md".format(folder_id), REFERENCES_FILE})
-    copies, skipped = [], []
+    copies, skipped, given = [], [], {}  # given: the source of each file --add-file names, copied now or held already
     for name, data, source in locals_read:
         if name in reserved:
             raise StudyError("--add-file {0} would replace a record the script writes.".format(source))
         target = current_dir / name
-        if target.exists():
-            if target.read_bytes() == data:
-                skipped.append(name)
-                continue
+        if target.exists() and target.read_bytes() != data:
             raise StudyError("{0} already holds a different {1}; rename the file to add it.".format(study_dir, name))
+        # The study itself is held under the work's ID: the same bytes under another name are not kept twice.
+        twins = [name, folder_id + ".pdf", folder_id + ".html"]
+        twin = next((n for n in twins if (current_dir / n).is_file() and (current_dir / n).read_bytes() == data), None)
+        if twin:
+            given[twin] = source
+            if twin not in skipped:
+                skipped.append(twin)
+            continue
         if any(c[0] == name for c in copies):
             raise StudyError("Two --add-file paths share the name {0}.".format(name))
+        given[name] = source
         copies.append((name, data, ("downloaded from {0}, ".format(downloaded_from) if downloaded_from else "")
                        + "copied from " + source))
 
@@ -2738,16 +2934,19 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
             available[name] = lambda data=data: data
         stored, found_check = record.get("document"), {}
         held = stored if stored in available else held_document(available)
-        if held and held != stored:  # a file becomes the study itself in this run, so it must be the study
-            added = next((c for c in copies if c[0] == held), None)
+        # A file that becomes the study itself in this run must be the study, and so must the study when its file is
+        # given again with a version or a confirmation, which then replace the ones in its record.
+        if held and (held != stored or held in given and (version or confirmed)):
+            added, earlier = given.get(held), record.get("document_check") or {}
             entry = next((f for f in record.get("files", []) if f["name"] == held), {})
+            confirmed = confirmed or (earlier.get("confirmed") if held == stored else None)
             origin = downloaded_from if added and downloaded_from else source_address(entry.get("source") or "")
             verdict = check_identity(record, available[held](), origin or "", version if added else None)
             doubt = "; ".join(verdict["why"])
             if verdict["verdict"] == "mismatch" or verdict["verdict"] == "unsure" and not (added and confirmed):
                 if added:
                     raise StudyError("--add-file {0} {1}: {2}; nothing was saved.{3}".format(
-                        added[2].split("copied from ")[-1], "is another work, not {0!r}".format(record.get("title", ""))
+                        added, "is another work, not {0!r}".format(record.get("title", ""))
                         if verdict["verdict"] == "mismatch" else "may not be {0!r}".format(record.get("title", "")), doubt,
                         "" if verdict["verdict"] == "mismatch" else " Compare the two, and when the owner decides that "
                         "it is the study, give --confirmed with who decided and why."))
@@ -2817,13 +3016,16 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
             files[new] = dict(files.pop(old), name=new)
     for name, data, source in writes + copies:
         files[name] = {"name": name, "sha256": sha256_bytes(data), "source": source, "saved": today}
-    for name in skipped if downloaded_from else []:   # the same bytes, not copied again: the address is still recorded
+    for name in skipped if downloaded_from else [n for n in skipped if dict(renames).get(n, n) not in files]:
+        # The same bytes, not copied again: the address is still recorded, and so is a file a stopped save left unlisted.
         final = dict(renames).get(name, name)   # under the name the file ends with; its bytes are read where it is now
         held = files.get(final) or {"name": final, "sha256": sha256_bytes((current_dir / name).read_bytes()),
                                     "source": "", "saved": today}
         recorded = {part[len("downloaded from "):] for part in held["source"].split(", ")
                     if part.startswith("downloaded from ")}
-        if downloaded_from not in recorded:   # each address once; the earlier ones stay
+        if not downloaded_from:
+            files[final] = dict(held, source=held["source"] or "copied from " + given[name])
+        elif downloaded_from not in recorded:   # each address once; the earlier ones stay
             files[final] = dict(held, source="downloaded from {0}".format(downloaded_from)
                                + (", " + held["source"] if held["source"] else ""))
     kept = {n for n, _, _ in writes + copies} | {new for _, new in renames}
@@ -2841,10 +3043,13 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
     if plan:
         return result
 
-    if root.exists():
-        _require_plain(root, "research store root", root)
+    if new_store:
+        try:
+            root.mkdir(parents=True)
+        except FileExistsError:  # it had no lock to wait for, so the other save may still be writing
+            raise StudyError("Another command made the store {0} meanwhile; run this save again.".format(root))
     else:
-        root.mkdir(parents=True)
+        _require_plain(root, "research store root", root)
     tree_dir = root / TREES[new_kind]
     levels = [(tree_dir, "tree folder")]
     for part in study_dir.parent.relative_to(tree_dir).parts:
@@ -2864,8 +3069,17 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
                 break
             parent = parent.parent
     _require_plain(study_dir, "work folder", root)
-    if not study_dir.exists():
-        study_dir.mkdir()
+    if not study_dir.exists():  # a new work's folder appears whole, so a stop never leaves a part of one
+        stage = study_dir.with_name(STAGE + os.urandom(4).hex())
+        stage.mkdir()
+        try:
+            for name, data, _ in outputs:
+                (stage / name).write_bytes(data)
+            _rename(stage, study_dir)
+        except BaseException:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
+        return result
     for old, new in renames:
         if _is_link(study_dir / old) or os.path.lexists(study_dir / new):
             raise StudyError("Cannot rename {0} to {1} in {2}.".format(old, new, study_dir))
@@ -2919,9 +3133,11 @@ def save_linked(path: Path, out_dir: Path, plan: bool = False) -> list:
     arXiv again."""
     entries = read_links(path)
     idents = {value: parse_identifier(value) for value in entries}
-    prefetch([ident["value"] for ident in idents.values() if ident["type"] == "doi"])
-    prefetch_arxiv([ident["value"] for ident in idents.values() if ident["type"] == "arxiv"])
     root = Path(out_dir)
+    # The batch's own requests wait their turn too, and a refusal of one slows the saves that follow.
+    with contextlib.nullcontext() if plan else store_turn(root, record=False):
+        prefetch([ident["value"] for ident in idents.values() if ident["type"] == "doi"])
+        prefetch_arxiv([ident["value"] for ident in idents.values() if ident["type"] == "arxiv"])
     index = index_store(root) if root.is_dir() else {}
     stored = [v for v in entries if any(index.get(key) for key in id_keys({idents[v]["type"]: idents[v]["value"]}))]
     results = []
@@ -2936,6 +3152,13 @@ def save_linked(path: Path, out_dir: Path, plan: bool = False) -> list:
 
 
 def main(argv=None) -> int:
+    try:
+        return run_command(argv)
+    finally:
+        use_store(None)
+
+
+def run_command(argv: Optional[list]) -> int:
     urllib.request.install_opener(urllib.request.build_opener(UnrequestedRedirects))
     parser = argparse.ArgumentParser(description="Save one study, opinion or documentation page into the research store.")
     parser.add_argument("study", nargs="?",
@@ -3027,6 +3250,7 @@ def main(argv=None) -> int:
             return 2
         try:
             use_keys(project_keys(args.keys))
+            use_store(args.out_dir if args.out_dir.is_dir() and not _is_link(args.out_dir) else None, not args.plan)
             results = save_linked(args.links, args.out_dir, args.plan)
         except StudyError as err:
             print("error: {0}".format(err), file=sys.stderr)
@@ -3072,6 +3296,7 @@ def main(argv=None) -> int:
         return 2
     try:
         use_keys(project_keys(args.keys))
+        use_store(args.out_dir if args.out_dir.is_dir() and not _is_link(args.out_dir) else None, not args.plan)
         added = tuple(args.add_file) + tuple((name, path) for name, path in args.add_file_as)
         result = save_study(args.study, args.out_dir, args.field, added, not args.no_document, args.plan,
                             kind=args.kind, page=args.page, name=args.name, title=args.title,
@@ -3116,7 +3341,6 @@ def main(argv=None) -> int:
 
 def run_self_test(work: Path) -> int:
     """Run the self-test offline, with cases that must pass and cases that must be refused, in an approved folder."""
-    import shutil
     import types
     from unittest import mock
 
@@ -3224,7 +3448,9 @@ def run_self_test(work: Path) -> int:
                                     module.http_get(url, label))
         same = mock.patch.object(module, "check_identity", side_effect=lambda record, data, source="", version=None: {
             "verdict": "match", "version": version or "unknown", "why": []})
+        clock = time   # the real module, whose name the fake one takes
         with offline, browser, same, patch, mock.patch.object(module, "time") as fake_time:
+            fake_time.time.side_effect, fake_time.localtime.side_effect = clock.time, clock.localtime
             fake_time.monotonic.return_value = 100.0
             fake_time.strftime.return_value = "2026-11-26"
             return func()
@@ -3412,7 +3638,7 @@ def run_self_test(work: Path) -> int:
         net = lambda: network({"doi:10.3389/fpsyg.2017.01197": work_editorial, "W2741234567": work_editorial})
         first = run(net(), lambda: save_study("10.3389/fpsyg.2017.01197", root, kind="study"))
         summary = first["directory"] / "SUMMARY_10.3389_fpsyg.2017.01197.md"
-        summary.write_text(summary.read_text(encoding="utf-8") + "Body.\n", encoding="utf-8", newline="\n")
+        summary.write_bytes((summary.read_text(encoding="utf-8") + "Body.\n").encode("utf-8"))
         sticky = run(net(), lambda: save_study("10.3389/fpsyg.2017.01197", root))
         planned = run(net(), lambda: save_study("W2741234567", root, kind="opinion", plan=True))
         plan_kept = first["directory"].exists() and not (root / "opinions").exists()
@@ -3595,7 +3821,7 @@ def run_self_test(work: Path) -> int:
         record = json.loads(record_path.read_text(encoding="utf-8"))
         for entry in record["files"]:
             entry["source"] = "copied from D:/pages/color.html"  # as the script recorded such a page before
-        record_path.write_text(json_text(record), encoding="utf-8", newline="\n")
+        record_path.write_bytes((json_text(record)).encode("utf-8"))
         return (stops and raises(lambda: save_page(root, pages, "/color"), "nothing was saved")
                 and save_page(root, pages, "/start")["existing"])
 
@@ -3607,7 +3833,7 @@ def run_self_test(work: Path) -> int:
         first = save_page(root, pages, "/color", page_address="declared")   # as every earlier version stored it
         old = web_id("https://internal.example.test/color")
         summary = first["directory"] / "SUMMARY_{0}.md".format(old)
-        summary.write_text(summary.read_text(encoding="utf-8") + "Read in full.\n", encoding="utf-8", newline="\n")
+        summary.write_bytes((summary.read_text(encoding="utf-8") + "Read in full.\n").encode("utf-8"))
         kept = save_page(root, pages, "/color")
         other = save_page(root, pages, "/icons")
         planned = save_page(root, pages, "/color", page_address="served", plan=True)
@@ -4312,6 +4538,22 @@ def run_self_test(work: Path) -> int:
                 mock.patch.object(module, "_save_one", side_effect=fake_save):
             save_study("10.1509/jmr.13.0350", store)
             save_study("10.1509/jmr.13.0350", store, plan=True)
+            # A links file's own requests wait first, and a refusal of one of them counts, with its Retry-After.
+            links = temporary / "pause-links.json"
+            links.write_text('{"10.1509/jmr.13.0350": []}', encoding="utf-8")
+            batch, order[:] = list(order), []
+            seen, marks[:] = list(marks), []
+            with mock.patch.object(module, "prefetch", side_effect=lambda dois: order.append("prefetch") or Refused(
+                    "CORE is limiting this IP address (HTTP 429).", 429, 60.0)), \
+                    mock.patch.object(module, "prefetch_arxiv"):
+                save_linked(links, store)
+            batch_order, batch_marks = list(order), list(marks)
+            order[:], marks[:] = [], []
+            with mock.patch.object(module, "prefetch", side_effect=lambda dois: order.append("prefetch")), \
+                    mock.patch.object(module, "prefetch_arxiv"):
+                save_linked(links, store)
+            quiet_order = list(order)
+            order[:], marks[:] = batch, seen
         failing = []
         with mock.patch.object(module, "pause_before_work", return_value=0.0), \
                 mock.patch.object(module, "mark_work_done", side_effect=lambda root, refused=False, retry_after=0.0:
@@ -4325,7 +4567,165 @@ def run_self_test(work: Path) -> int:
                 and pace(passed_store)[1:4] == (None, 300.0, None)
                 and pace(failed_store) == (2.0, 1.0, 600.0, 3100.0, 2120.0)
                 and _pause_state(temporary / "pause-bad") == {} and not (tree / PAUSE_FILE).exists()
-                and order == ["pause", "save", "mark", "save"] and marks == [(True, 30.0)] and failing == [False])
+                and order == ["pause", "save", "mark", "save"] and marks == [(True, 30.0)] and failing == [False]
+                and batch_order == ["pause", "prefetch", "mark", "pause", "save", "mark"]
+                and batch_marks == [(True, 60.0), (True, 30.0)]
+                and quiet_order == ["pause", "prefetch", "pause", "save", "mark"])
+
+    @check("one_save_at_a_time", "a second save in the store waits for the first to end, and a store that is a link is "
+                                 "refused with nothing written through it")
+    def _():
+        import io
+        store, order = temporary / "turns", []
+        store.mkdir()
+
+        def slow(value, *args, **kwargs):
+            order.append("begin")
+            time.sleep(0.2)
+            order.append("end")
+            return {}
+        with mock.patch.object(module, "_save_one", side_effect=slow), \
+                mock.patch.object(sys, "stderr", new=io.StringIO()) as said:
+            savers = [threading.Thread(target=save_study, args=("10.1509/jmr.13.0350", store)) for _ in range(3)]
+            for saver in savers:
+                saver.start()
+            for saver in savers:
+                saver.join(20)
+            waited = said.getvalue()
+        target, linked = temporary / "turns-target", temporary / "turns-link"
+        target.mkdir()
+        try:
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(target), str(linked))
+            else:
+                os.symlink(str(target), str(linked), target_is_directory=True)
+        except (AttributeError, ImportError, NotImplementedError, OSError):
+            return None
+        with mock.patch.object(module, "mark_work_done", new=real_mark):
+            refused = raises(lambda: save_study("10.1509/jmr.13.0350", linked), "symlink or junction")
+        os.rmdir(linked) if os.name == "nt" else os.unlink(linked)
+        return (order == ["begin", "end"] * 3 and "another save in" in waited and refused and not list(target.iterdir()))
+
+    @check("stopped_save", "a stop while a new work is written leaves no folder, and one while a stored work is written "
+                           "leaves it incomplete until it is saved again, without keeping the same file twice")
+    def _():
+        root, local = temporary / "stopped", temporary / "stopped-files"
+        local.mkdir()
+        (local / "paper.pdf").write_bytes(b"%PDF-1.4 the study\n%%EOF")
+        net = lambda: network({"doi:10.1509/jmr.13.0350": work_doi})
+        save = lambda **more: run(net(), lambda: save_study("10.1509/jmr.13.0350", root, **more))
+        given = {"add_files": (str(local / "paper.pdf"),)}
+
+        def stop(*args):
+            raise KeyboardInterrupt
+        stops = []
+        for name, options in (("_rename", given), (None, dict(want_document=False)), ("_write", given)):
+            real_write, count = _write, []
+
+            def last(path, data):  # the summary is the last file a save writes
+                return stop() if path.name.startswith("SUMMARY_") else real_write(path, data)
+            try:
+                if name is None:
+                    save(**options)
+                else:
+                    with mock.patch.object(module, name, side_effect=stop if name == "_rename" else last):
+                        save(**options)
+            except KeyboardInterrupt:
+                stops.append(name)
+            stops.append(len(index_store(root)))
+        folder = root / "studies" / "business" / "marketing" / "valuable-virality"
+        (folder / "SUMMARY_10.1509_jmr.13.0350.md").unlink()   # as if the stop had come before a first summary
+        half = complete(folder)
+        save(**given)
+        left = folder.parent / (STAGE + "0")   # a killed process leaves its half-written folder, which is no work
+        shutil.copytree(folder, left)
+        digest = sha256_bytes(b"%PDF-1.4 the study\n%%EOF")
+        return (stops[0] == "_rename" and stops[1] == 0 and stops[2] > 0 and stops[3] == "_write" and not half
+                and complete(folder, digest) and not complete(folder, sha256_bytes(b"other"))
+                and sorted(p.name for p in folder.glob("*.pdf")) == ["10.1509_jmr.13.0350.pdf"]
+                and find_existing(root, {"doi": "10.1509/jmr.13.0350"}) == folder)
+
+    @check("given_again", "a version or a confirmation given with the study's own file again goes into its record; "
+                          "another work's file is still refused")
+    def _():
+        if not pdf_reader():
+            return None
+        local = temporary / "again-files"
+        local.mkdir()
+        for name, data in (("own.pdf", own_pdf), ("retitled.pdf", retitled_pdf), ("other.pdf", other_pdf)):
+            (local / name).write_bytes(data)
+
+        def save(store: str, name: str, **options):
+            patches = together(network({"doi:10.1509/jmr.13.0350": virality}), no_core(), web_network({}),
+                               mock.patch.object(module, "check_identity", new=real_identity))
+            return run(patches, lambda: save_study("10.1509/jmr.13.0350", temporary / store,
+                                                   add_files=(str(local / name),), **options))["record"]
+        save("again-version", "own.pdf")
+        versioned = save("again-version", "own.pdf", version="accepted manuscript")
+        save("again-confirmed", "retitled.pdf", want_document=False)
+        doubted = raises(lambda: save("again-confirmed", "retitled.pdf"), "may not be 'Valuable Virality'")
+        confirmed = save("again-confirmed", "retitled.pdf", confirmed="the owner: the working paper")
+        kept = save("again-confirmed", "retitled.pdf", version="preprint")
+        save("again-other", "other.pdf", want_document=False)
+        return (versioned["document_check"]["version"] == "accepted manuscript" and doubted
+                and confirmed["document_check"]["confirmed"] == "the owner: the working paper"
+                and kept["document_check"]["version"] == "preprint" and kept["document_check"]["confirmed"]
+                and len(kept["files"]) == 1
+                and raises(lambda: save("again-other", "other.pdf", confirmed="the owner"), "is another work"))
+
+    @check("approved_bytes", "a file or page that changed after it was checked is not saved, and a page keeps the address "
+                             "that answered, so it cannot replace a page from another one unasked")
+    def _():
+        root, local = temporary / "approved", temporary / "approved.pdf"
+        local.write_bytes(b"%PDF-1.4 approved\n%%EOF")
+        digest = sha256_bytes(local.read_bytes())
+        local.write_bytes(b"%PDF-1.4 changed\n%%EOF")
+        net = lambda: network({"doi:10.1509/jmr.13.0350": work_doi})
+        changed = raises(lambda: run(net(), lambda: save_study("10.1509/jmr.13.0350", root, add_files=(
+            ("downloaded.pdf", str(local), digest),))), "changed after it was checked")
+        pages = site_pages("https://design.example.test/all", "/color", "/icons")   # both pages declare one address
+        save_page(root, pages, "/color")
+        saved = temporary / "approved.html"
+        saved.write_bytes(pages["https://design.example.test/icons"])
+        came = {"served": "https://design.example.test/icons", "charset": "utf-8", "sha256": sha256_bytes(saved.read_bytes())}
+        give = lambda **more: run(web_network({}), lambda: save_study(
+            "https://design.example.test/color", root, page=str(saved), kind="documentation", field="computer_science/software",
+            page_from=came, **more))
+        other_page = raises(lambda: give(), "this one comes from https://design.example.test/icons")
+        came["sha256"] = "0" * 64
+        return changed and other_page and raises(lambda: give(), "changed after it was checked")
+
+    @check("shared_services", "requests from two commands on a store start an API's interval apart, a refusal one queue "
+                              "recorded stops the other's requests, a plan writes nothing, and a damaged record stops all")
+    def _():
+        store, waits = temporary / "services", []
+        store.mkdir()
+        with mock.patch.object(time, "sleep", side_effect=waits.append):
+            for _ in range(2):
+                use_store(store)
+                _last_openaire[0] = 0.0   # as in a new process
+                _reserve(_last_openaire, OPENAIRE_INTERVAL, None, None)
+            use_store(None)
+        with services(store) as entries:
+            entries["export.arxiv.org"] = {"next_at": time.time() + 9e6}
+        set_back = take_turn(store, "export.arxiv.org", ARXIV_INTERVAL)
+        with services(store) as entries:
+            service_entry(entries, "example.test")["refused"] = {"when": "2026-12-23T07:00:00", "sign": "captcha", "note": ""}
+        before = (store / SERVICES_FILE).read_bytes()
+        use_store(store, paced=False)
+        _stopped.clear()
+        _reserve(_last_openaire, OPENAIRE_INTERVAL, None, lambda: 100.0)
+        stopped = raises(lambda: check_service("https://www.example.test/a"), "until the owner allows it\\.$")
+        check_service("https://other.test/a")
+        unwritten = (store / SERVICES_FILE).read_bytes() == before
+        (store / SERVICES_FILE).write_text("[", encoding="utf-8")
+        _stopped.clear()
+        damaged = raises(lambda: check_service("https://www.example.test/a"), "is not the record of services")
+        use_store(None)
+        _stopped.clear()
+        return (len(waits) == 1 and OPENAIRE_INTERVAL - 5 < waits[0] <= OPENAIRE_INTERVAL and set_back <= ARXIV_INTERVAL
+                and stopped and unwritten and damaged)
 
     @check("s2_supplement", "Semantic Scholar's open access PDF is tried after OpenAlex's copies and before CORE")
     def _():
@@ -4797,7 +5197,7 @@ def run_self_test(work: Path) -> int:
     def _():
         project = temporary / "keys-project"
         (project / "support_scripts").mkdir(parents=True)
-        (project / "ROUTER-FIXTURE.md").write_text("# fixture router\n", encoding="utf-8", newline="\n")
+        (project / "ROUTER-FIXTURE.md").write_bytes(("# fixture router\n").encode("utf-8"))
         outside = temporary / "keys-outside" / "skill"
         outside.mkdir(parents=True)
         inside = {"ROUTER_NAMES": ("ROUTER-FIXTURE.md",), "__file__": str(project / "support_scripts" / "api_keys.py")}
@@ -4915,7 +5315,7 @@ def run_self_test(work: Path) -> int:
         net = lambda: network({"doi:10.1509/jmr.13.0350": work_doi})
         first = run(net(), lambda: save_study("10.1509/jmr.13.0350", root))
         path = first["directory"] / "SUMMARY_10.1509_jmr.13.0350.md"
-        path.write_text(path.read_text(encoding="utf-8") + "The study finds X.\n", encoding="utf-8", newline="\n")
+        path.write_bytes((path.read_text(encoding="utf-8") + "The study finds X.\n").encode("utf-8"))
         run(net(), lambda: save_study("10.1509/jmr.13.0350", root))
         text = path.read_text(encoding="utf-8")
         return (text.startswith("---\nsource: \"OpenAlex\"\nid: \"10.1509_jmr.13.0350\"")
@@ -4930,7 +5330,7 @@ def run_self_test(work: Path) -> int:
         pages = site_pages("", "/color", "/icons", "/start")
         saved = {path: save_page(root, pages, path) for path in ("/color", "/icons", "/start")}
         read = saved["/icons"]["directory"] / "SUMMARY_{0}.md".format(saved["/icons"]["id"])
-        read.write_text(read.read_text(encoding="utf-8") + "What it says.\n", encoding="utf-8", newline="\n")
+        read.write_bytes((read.read_text(encoding="utf-8") + "What it says.\n").encode("utf-8"))
         (saved["/start"]["directory"] / "SUMMARY_{0}.md".format(saved["/start"]["id"])).unlink()
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), mock.patch.object(

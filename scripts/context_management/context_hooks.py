@@ -611,26 +611,28 @@ class Hooks:
             paths.append(Path(os.path.normpath(path if path.is_absolute() else cwd / path)))
         return paths
 
+    def inside(self, path: Path):
+        """A path as seen from the project's root, also when a link outside the project leads into it, or None."""
+        for base, edited in ((self.root, path), (Path(os.path.realpath(self.root)), Path(os.path.realpath(path)))):
+            with contextlib.suppress(ValueError):
+                return edited.relative_to(base)
+        return None
+
     def label(self, path: Path):
-        try:
-            return path.relative_to(self.root).as_posix()
-        except ValueError:
-            return str(path)
+        relative = self.inside(path)
+        return str(path) if relative is None else relative.as_posix()
 
     def tracked(self, path: Path):
         """Whether an edit needs a task record: not under the project's work folder, and not in the research store
         that RESEARCH names, which every project shares and which holds copies of other people's work."""
         research = os.environ.get("RESEARCH", "").strip()
-        if research:
-            store, edited = (os.path.normcase(os.path.abspath(p)) for p in (research, path))
+        if research:   # links are followed: one in the store can lead into the project, and that edit is the project's
+            store, edited = (os.path.normcase(os.path.realpath(p)) for p in (research, path))
             with contextlib.suppress(ValueError):   # paths on different drives share no folder
                 if os.path.commonpath([store, edited]) == store:
                     return False
-        try:
-            parts = path.relative_to(self.root).parts
-        except ValueError:
-            return True
-        return not (parts and parts[0] in SKIP_DIRS)
+        parts = getattr(self.inside(path), "parts", None)
+        return parts is None or not (parts and parts[0] in SKIP_DIRS)
 
     def same(self, a: str, b: str):
         return os.path.normcase(a) == os.path.normcase(b)
@@ -1843,13 +1845,22 @@ def self_test(work: Path) -> int:
         hook("claude", "PostToolUse", "A", tool_name="Write",
              tool_input={"file_path": str(store / "studies" / "s" / "SUMMARY_x.md")})
         hook("claude", "PostToolUse", "A", tool_name="Write", tool_input={"file_path": str(beside / "n.md")})
+        store.mkdir(exist_ok=True)   # a link in the store that leads into the project: the edit is the project's
+        (root / "docs").mkdir(exist_ok=True)
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(root / "docs"), str(store / "linked"))
+        else:
+            (store / "linked").symlink_to(root / "docs", target_is_directory=True)
+        hook("claude", "PostToolUse", "A", tool_name="Write", tool_input={"file_path": str(store / "linked" / "b.md")})
     finally:
         if saved is None:
             os.environ.pop("RESEARCH", None)
         else:
             os.environ["RESEARCH"] = saved
     state = json.loads(task_list.state_file(root, "claude", "A").read_text(encoding="utf-8"))
-    expect("post_tool_records_tracked_only", [w["path"] for w in state["writes"]] == ["docs/a.md", str(beside / "n.md")],
+    expect("post_tool_records_tracked_only", [w["path"] for w in state["writes"]]
+           == ["docs/a.md", str(beside / "n.md"), "docs/b.md"],
            state["writes"])
     patch = "*** Begin Patch\n*** Update File: docs/a.md\n@@\n-a\n+b\n*** End Patch\n"
     out, _ = hook("codex", "PreToolUse", "B", tool_name="apply_patch", tool_input={"command": patch})

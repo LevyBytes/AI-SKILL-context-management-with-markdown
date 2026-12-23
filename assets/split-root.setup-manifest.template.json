@@ -8,7 +8,7 @@
     "auxiliary_roots": []
   },
   "paths": {
-    "workspace": ".vscode/project.code-workspace",
+    "workspace": "_workspace/project.code-workspace",
     "claude_settings": ".claude/settings.json",
     "codex_config": ".codex/config.toml",
     "launcher": "__LAUNCHER_FILE__"
@@ -22,7 +22,7 @@
       "__CONTEXT_NAME__",
       "__SOURCE_NAME__"
     ],
-    "window_title": "__WINDOW_TITLE__",
+    "window_title": "__PROJECT_IDENTITY__${separator}${dirty}${activeEditorShort}${separator}${appName}",
     "terminal_cwd": "${workspaceFolder:__CONTEXT_NAME__}",
     "terminal_cwd_resolved": "__CONTEXT_ROOT__",
     "file_eol": "\n",
@@ -42,7 +42,7 @@
         "__CONTEXT_ROOT__",
         "__SOURCE_ROOT__"
       ],
-      "temp_dir": "__CONTEXT_ROOT__/.agent-temp/claude",
+      "temp_dir": "__CONTEXT_ROOT__/work/temp",
       "block_writes_outside": true,
       "required_denials": [],
       "settings": {}
@@ -52,8 +52,9 @@
         "__CONTEXT_ROOT__",
         "__SOURCE_ROOT__"
       ],
-      "temp_dir": "__CONTEXT_ROOT__/.agent-temp/codex",
+      "temp_dir": "__CONTEXT_ROOT__/work/tmp",
       "exclude_tmpdir_env_var": true,
+      "exclude_slash_tmp": true,
       "network_access": null,
       "settings": {}
     }
@@ -62,8 +63,8 @@
   "required_folders": [
     ".claude",
     ".codex",
-    ".agent-temp/claude",
-    ".agent-temp/codex",
+    "work/temp",
+    "work/tmp",
     "context"
   ],
   "skill_links": [],
@@ -156,8 +157,8 @@
   },
   "launcher": {
     "enabled": true,
-    "workspace_relative": "__WORKSPACE_RELATIVE_TO_LAUNCHER__",
-    "temp_relative": "__CLAUDE_TEMP_RELATIVE_TO_LAUNCHER__",
+    "workspace_relative": "_workspace/project.code-workspace",
+    "temp_relative": "work/temp",
     "require_bomless": true,
     "line_endings": "lf",
     "resolve_code_from_code_cmd": true,

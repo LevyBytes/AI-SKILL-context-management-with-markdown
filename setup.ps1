@@ -117,6 +117,20 @@ function Get-Suggestion([string]$Name, [hashtable]$Chosen, [string]$Drive) {
     throw "unknown variable $Name"
 }
 
+function Get-ScopeAnswer([hashtable]$AnswerTable, [string[]]$Asked) {
+    # Where the other variables were set already, an older file names no scope: the account's own needs no UAC prompt.
+    if ($AnswerTable.ContainsKey('variable_scope')) { return ([string]$AnswerTable['variable_scope']).Trim().ToLower() }
+    if (($Asked -join ',') -eq 'RESEARCH') { return 'user' }
+    throw [SetupStop]::new('no answer for variable_scope')
+}
+
+function Get-FolderAnswer([string]$Name, [hashtable]$AnswerTable, [string]$Suggested) {
+    # An answers file from before RESEARCH was asked still works: it gets the usual folder, and the plan says so.
+    if ($AnswerTable.ContainsKey($Name)) { return Resolve-FolderAnswer $Name $AnswerTable[$Name] $Suggested }
+    if ($Name -eq 'RESEARCH') { return $Suggested }
+    throw [SetupStop]::new("no answer for $Name; run setup.cmd -Detect for the questions")
+}
+
 function Resolve-FolderAnswer([string]$Name, $Raw, [string]$Suggested) {
     $text = ([string]$Raw).Trim()
     if ($text -match '^(y|yes)$') { return $Suggested }
@@ -577,8 +591,7 @@ function Invoke-Setup {
             while ($true) {
                 $suggested = Get-Suggestion $question.id $chosen $drive
                 if ($Answers) {
-                    if (-not $answerTable.ContainsKey($question.id)) { throw [SetupStop]::new("no answer for $($question.id); run setup.cmd -Detect for the questions") }
-                    $chosen[$question.id] = Resolve-FolderAnswer $question.id $answerTable[$question.id] $suggested
+                    $chosen[$question.id] = Get-FolderAnswer $question.id $answerTable $suggested
                     break
                 }
                 $reply = Read-Answer $question.text "[Y = $suggested, n, or another folder]"
@@ -597,8 +610,7 @@ function Invoke-Setup {
     $scopeQuestion = $questions | Where-Object { $_.id -eq 'variable_scope' }
     if ($scopeQuestion) {
         if ($Answers) {
-            if (-not $answerTable.ContainsKey('variable_scope')) { throw [SetupStop]::new('no answer for variable_scope') }
-            $scope = ([string]$answerTable['variable_scope']).Trim().ToLower()
+            $scope = Get-ScopeAnswer $answerTable @($questions | Where-Object { $_.id -in $VariableNames } | ForEach-Object { $_.id })
         } else {
             $suggestedScope = $scope
             $scope = (Read-Answer $scopeQuestion.text "[system / user; Enter = $suggestedScope]").ToLower()
@@ -660,6 +672,7 @@ function Invoke-Setup {
     $plan = New-Object System.Collections.Generic.List[string]
     $toSet = @($VariableNames | Where-Object { $chosen[$_] -ne $state[$_].Value -or $state[$_].Conflict })
     if ($toSet.Count -gt 0) { $plan.Add("Set $(($VariableNames | ForEach-Object { "$_=$($chosen[$_])" }) -join ', ') for the $scope and make the folders") }
+    if ($Answers -and $toSet -contains 'RESEARCH' -and -not $answerTable.ContainsKey('RESEARCH')) { $plan.Add("RESEARCH is not in the answers file, so it is $($chosen['RESEARCH']), its usual folder; add it to the file for another one") }
     if ($pythonChoice -and $pythonChoice.Action -eq 'install') { $plan.Add("Install Python $PythonSeries into $($pythonChoice.Path) from python.org's package on nuget.org, with no installer and no PATH change") }
     $savedVenv = Join-Path $tools 'cm-setup\tools-venv.txt'
     if ($chosenVenv) { $plan.Add("Run the context tools with the venv $venv, saved in $savedVenv") }
@@ -847,6 +860,12 @@ function Invoke-SelfTest([string]$Folder) {
     }
     $asked = @(Get-BootstrapQuestions $state @{ DEVROOT = 'D:\dev' } 'D:' $true 'D:\tools\Python\Python314' | ForEach-Object { $_.id })
     Expect 'bootstrap_questions' (($asked -join ',') -eq 'DEVSKILLS,DEVTOOLS,RESEARCH,variable_scope,python') ($asked -join ',')
+    $older = @{ DEVROOT = 'E:\mine' }
+    Expect 'answers_before_research' ((Get-FolderAnswer 'DEVROOT' $older 'D:\dev') -eq 'E:\mine' -and
+        (Get-FolderAnswer 'RESEARCH' $older 'E:\mine\RESEARCH') -eq 'E:\mine\RESEARCH' -and
+        (Get-Stop { Get-FolderAnswer 'DEVTOOLS' $older 'D:\tools' }) -like 'no answer for DEVTOOLS*' -and
+        (Get-ScopeAnswer $older @('RESEARCH')) -eq 'user' -and (Get-ScopeAnswer @{ variable_scope = ' System ' } @('RESEARCH')) -eq 'system' -and
+        (Get-Stop { Get-ScopeAnswer $older @('DEVTOOLS', 'RESEARCH') }) -like 'no answer for variable_scope*')
     $settled = [ordered]@{}
     foreach ($name in $VariableNames) { $settled[$name] = [pscustomobject]@{ Machine = "D:\$name"; User = $null; Value = "D:\$name"; Conflict = $false } }
     $none = @(Get-BootstrapQuestions $settled @{} 'D:' $false 'D:\t')

@@ -35,9 +35,19 @@ I = load_initializer()
 V = I.V
 HARNESSES = ("claude", "codex")
 SETTINGS_FILES = {"claude": ".claude/settings.json", "codex": ".codex/config.toml"}
-DEFAULT_WORKSPACE = ".vscode/project.code-workspace"
+# The full setup's own defaults, read from its manifest template, so a task done alone cannot drift from it.
+TEMPLATE = V.strict_json((I.ASSETS / "setup-manifest.template.json").read_bytes(), "setup-manifest.template.json")
+DEFAULT_WORKSPACE = TEMPLATE["paths"]["workspace"]
+TEMP_FOLDERS = {name: TEMPLATE["providers"][name]["temp_dir"].removeprefix("__PROJECT_ROOT__/") for name in HARNESSES}
 INTERPRETER = re.compile(r"[/\\](?:Scripts[/\\]python\.exe|bin[/\\]python3?)$", re.IGNORECASE)
 CHANGES = ("CREATE", "UPDATE", "MKDIR", "LINK")
+
+
+def shown_name(root: Path, prefix: str) -> str:
+    """The project's name in the window title and the launcher: its folder's name without the owner's prefix."""
+    if not root.name.startswith(prefix):
+        raise I.SetupError(f"--name-prefix is {prefix!r}, but the project folder {root.name!r} does not start with it")
+    return V.shown_name(root.name, prefix)
 
 
 def workspace_file(root: Path, given: str | None, may_create: bool = False) -> str:
@@ -76,11 +86,14 @@ class Workspace:
         """The workspace's name for a folder, or None when the workspace does not list it."""
         return next((name for name, path in self.folders.items() if V.canonical(path) == V.canonical(folder)), None)
 
-    def terminal_cwd(self) -> str:
+    def terminal_cwd(self, adding: bool = False) -> str:
+        """Where the terminal opens: what the workspace says, else the project by its name in the workspace, which it has
+        when the task is adding it, else its absolute path."""
         current = self.settings.get("terminal.integrated.cwd")
         if isinstance(current, str) and current:
             return current
-        return f"${{workspaceFolder:{self.name_of(self.root) or self.root.name}}}"
+        name = self.name_of(self.root) or (self.root.name if adding else None)
+        return f"${{workspaceFolder:{name}}}" if name else str(self.root)
 
     def resolved(self, value: str) -> str:
         return V.canonical(V.expand_workspace_value(value, self.folders))
@@ -130,7 +143,7 @@ def chosen_harnesses(root: Path, given: list[str] | None) -> list[str]:
 def provider_contract(harness: str, **values: Any) -> dict[str, Any]:
     """The manifest that gives a harness's planner only these values; None leaves a setting alone."""
     contract = {"access_roots": None, "temp_dir": None, "block_writes_outside": None, "required_denials": None,
-                "exclude_tmpdir_env_var": None, "network_access": None, "settings": None, **values}
+                "exclude_tmpdir_env_var": None, "exclude_slash_tmp": None, "network_access": None, "settings": None, **values}
     key = "claude_settings" if harness == "claude" else "codex_config"
     return {"paths": {key: SETTINGS_FILES[harness]}, "providers": {harness: contract}}
 
@@ -182,13 +195,16 @@ def run(build: Callable[[], Any], apply: bool, out: Callable[[str], None] = prin
     return 0
 
 
-def parser(doc: str, workspace: bool = False) -> argparse.ArgumentParser:
+def parser(doc: str, workspace: bool = False, prefix: bool = False) -> argparse.ArgumentParser:
     """The options every task has; the task adds its own."""
     made = argparse.ArgumentParser(description=doc.splitlines()[0])
     made.add_argument("--project-root", type=Path, help="the project's folder")
     if workspace:
         made.add_argument("--workspace", help="the VS Code workspace file, relative to the project folder; by default "
                           "the only one in it or one level down")
+    if prefix:
+        made.add_argument("--name-prefix", default="", help="text the owner puts in front of every project folder's name, "
+                          "such as Kaizen_; it is left out of the name this task writes")
     made.add_argument("--apply", action="store_true", help="make the planned changes; without it, only print the plan")
     made.add_argument("--self-test", action="store_true", help="run the self-test on sample projects")
     made.add_argument("--work", type=Path, help="an approved folder for the self-test's sample files")

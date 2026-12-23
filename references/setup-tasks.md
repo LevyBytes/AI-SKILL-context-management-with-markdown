@@ -35,9 +35,11 @@ python scripts/setup_tasks/set_terminal.py --project-root <project folder> --ven
 2. Show the owner the plan. Settings, access and hook changes need the owner's approval.
 3. Run the same command with `--apply`. The script writes its files, then plans again and fails if a second run would still change anything.
 
+Give `set_workspace.py`, `make_launcher.py` and `add_context.py` the text the owner puts in front of every project folder's name, such as `--name-prefix Kaizen_`. They leave it out of the window title, the launcher's name and the headings of the brief and the routers.
+
 The scripts find the project's workspace file when it is the only one in the project folder or one level down. Name it with `--workspace` when there are several. `add_folder.py`, `set_temp_folders.py` and `set_git_blocks.py` change the settings of each agent whose settings file the project already has; name others with `--harness`.
 
-`set_git_blocks.py` writes only Claude Code's deny entries. The hook that refuses every other Git command that changes something, and the only block Codex has, comes with the project's hooks. When a project lacks that hook, or its copy is older than the blocks, the script prints an `OPEN` line with the command that adds it. [Git blocks](git-blocks.md) explains both layers.
+`set_git_blocks.py` writes only Claude Code's deny entries. The hook that refuses every other Git command that changes something, and the only block Codex has, comes with the project's hooks. When a project lacks that hook, its hook file reads no shell commands, or its copies are damaged or older than the blocks, the script prints an `OPEN` line with the command that fixes it. A `KEEP` line speaks for the files alone: the agent runs the hook only once the project and its hooks are trusted. [Git blocks](git-blocks.md) explains both layers.
 
 `add_context.py` writes the routers and checkpoints of Claude Code, Codex and Gemini, or only of the agents that `--harness` names. `--harness gemini` adds `GEMINI.md` to a project that has an `AGENTS.md`, which it imports and leaves as it is. `--separate` writes a full router for each agent instead, as [Shared or separate contexts](routers-and-rules.md#shared-or-separate-contexts) explains.
 

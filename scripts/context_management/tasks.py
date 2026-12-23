@@ -57,8 +57,10 @@ READ_ONLY_GIT = frozenset({
 GIT_GLOBAL_FLAGS = frozenset({"--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--glob-pathspecs",
                               "--noglob-pathspecs", "--icase-pathspecs", "--no-replace-objects", "--bare"})
 GIT_GLOBAL_VALUES = ("--git-dir=", "--work-tree=", "--namespace=")
-# Subcommand options that name a program for Git to run: grep's pager and ls-remote's upload-pack.
-GIT_RUNS_PROGRAM = ("-O", "--open-files-in-pager", "--upload-pack")
+# Subcommand options that make Git run another program: grep's pager, ls-remote's upload-pack under its two names, and
+# the diff drivers and text converters a repository's settings name. Git also takes some of them cut short.
+GIT_RUNS_PROGRAM = ("--open-files-in-pager", "--upload-pack", "--ext-diff", "--textconv")
+GREP_PAGER = re.compile(r"-[^-efmABC]*O")   # -O alone or in a group such as -nO; e, f, m, A, B and C end a group
 MARKER = "[context hooks]"
 LIST_FILE = "TASKS.json"
 ARCHIVE_FILE = "TASKS_archive.json"
@@ -483,7 +485,10 @@ def git_change_reason(argv):
             break
         if arg == "--output" or arg.startswith("--output="):
             return f"{arg} writes a file"
-        if arg.startswith(GIT_RUNS_PROGRAM) or (rest[0] == "ls-remote" and arg.startswith("-u")):
+        name = arg.split("=", 1)[0]
+        if (len(name) > 2 and name != "--text" and any(option.startswith(name) for option in GIT_RUNS_PROGRAM)
+                or rest[0] == "ls-remote" and (arg.startswith("-u") or name.startswith("--e") and "--exec".startswith(name))
+                or rest[0] == "grep" and GREP_PAGER.match(arg)):
             return f"{arg} makes Git run another program"
     return None
 

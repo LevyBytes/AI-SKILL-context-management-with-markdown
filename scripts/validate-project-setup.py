@@ -484,9 +484,13 @@ MANAGED_CLAUDE_SETTINGS = (
     "permissions.blockWritesOutsideWorkingDirectories",
     "permissions.deny",
 )
+# The variables that give Codex's commands their temp folder. Off Windows most tools read TMPDIR alone, and without it
+# they would use /tmp, which exclude_slash_tmp keeps them from writing to.
+CODEX_TEMP_VARIABLES = ("TEMP", "TMP") if os.name == "nt" else ("TEMP", "TMP", "TMPDIR")
 MANAGED_CODEX_SETTINGS = (
     "sandbox_workspace_write.writable_roots",
     "sandbox_workspace_write.exclude_tmpdir_env_var",
+    "sandbox_workspace_write.exclude_slash_tmp",
     "sandbox_workspace_write.network_access",
     "shell_environment_policy.set.TEMP",
     "shell_environment_policy.set.TMP",
@@ -782,7 +786,21 @@ def project_skill_links(manifest: dict[str, Any]) -> list[dict[str, str]]:
 
 # The hook file each harness reads. Setup never writes them: installing hooks needs the owner's approval.
 HOOK_FILES = {"claude": ".claude/settings.local.json", "codex": ".codex/hooks.json"}
-GIT_FLAG = "--allow-git-changes"   # what check_hooks.py writes in a hook file that turns the Git blocks off
+
+
+def load_hook_checker() -> Any:
+    """The skill's own check_hooks.py, never Python from the project being checked."""
+    source = Path(__file__).resolve().parent / "context_management" / "check_hooks.py"
+    spec = importlib.util.spec_from_file_location("setup_hooks", source)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"check_hooks.py is missing from {source.parent}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+HOOK_CHECKER = load_hook_checker()
+GIT_FLAG = HOOK_CHECKER.GIT_FLAG   # what check_hooks.py writes in a hook file that turns the Git blocks off
 CLAUDE_SETTINGS_TEMPLATE = Path(__file__).resolve().parent.parent / "assets" / "claude-settings.template.json"
 
 
@@ -799,20 +817,21 @@ def git_denials() -> list[str]:
     return json.loads(CLAUDE_SETTINGS_TEMPLATE.read_text(encoding="utf-8"))["permissions"]["deny"]
 
 
-def check_git_hook(report: Report, harness: str, relative: str, hooks: Any, manifest: dict[str, Any], root: Path) -> None:
+def check_git_hook(report: Report, harness: str, relative: str, data: Any, manifest: dict[str, Any], root: Path) -> None:
     """Whether an installed hook file does to Git commands what the manifest's git_blocks says."""
     code, blocked = f"git_blocks_{harness}", manifest.get("git_blocks", True) is not False
-    allowed = GIT_FLAG in json.dumps(hooks)
-    if allowed == blocked:
-        flag = "" if blocked else f" {GIT_FLAG}"
-        report.fail(code, f"git_blocks is {json.dumps(blocked)} for this project, but {relative} "
-                          f"{'lets agents change Git' if allowed else 'still refuses Git changes'}; once the owner approves, "
-                          f"run {hook_command(manifest)} --install {harness}{flag} --replace --apply")
+    state = HOOK_CHECKER.git_hook(harness, data)
+    # First the scripts: context_hooks.py loads git_guard.py whether the blocks are on or off.
+    if problem := HOOK_CHECKER.git_scripts_problem(root / "context" / "scripts"):
+        report.fail(code, f"{problem}, so the hook cannot do its work; copy the skill's scripts again with copy_tools.py")
+    elif blocked != (state == "on"):
+        flag, does = "" if blocked else f" {GIT_FLAG}", {
+            "on": "still refuses Git changes", "off": "lets agents change Git",
+            "none": "has no PreToolUse handler that reads the commands of every shell tool, so it refuses no Git command"}
+        report.fail(code, f"git_blocks is {json.dumps(blocked)} for this project, but {relative} {does[state]}; once the "
+                          f"owner approves, run {hook_command(manifest)} --install {harness}{flag} --replace --apply")
     elif not blocked:
         report.skip(code, f"git_blocks is false in the manifest, so {harness} can commit, push and open pull requests")
-    elif not (root / "context" / "scripts" / "git_guard.py").is_file():
-        report.fail(code, "context/scripts/git_guard.py is missing, so the hook refuses no Git command; copy the skill's "
-                          "scripts again with copy_tools.py")
     else:
         report.pass_(code, f"{relative} refuses Git and gh commands that change something")
 
@@ -869,7 +888,7 @@ def check_hook_setup(report: Report, manifest: dict[str, Any], root: Path, clien
         hooks = data.get("hooks") if isinstance(data, dict) else None
         if "context_hooks.py" in json.dumps(hooks or {}):
             report.pass_(code, f"{relative} runs context_hooks.py; check_hooks.py compares each handler and whether they fire")
-            check_git_hook(report, harness, relative, hooks, manifest, root)
+            check_git_hook(report, harness, relative, data, manifest, root)
         else:
             report.not_run(code, f"{relative} holds no hook that runs context_hooks.py; {install}")
     if "codex" not in providers:
@@ -911,6 +930,12 @@ LAUNCHER_FINDERS = (
     'set "VSCODE_EXE=%ProgramFiles%\\Microsoft VS Code\\Code.exe"',
 )
 LAUNCHER_CODE_EXE = re.compile(r"(?:[A-Za-z]:\\|%[A-Za-z_][A-Za-z0-9_]*%\\)[^\"%\r\n]*\\Code\.exe", re.IGNORECASE)
+
+
+def launcher_relative(value: Any) -> str:
+    """A path beside the launcher as a CMD file writes it: with backslashes, and a % of its own doubled, since CMD would
+    otherwise read %NAME% in a folder's name as a variable."""
+    return str(value).replace("/", "\\").replace("%", "%%")
 
 
 def launcher_code_exe(contract: dict[str, Any]) -> str:
@@ -1061,7 +1086,8 @@ def router_imports(context: dict[str, Any]) -> dict[str, str]:
     if not imports:
         return {}
     targets = require_mapping(context.get("router_targets"), "context.router_targets")
-    repeating = (context.get("router_parity") or {}).get("routers") or []
+    parity = require_mapping(context.get("router_parity") or {}, "context.router_parity")
+    repeating = require_list(parity.get("routers") or [], "context.router_parity.routers")
     for router, source in imports.items():
         if not isinstance(source, str) or router not in targets or source not in targets:
             raise ValueError(f"context.router_imports: {router} and the router it imports, {source}, must both be in context.router_targets")
@@ -1122,6 +1148,11 @@ def cli_only(manifest: dict[str, Any]) -> bool:
     return True
 
 
+def shown_name(folder: str, prefix: str) -> str:
+    """A project's name as its window title, launcher and documents show it: the folder's name without the owner's prefix."""
+    return folder.removeprefix(prefix) or folder
+
+
 def machine_problems():
     """Inspect configuration without executing a recorded interpreter."""
     problems = []
@@ -1157,12 +1188,7 @@ def combined_checks(report, root, clients):
     if "manifest_json" in report.failed_codes or not root.is_dir():
         report.not_run("live_hooks", "repair the manifest and project root first")
         return
-    # Load the skill's trusted checker, never Python from the candidate project.
-    source = Path(__file__).resolve().parent / "context_management" / "check_hooks.py"
-    spec = importlib.util.spec_from_file_location("setup_hooks", source)
-    checker = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(checker)
-    for status, name, detail, fix in checker.check(root, clients):
+    for status, name, detail, fix in HOOK_CHECKER.check(root, clients):
         code = "live_" + re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
         report.add({"PASS": "passed", "FAIL": "failed", "WARN": "not-run"}[status], code,
                    detail + (f". Next: {fix}" if fix else ""))
@@ -1265,6 +1291,12 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
     else:
         report.pass_("project_name_prefix", f"the project folder {folder_name!r} starts with project.name_prefix "
                      f"{name_prefix!r}" if name_prefix else "the project folder has no name prefix")
+    shown = {"workspace.window_title": workspace_contract.get("window_title"), "paths.launcher": paths.get("launcher")}
+    repeated = [name for name, value in shown.items() if name_prefix and isinstance(value, str)
+                and value.startswith((name_prefix, f"open_{name_prefix}"))]
+    if repeated:
+        report.warn("project_prefix_shown", f"{' and '.join(repeated)} repeat the prefix {name_prefix!r}, which belongs to the "
+                    f"project folder only; use {shown_name(folder_name, name_prefix)!r}")
     compare(
         report,
         "manifest_root_order",
@@ -1562,6 +1594,11 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
                 exclude_tmpdir_expected,
                 "Codex's exclude_tmpdir_env_var matches the manifest",
             )
+            if "exclude_slash_tmp" in codex_contract:   # a manifest from before the key says nothing about /tmp
+                if not isinstance(codex_contract["exclude_slash_tmp"], bool):
+                    raise ValueError("Codex manifest exclude_slash_tmp must be a boolean")
+                compare(report, "codex_exclude_slash_tmp", sandbox.get("exclude_slash_tmp"), codex_contract["exclude_slash_tmp"],
+                        "Codex's exclude_slash_tmp matches the manifest")
             configured_temp = shell_set.get("TEMP")
             configured_tmp = shell_set.get("TMP")
             manifest_temp = codex_contract.get("temp_dir")
@@ -1577,6 +1614,9 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
             expected_temp = canonical(manifest_temp)
             compare(report, "codex_temp", canonical(configured_temp), expected_temp, "Codex TEMP matches the manifest")
             compare(report, "codex_tmp", canonical(configured_tmp), expected_temp, "Codex TMP matches the manifest")
+            if "TMPDIR" in CODEX_TEMP_VARIABLES and codex_contract.get("exclude_slash_tmp") is True:
+                compare(report, "codex_tmpdir", canonical(str(shell_set.get("TMPDIR") or root)), expected_temp,
+                        "Codex TMPDIR matches the manifest, since its commands cannot write to /tmp")
             network_expected = codex_contract.get("network_access")
             if network_expected is None:
                 report.skip("codex_network", "manifest leaves Codex network access as a project decision")
@@ -1896,8 +1936,7 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
                 report.fail("launcher_lf", "launcher must use LF line endings without carriage returns")
             else:
                 report.pass_("launcher_lf", "launcher uses LF without carriage returns")
-            relative_workspace = str(workspace_relative_value).replace("/", "\\")
-            relative_temp = str(temp_relative_value).replace("/", "\\")
+            relative_workspace, relative_temp = launcher_relative(workspace_relative_value), launcher_relative(temp_relative_value)
             launcher_lines = [line.strip() for line in launcher_raw.splitlines() if line.strip()]
             executable_lines = [
                 line
@@ -2302,15 +2341,17 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
     )
     quoted_roots = ", ".join(json.dumps(str(item)) for item in codex_roots)
     exclude_tmpdir = "false" if mutation == "codex-tmpdir-inheritance" else "true"
+    exclude_slash = "" if mutation == "codex-slash-tmp" else "exclude_slash_tmp = true\n"
     codex_text = (
         ("" if mutation == "codex-setting-missing" else 'personality = "pragmatic"\n\n')
         + "[sandbox_workspace_write]\n"
-        f"exclude_tmpdir_env_var = {exclude_tmpdir}\n"
+        f"exclude_tmpdir_env_var = {exclude_tmpdir}\n{exclude_slash}"
         "network_access = true\n"
         f"writable_roots = [{quoted_roots}]\n\n"
         "[shell_environment_policy.set]\n"
         f"TEMP = {json.dumps(str(codex_temp))}\n"
         f"TMP = {json.dumps(str(codex_temp))}\n"
+        f"TMPDIR = {json.dumps(str(codex_temp))}\n"
     )
     (project / ".codex" / "config.toml").write_text(codex_text, encoding="utf-8", newline="\n")
 
@@ -2539,6 +2580,7 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
                 "access_roots": [str(path) for path in dict.fromkeys(codex_roots)],
                 "temp_dir": str(codex_temp),
                 "exclude_tmpdir_env_var": True,
+                "exclude_slash_tmp": True,
                 "network_access": True,
                 "settings": {"personality": "pragmatic"},
             },
@@ -2786,7 +2828,7 @@ def run_self_test(work: Path) -> int:
     # a hook file the harness cannot read.
     saved = os.environ.get("CODEX_HOME")
     hook_root, codex_folder = temporary / "hook-rows", temporary / "hook-rows-codex"
-    handler = b'{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python context/scripts/context_hooks.py"}]}]}}'
+    handler = b'{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "python context/scripts/context_hooks.py"}]}]}}'
 
     def hook_rows(**manifest: Any) -> dict[str, str]:
         report = Report()
@@ -2803,17 +2845,27 @@ def run_self_test(work: Path) -> int:
         (codex_folder / "config.toml").write_bytes(f"[projects.'{hook_root}']\ntrust_level = \"trusted\"\n".encode("utf-8"))
         unguarded = hook_rows()
         (hook_root / "context" / "scripts").mkdir(parents=True)
-        (hook_root / "context" / "scripts" / "git_guard.py").write_bytes(b"")
+        project_scripts = hook_root / "context" / "scripts"
+        for name in HOOK_CHECKER.GIT_PARTS:
+            shutil.copyfile(Path(__file__).resolve().parent / "context_management" / name, project_scripts / name)
         after = hook_rows()
         rows = {"unguarded": unguarded, "off, still refusing": hook_rows(git_blocks=False)}
+        (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(b"PreToolUse", b"Stop"))
+        rows.update({"on, but only Stop": hook_rows(), "off, only Stop": hook_rows(git_blocks=False)})
+        (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(b"python context", b"python 'x " + GIT_FLAG.encode() + b"/context"))
+        rows["on, flag in a path"] = hook_rows()
         (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(b"context_hooks.py", b"context_hooks.py " + GIT_FLAG.encode()))
         rows.update({"on, but allowed": hook_rows(), "off": hook_rows(git_blocks=False)})
+        (project_scripts / "git_guard.py").write_bytes(b"")
+        rows["off, broken guard"] = hook_rows(git_blocks=False)
+        shutil.copyfile(Path(__file__).resolve().parent / "context_management" / "git_guard.py", project_scripts / "git_guard.py")
         (hook_root / ".codex" / "hooks.json").unlink()
         rows["no hooks"] = hook_rows(context={"hook_clients": []})
         (hook_root / ".codex" / "hooks.json").write_bytes(handler)
         said = {name: value.get("git_blocks_codex") for name, value in rows.items()}
         (summary.pass_ if said == {"unguarded": "failed", "off, still refusing": "failed", "no hooks": "warning",
-                                   "on, but allowed": "failed", "off": "skipped"} else summary.fail)(
+                                   "on, but only Stop": "failed", "off, only Stop": "skipped", "on, flag in a path": "passed",
+                                   "on, but allowed": "failed", "off": "skipped", "off, broken guard": "failed"} else summary.fail)(
             "git_block_rows", f"the hook file and the manifest must agree on whether agents may change Git ({said})")
         from unittest.mock import patch
         original_read = Path.read_bytes
@@ -2938,6 +2990,7 @@ def run_self_test(work: Path) -> int:
         ("router-malformed-link", "router-malformed-link", "router_targets"),
         ("router-nested-fence-length", "router-nested-fence-length", "router_targets"),
         ("codex-tmpdir-inheritance", "codex-tmpdir-inheritance", "codex_exclude_tmpdir_env"),
+        ("codex-slash-tmp", "codex-slash-tmp", "codex_exclude_slash_tmp"),
         ("missing-provider-matrix", "missing-provider-matrix", "manifest_provider_contracts"),
         ("valid-claude-subfolder-root", "valid-claude-subfolder-root", None),
         ("valid-codex-subfolder-root", "valid-codex-subfolder-root", None),

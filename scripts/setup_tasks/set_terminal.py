@@ -65,6 +65,17 @@ def self_test(folder: Path, expect: P.Expect) -> None:
            and "VsDevShell" not in settings[V.WINDOWS_PROFILES]["Project PowerShell"]["args"][-1],
            "without --venv the workspace's interpreter names the venv; --plain leaves the developer shell out")
 
+    root = P.sample_project(folder / "unlisted")
+    source = root.parent / "Source"
+    source.mkdir()
+    path = root / P.DEFAULT_WORKSPACE
+    path.write_bytes(P.I.json_bytes({**P.read_json(path), "folders": [{"name": "Source", "path": str(source)}]}))
+    status, _ = P.attempt(build, root, parse_args(["--no-venv"]))
+    settings = P.read_json(path)["settings"]
+    expect("project_not_listed", status == 0 and settings["terminal.integrated.cwd"] == str(root)
+           and settings[V.WINDOWS_TERMINAL_ENV]["PROJECT_TERMINAL_ROOT"] == str(root),
+           "a workspace that does not list the project gets its absolute path, not the name of a folder it lacks")
+
     root = P.sample_project(folder / "none")
     before = P.files(root)
     refused, _ = P.attempt(build, root, parse_args([]))

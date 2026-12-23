@@ -5,7 +5,7 @@ tools:
     path: scripts/setup_tasks/add_context.py
     purpose: "Add a project's missing context documents: its routers, brief, checkpoints and records, with the scripts they use."
     commands:
-      run: "python scripts/setup_tasks/add_context.py [--project-root <project-root>] [--workspace <workspace>] [--apply] [--harness {claude|codex|gemini}]... [--separate]"
+      run: "python scripts/setup_tasks/add_context.py [--project-root <project-root>] [--workspace <workspace>] [--name-prefix <name-prefix>] [--apply] [--harness {claude|codex|gemini}]... [--separate]"
       self_test: "python scripts/setup_tasks/add_context.py --self-test --work <work>"
     tags: [implementation]
     lint: none
@@ -23,7 +23,7 @@ tools:
     path: scripts/setup_tasks/make_launcher.py
     purpose: "Write the Windows launcher that opens a project's workspace with the project's own Claude temp folder."
     commands:
-      run: "python scripts/setup_tasks/make_launcher.py [--project-root <project-root>] [--workspace <workspace>] [--apply] [--temp-folder <temp-folder>] [--code-exe <code-exe>]"
+      run: "python scripts/setup_tasks/make_launcher.py [--project-root <project-root>] [--workspace <workspace>] [--name-prefix <name-prefix>] [--apply] [--temp-folder <temp-folder>] [--code-exe <code-exe>]"
       self_test: "python scripts/setup_tasks/make_launcher.py --self-test --work <work>"
     tags: [implementation]
     lint: none
@@ -68,7 +68,7 @@ tools:
     path: scripts/setup_tasks/set_workspace.py
     purpose: "Create a project's VS Code workspace file, or add its missing title, terminal folder and LF setting."
     commands:
-      run: "python scripts/setup_tasks/set_workspace.py [--project-root <project-root>] [--workspace <workspace>] [--apply]"
+      run: "python scripts/setup_tasks/set_workspace.py [--project-root <project-root>] [--workspace <workspace>] [--name-prefix <name-prefix>] [--apply]"
       self_test: "python scripts/setup_tasks/set_workspace.py --self-test --work <work>"
     tags: [implementation]
     lint: none

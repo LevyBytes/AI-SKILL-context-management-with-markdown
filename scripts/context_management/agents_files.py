@@ -39,7 +39,7 @@ TOOL_MAP = {
     "project": True,
 }
 ROUTERS = ("CLAUDE.md", "AGENTS.md", "GEMINI.md")
-IMPORT = re.compile(r"^@(?:\./)?((?:AGENTS|CLAUDE)\.md)\s*$")   # the line with which GEMINI.md takes in another router
+IMPORT = re.compile(r"(?<!\S)@(?:\./)?((?:AGENTS|CLAUDE|GEMINI)\.md)(?!\S)")   # takes another router into this one
 SECTION = "## Repository Rules"
 AFTER = "## When Documentation and Code Disagree"   # the section the Repository Rules section follows when present
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
@@ -235,6 +235,11 @@ class Router:
         return text
 
 
+def imported(text):
+    """The routers a text takes in, read as Gemini CLI reads it: an @ word anywhere on a line, outside backtick code."""
+    return IMPORT.findall(re.sub(r"(`+)[\s\S]*?\1", lambda code: "`" * len(code.group()), text))
+
+
 def copy_hash(lines):
     """The SHA-256 of an expanded block's text between its markers."""
     return sha256("\n".join(lines).encode("utf-8"))
@@ -246,6 +251,10 @@ def block(name, stored, source, route, today):
     text = data.decode("utf-8")
     if MARKER in text:
         raise Refusal("source_has_marker", f"{stored} itself holds an agents-file marker", "expand another file")
+    if names := imported(text):   # in the copy, the line would take in this project's own router
+        raise Refusal("source_imports_router", f"{stored} imports {names[0]} from its own folder, and a copy of that line "
+                      f"would import this project's {names[0]}", f"route the {names[0]} beside {stored} and expand that, or "
+                      "keep this entry collapsed")
     lines = text.splitlines()
     while lines and not lines[0].strip():
         lines.pop(0)
@@ -263,9 +272,8 @@ def block(name, stored, source, route, today):
 def imported_router(root: Path):
     """The router GEMINI.md imports, or None when it stands alone or does not exist."""
     path = root / "GEMINI.md"
-    lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
-    names = [IMPORT.match(line).group(1) for line, code in zip(lines, fenced(lines)) if not code and IMPORT.match(line)]
-    return next((name for name in names if (root / name).is_file()), None)
+    names = imported(path.read_text(encoding="utf-8")) if path.is_file() else []
+    return next((name for name in names if name != "GEMINI.md" and (root / name).is_file()), None)
 
 
 def routers(root: Path, wanted=None):
@@ -808,6 +816,20 @@ def self_test(work: Path) -> int:
     expect("importing_router_left_alone", added.get("routers") == ["CLAUDE.md", "AGENTS.md"]
            and (shared / "GEMINI.md").read_text(encoding="utf-8") == importing and named.get("error") == "router_imports",
            [added, named])
+    # An indented import, or one inside a line, is an import too; one shown as code is not.
+    found = {}
+    for case, line in (("indented", "  @./AGENTS.md"), ("inline", "Read @AGENTS.md first."), ("fenced", "```\n@./AGENTS.md\n```"),
+                       ("code", "Write `@./AGENTS.md` there.")):
+        (shared / "GEMINI.md").write_text(f"# Gemini\n\n{line}\n", encoding="utf-8", newline="\n")
+        found[case] = imported_router(shared)
+    expect("import_forms", found == {"indented": "AGENTS.md", "inline": "AGENTS.md", "fenced": None, "code": None}, found)
+    # A file that itself imports a router cannot be copied into one: the line would take in this project's router.
+    (work / "repos" / "beta" / "GEMINI.md").write_text("# Beta\n\n@./AGENTS.md\n", encoding="utf-8", newline="\n")
+    routed = answer(shared, {"action": "add", "name": "gem", "source": str(work / "repos" / "beta" / "GEMINI.md"),
+                             "trigger": "Open when beta."})
+    refused = answer(shared, {"action": "expand", "name": "gem"})
+    expect("importing_source_refused", routed.get("ok") and refused.get("error") == "source_imports_router"
+           and "agents-file begin" not in (shared / "CLAUDE.md").read_text(encoding="utf-8"), [routed, refused])
     # With a context of its own, one agent's router can hold an entry the others do not have.
     own = work / "own"
     own.mkdir()

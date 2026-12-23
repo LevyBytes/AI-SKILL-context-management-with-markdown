@@ -789,7 +789,7 @@ def run_self_test(work: Path) -> int:
         project = temporary / label / "project"
         (project / "support_scripts").mkdir(parents=True)
         (project / "work").mkdir()
-        (project / "ROUTER-FIXTURE.md").write_text("# fixture router\n", encoding="utf-8", newline="\n")
+        (project / "ROUTER-FIXTURE.md").write_bytes(("# fixture router\n").encode("utf-8"))
         outside = temporary / label / "skills" / "context-skill"
         outside.mkdir(parents=True)
         return project, outside

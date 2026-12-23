@@ -1,9 +1,11 @@
 [sandbox_workspace_write]
 exclude_tmpdir_env_var = true
+exclude_slash_tmp = true
 writable_roots = ['__CODEX_WRITABLE_ROOT__']
 
 [shell_environment_policy.set]
 TEMP = '__CODEX_TEMP_DIRECTORY__'
 TMP = '__CODEX_TEMP_DIRECTORY__'
+# On Linux also TMPDIR = '__CODEX_TEMP_DIRECTORY__', since most tools read only that one and /tmp is not writable.
 
 # Add settings for network, compaction, personality, model or more tool roots only after recording the project's explicit decision.

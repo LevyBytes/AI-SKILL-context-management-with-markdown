@@ -22,7 +22,8 @@ TOOL_MAP = {
 
 def build(root: Path, args: argparse.Namespace) -> Any:
     space = P.Workspace(root, P.workspace_file(root, args.workspace, may_create=True))
-    values = {"window_title": f"{root.name}${{separator}}${{appName}}", "terminal_cwd": space.terminal_cwd(),
+    title = P.TEMPLATE["workspace"]["window_title"].replace("__PROJECT_IDENTITY__", P.shown_name(root, args.name_prefix))
+    values = {"window_title": title, "terminal_cwd": space.terminal_cwd(adding=True),
               "file_eol": "\n"}
     keys = {"window_title": "window.title", "terminal_cwd": "terminal.integrated.cwd", "file_eol": "files.eol"}
     # A value the workspace already has is the owner's choice; this task only fills in what is missing.
@@ -41,8 +42,17 @@ def self_test(folder: Path, expect: P.Expect) -> None:
     data = P.read_json(root / P.DEFAULT_WORKSPACE)
     expect("workspace_created", data == {
         "folders": [{"name": "New", "path": ".."}],
-        "settings": {"window.title": "New${separator}${appName}", "terminal.integrated.cwd": "${workspaceFolder:New}",
-                     "files.eol": "\n"}}, "a new workspace lists the project and sets the title, terminal folder and LF")
+        "settings": {"window.title": "New${separator}${dirty}${activeEditorShort}${separator}${appName}",
+                     "terminal.integrated.cwd": "${workspaceFolder:New}", "files.eol": "\n"}},
+           "a new workspace lists the project and sets the title, terminal folder and LF")
+    root = folder / "prefix" / "Mine_New"
+    root.mkdir(parents=True)
+    status, _ = P.attempt(build, root, parse_args(["--name-prefix", "Mine_"]))
+    data = P.read_json(root / P.DEFAULT_WORKSPACE)
+    wrong, _ = P.attempt(build, root, parse_args(["--name-prefix", "Other_"]))
+    expect("prefix_left_out", status == 0 and data["settings"]["window.title"].startswith("New${separator}")
+           and data["folders"][0]["name"] == "Mine_New" and wrong == 2,
+           "the title leaves the owner's prefix out, the folder keeps it, and a prefix the folder lacks is refused")
     root = P.sample_project(folder / "existing", {"window.title": "Mine"})
     status, _ = P.attempt(build, root, parse_args([]))
     settings = P.read_json(root / P.DEFAULT_WORKSPACE)["settings"]
@@ -56,7 +66,7 @@ def self_test(folder: Path, expect: P.Expect) -> None:
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
-    return P.parser(__doc__, workspace=True).parse_args(argv)
+    return P.parser(__doc__, workspace=True, prefix=True).parse_args(argv)
 
 
 if __name__ == "__main__":

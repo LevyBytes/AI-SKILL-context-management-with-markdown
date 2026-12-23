@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -27,17 +28,19 @@ def hook_state(root: Path, harness: str) -> tuple[str, str]:
     path = root / P.V.HOOK_FILES[harness]
     copy = f'python scripts/copy_tools.py --project-root "{root}" --apply'
     install = f'python "{scripts / "check_hooks.py"}" --project-root "{root}" --install {harness}'
-    hooks = json.dumps(P.V.strict_json(path.read_bytes(), path.name).get("hooks")) if path.is_file() else ""
-    if "context_hooks.py" not in hooks:
-        needs = "" if (scripts / "git_guard.py").is_file() else f"{copy}, then "
-        return "OPEN", f"{harness}: no hook refuses Git commands. Once the owner approves, run {needs}{install} --apply"
-    if P.V.GIT_FLAG in hooks:
-        return "OPEN", (f"{harness}: its hook file lets agents change Git, with {P.V.GIT_FLAG}. Once the owner approves, run "
-                        f"{install} --replace --apply")
-    if not (scripts / "git_guard.py").is_file():
-        return "OPEN", (f"{harness}: its hook runs scripts from before the Git blocks, so it refuses none. Once the owner "
-                        f"approves, run {copy}")
-    return "KEEP", f"{harness}: its hook refuses every Git and gh command that changes something"
+    data = P.V.strict_json(path.read_bytes(), path.name) if path.is_file() else {}
+    state, problem = P.V.HOOK_CHECKER.git_hook(harness, data), P.V.HOOK_CHECKER.git_scripts_problem(scripts)
+    if state == "on" and problem:
+        return "OPEN", f"{harness}: {problem}, so its hook refuses no Git command. Once the owner approves, run {copy}"
+    if state == "on":   # the file alone does not show that the agent runs it
+        trusted = "the project and its hooks are trusted" if harness == "codex" else "the project's folder is trusted"
+        return "KEEP", (f"{harness}: its hook file refuses every Git and gh command that changes something. It works once "
+                        f"{trusted}, which check_hooks.py checks")
+    ours = "context_hooks.py" in json.dumps(data)   # replaced; anyone else's hooks are left for the owner to compare
+    what = f"its hook file lets agents change Git, with {P.V.GIT_FLAG}" if state == "off" else (
+        "its hook file has no PreToolUse handler that reads every shell command" if ours else "no hook refuses Git commands")
+    return "OPEN", (f"{harness}: {what}. Once the owner approves, run {f'{copy}, then ' if problem else ''}{install}"
+                    f"{' --replace' if ours else ''} --apply")
 
 
 def build(root: Path, args: argparse.Namespace) -> Any:
@@ -66,19 +69,30 @@ def self_test(folder: Path, expect: P.Expect) -> None:
         return next((line for line in P.attempt(build, root, parse_args(["--harness", harness]), apply=False)[1]
                      if f"{harness}: " in line), "")
     scripts, hooks = root / "context" / "scripts", root / P.V.HOOK_FILES["codex"]
+
+    def hook_file(event: str, flag: str = "") -> bytes:
+        handler = {"type": "command", "command": f"python context_hooks.py {flag}".strip()}
+        return P.I.json_bytes({"hooks": {event: [{"hooks": [handler]}]}})
     steps = [said(root, "codex")]
     hooks.parent.mkdir()
-    hooks.write_bytes(P.I.json_bytes({"hooks": {"Stop": ["python context_hooks.py"]}}))
+    hooks.write_bytes(hook_file("PreToolUse"))
     steps.append(said(root, "codex"))
     scripts.mkdir(parents=True)
     (scripts / "git_guard.py").write_bytes(b"")
     steps.append(said(root, "codex"))
-    hooks.write_bytes(P.I.json_bytes({"hooks": {"Stop": [f"python context_hooks.py {P.V.GIT_FLAG}"]}}))
+    for name in P.V.HOOK_CHECKER.GIT_PARTS:
+        shutil.copyfile(P.SCRIPTS / "context_management" / name, scripts / name)
     steps.append(said(root, "codex"))
-    expect("hook_states", [line.split()[0] for line in steps] == ["OPEN", "OPEN", "KEEP", "OPEN"]
+    hooks.write_bytes(hook_file("PreToolUse", P.V.GIT_FLAG))
+    steps.append(said(root, "codex"))
+    hooks.write_bytes(hook_file("Stop"))
+    steps.append(said(root, "codex"))
+    expect("hook_states", [line.split()[0] for line in steps] == ["OPEN", "OPEN", "OPEN", "KEEP", "OPEN", "OPEN"]
            and "copy_tools.py" in steps[0] and "--install codex" in steps[0] and "copy_tools.py" in steps[1]
-           and "--install" not in steps[1] and "--replace" in steps[3],
-           "a hook that is missing, older than the blocks or told to allow Git is said, with the command that fixes it")
+           and "--install" not in steps[1] and "copy_tools.py" in steps[2] and "are trusted" in steps[3]
+           and all("--replace" in step and "copy_tools.py" not in step for step in steps[4:]),
+           "a hook that is missing, runs broken or older scripts, allows Git or reads no shell command is said, with the "
+           "command that fixes it")
     root = P.sample_project(folder / "refused")
     none, _ = P.attempt(build, root, parse_args([]))
     settings = root / P.SETTINGS_FILES["claude"]

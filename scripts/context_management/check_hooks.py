@@ -32,6 +32,7 @@ for a project whose owner wants that; the check accepts such a file and says tha
 Apart from those two files, the script reads files only: it starts no process, writes nothing and runs no Git.
 """
 import argparse
+import ast
 import contextlib
 import io
 import json
@@ -61,6 +62,9 @@ CLAUDE_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse"
                  "PostCompact", "SessionEnd")
 EVERY_TURN = ("SessionStart", "UserPromptSubmit", "Stop")
 GIT_FLAG = "--allow-git-changes"   # in the PreToolUse handler of a project that turned the Git blocks off
+SHELL_TOOLS = {"claude": {"Bash", "Monitor", "PowerShell"}, "codex": {"Bash"}}   # the tools that run shell commands
+# What each script of a project must define for the hook to refuse Git changes.
+GIT_PARTS = {"context_hooks.py": "git_block", "git_guard.py": "refusal", "tasks.py": "git_change_reason"}
 
 
 def interpreter() -> Path:
@@ -191,19 +195,70 @@ def mentions_script(value) -> bool:
     return "context_hooks.py" in json.dumps(value)
 
 
-def git_changes_allowed(data) -> bool:
-    """Whether an installed hook file turns the Git blocks off."""
-    return GIT_FLAG in json.dumps(data.get("hooks") if isinstance(data, dict) else None)
+def command_words(handler) -> list:
+    """The words of each command line a handler gives, such as a Codex handler's command and commandWindows."""
+    if not isinstance(handler, dict):
+        return []
+    if isinstance(handler.get("args"), list):
+        return [[str(word) for word in (handler.get("command"), *handler["args"])]]
+    lines = []
+    for text in (handler.get("command"), handler.get("commandWindows")):
+        if isinstance(text, str):
+            try:
+                words = shlex.split(text, posix=False)   # a Windows path keeps its backslashes
+            except ValueError:
+                words = text.split()
+            lines.append([word.strip("\"'") for word in words])
+    return lines
+
+
+def git_hook(harness: str, data) -> str:
+    """What a hook file does when an agent sends a Git command that changes something: "on" when a PreToolUse handler
+    refuses it in every shell tool, "off" when one lets it through by GIT_FLAG, and "none" when no handler looks."""
+    hooks = data.get("hooks") if isinstance(data, dict) and data.get("disableAllHooks") is not True else None
+    groups = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
+    refused, allowed = set(), set()
+    for group in groups if isinstance(groups, list) else []:
+        matcher, handlers = (group.get("matcher"), group.get("hooks")) if isinstance(group, dict) else (None, None)
+        try:
+            tools = {tool for tool in SHELL_TOOLS[harness] if matcher in (None, "", "*") or re.fullmatch(matcher, tool)}
+        except (re.error, TypeError):
+            continue
+        for handler in handlers if isinstance(handlers, list) else []:
+            lines = [words for words in command_words(handler)
+                     if any(re.split(r"[/\\]", word)[-1] == "context_hooks.py" for word in words)]
+            if lines:
+                (allowed if any(GIT_FLAG in words for words in lines) else refused).update(tools)
+    return "on" if refused == SHELL_TOOLS[harness] else "off" if allowed and not refused else "none"
+
+
+def git_scripts_problem(scripts: Path):
+    """What keeps a project's scripts from refusing Git changes, or None. They are parsed and not run, since a check
+    never runs Python from the project it checks."""
+    for name, needed in GIT_PARTS.items():
+        try:
+            tree = ast.parse((scripts / name).read_bytes())
+        except FileNotFoundError:
+            return f"context/scripts/{name} is missing"
+        except (OSError, SyntaxError, ValueError) as error:
+            return f"context/scripts/{name} cannot be read as Python ({type(error).__name__})"
+        if not any(isinstance(node, ast.FunctionDef) and node.name == needed for node in ast.walk(tree)):
+            return f"context/scripts/{name} is damaged or from before the Git blocks: it has no {needed}()"
+    return None
 
 
 def git_row(harness: str, root: Path, data):
     """The row that says whether the installed hooks refuse Git and gh commands that change something."""
-    name = f"{harness} git blocks"
-    if git_changes_allowed(data):
-        return "PASS", name, f"OFF, by {GIT_FLAG} in the hook file: agents can commit, push and open pull requests", ""
-    if not (root / "context" / "scripts" / "git_guard.py").is_file():
-        return "FAIL", name, "context/scripts/git_guard.py is missing, so no Git command is refused", (
+    name, state = f"{harness} git blocks", git_hook(harness, data)
+    # First the scripts: context_hooks.py loads git_guard.py whether the blocks are on or off.
+    if problem := git_scripts_problem(root / "context" / "scripts"):
+        return "FAIL", name, f"{problem}, so the hook cannot do its work", (
             "copy the skill's scripts again with copy_tools.py")
+    if state == "off":
+        return "PASS", name, f"OFF, by {GIT_FLAG} in the hook file: agents can commit, push and open pull requests", ""
+    if state == "none":
+        return "FAIL", name, "no PreToolUse handler reads the commands of every shell tool, so no Git command is refused", (
+            f"install the hooks again with --install {harness} --replace --apply")
     return "PASS", name, "on: Git and gh commands that change something are refused", ""
 
 
@@ -339,7 +394,7 @@ def check_claude(root, local, row):
     if error:
         row("FAIL", "claude hooks file", f"{local}: {error}", "write it from --print-expected claude")
     else:
-        diff = differences(data.get("hooks"), expected("claude", root, None, git_changes_allowed(data))["hooks"])
+        diff = differences(data.get("hooks"), expected("claude", root, None, git_hook("claude", data) == "off")["hooks"])
         row("FAIL" if diff else "PASS", "claude hooks match", "; ".join(diff[:4]) or "every event and handler",
             "rewrite the hooks object from --print-expected claude" if diff else "")
         if mentions_script(data.get("hooks")):
@@ -369,7 +424,7 @@ def check_codex(root, hooks_file, row):
     if error:
         row("FAIL", "codex hooks file", f"{hooks_file}: {error}", "write it from --print-expected codex")
     else:
-        diff = differences(data, expected("codex", root, None, git_changes_allowed(data)), "hooks.json")
+        diff = differences(data, expected("codex", root, None, git_hook("codex", data) == "off"), "hooks.json")
         row("FAIL" if diff else "PASS", "codex hooks match", "; ".join(diff[:4]) or "every event and handler",
             "rewrite it from --print-expected codex" if diff else "")
         if mentions_script(data):
@@ -698,7 +753,9 @@ def run_self_test(work: Path) -> int:
         install("claude", root, True, True, quiet)
         rows = lambda: {name: (status, detail) for status, name, detail, _ in check(root)}
         missing = rows()
-        (root / "context" / "scripts" / "git_guard.py").write_bytes(b"")
+        scripts = root / "context" / "scripts"
+        for name in GIT_PARTS:
+            shutil.copyfile(Path(__file__).resolve().with_name(name), scripts / name)
         on = rows()
         refused = [install(harness, root, False, True, quiet, git_changes=True) for harness in HOOK_FILES]
         turned = [install(harness, root, True, True, quiet, git_changes=True) for harness in HOOK_FILES]
@@ -713,6 +770,33 @@ def run_self_test(work: Path) -> int:
                and codex_file.read_bytes() == written["codex"],
                f"the check says whether Git changes are refused, and only --allow-git-changes turns that off ({missing[names[0]]}, "
                f"{off[names[1]]}, refused {refused})")
+        # What a hook file does is read from its PreToolUse handlers' own words, not from text anywhere in the file.
+        states = {}
+        for harness in HOOK_FILES:
+            for name, flag in (("on", False), ("off", True)):
+                for case, base in (("", root), (" in a folder named like the flag", temporary / f"a {GIT_FLAG} b")):
+                    states[harness, name + case] = git_hook(harness, expected(harness, base, None, flag))
+            hooks = wanted[harness]["hooks"]
+            states[harness, "none: Stop only"] = git_hook(harness, {"hooks": {"Stop": hooks["PreToolUse"]}})
+            states[harness, "none: edits only"] = git_hook(harness, {"hooks": {"PreToolUse": hooks["PostToolUse"]}})
+            states[harness, "none: broken"] = git_hook(harness, {"hooks": {"PreToolUse": [{"matcher": "(", "hooks": 1}, 2]}})
+        states["claude", "none: one shell tool"] = git_hook("claude", {"hooks": {"PreToolUse": [
+            {**wanted["claude"]["hooks"]["PreToolUse"][0], "matcher": "Bash"}]}})
+        states["claude", "none: disabled"] = git_hook("claude", {**wanted["claude"], "disableAllHooks": True})
+        wrong = {key: state for key, state in states.items() if state != re.split(r"\W", key[1])[0]}
+        # Codex runs its command as plain text, so a project folder with a space is refused before this check.
+        expect("git_hook_states", set(wrong) <= {("codex", "on in a folder named like the flag")}, f"wrong: {wrong}")
+        guard, kept = scripts / "git_guard.py", (scripts / "git_guard.py").read_bytes()
+        problems = []
+        for raw in (b"", b"def refusal(:", None):
+            guard.unlink() if raw is None else guard.write_bytes(raw)
+            problems.append(git_scripts_problem(scripts))
+            install("claude", root, True, True, quiet, git_changes=raw is None)   # also with the blocks off
+            problems.append(rows()["claude git blocks"][0])
+        guard.write_bytes(kept)
+        install("claude", root, True, True, quiet)
+        expect("git_scripts", all(problems) and problems[1::2] == ["FAIL"] * 3 and git_scripts_problem(scripts) is None,
+               f"an empty, broken or missing git_guard.py fails, with the blocks on or off ({problems[::2]})")
         expect("install_no_leftovers", not list(root.rglob("*.writing")), "no partly written file is left behind")
         # A failed step is warned about whether the call ran or a guard denied it.
         (root / "work" / "hooks").mkdir(parents=True, exist_ok=True)

@@ -216,8 +216,10 @@ def check_copy(record: dict, data: bytes, source: str = "", version: Optional[st
     result["title"], result["authors"] = title, "{0} of {1}".format(found, total)
     authors_agree = total > 0 and found * 2 >= total
     own_doi, own_arxiv = (ids.get("doi") or "").lower(), (ids.get("arxiv") or "").lower()
-    dois, stamps = {d.lower() for d in front["dois"]}, {re.sub(r"v\d+$", "", a.lower()) for a in front["arxiv"]}
-    same_id = bool(own_doi and any(d.startswith(own_doi) for d in dois)) or bool(own_arxiv and own_arxiv in stamps)
+    bare = re.compile(r"[\W_]+$")   # what follows a DOI on the page, such as a full stop or a bracket
+    own_doi, dois = bare.sub("", own_doi), {bare.sub("", d.lower()) for d in front["dois"]}
+    stamps = {re.sub(r"v\d+$", "", a.lower()) for a in front["arxiv"]}
+    same_id = bool(own_doi and own_doi in dois) or bool(own_arxiv and own_arxiv in stamps)
     other_arxiv = bool(own_arxiv and stamps and own_arxiv not in stamps)
     # Another DOI speaks against the copy, except arXiv's, which names the preprint of the same work, and the start of the
     # record's own, cut off where a line ends.

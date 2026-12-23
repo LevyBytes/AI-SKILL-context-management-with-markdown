@@ -46,7 +46,7 @@ def build(root: Path, args: argparse.Namespace) -> Any:
     space = P.Workspace(root, P.workspace_file(root, args.workspace, may_create=True))
     folders = space.folders or {root.name: root}
     manifest = {
-        "project": {"identity": root.name, "context_root": str(root), "source_root": str(root)},
+        "project": {"identity": P.shown_name(root, args.name_prefix), "context_root": str(root), "source_root": str(root)},
         "workspace": {"folder_order": [str(path) for path in folders.values()], "folder_names": list(folders)},
         "providers": {},
         "context": context,
@@ -104,6 +104,13 @@ def self_test(folder: Path, expect: P.Expect) -> None:
            and not (root / "context/CHECKPOINT_CODEX.md").exists(),
            f"--harness gemini needs an AGENTS.md to import, then adds GEMINI.md and its checkpoint alone ({lines[-1:]})")
 
+    root = P.sample_project(folder / "prefix")
+    root = root.rename(root.with_name("Mine_Sample"))
+    status, _ = P.attempt(build, root, parse_args(["--harness", "claude", "--name-prefix", "Mine_"]))
+    headings = [(root / name).read_text(encoding="utf-8") for name in ("CLAUDE.md", "PROJECT_BRIEF.md")] if status == 0 else []
+    expect("prefix_left_out", len(headings) == 2 and "\n# Sample instructions\n" in headings[0] and "\n# Sample\n" in headings[1],
+           "the router's and the brief's headings leave the owner's prefix out")
+
     root = P.sample_project(folder / "separate")
     status, lines = P.attempt(build, root, parse_args(["--separate"]))
     texts = {name: (root / name).read_text(encoding="utf-8") if status == 0 else "" for name in ROUTERS.values()}
@@ -113,7 +120,7 @@ def self_test(folder: Path, expect: P.Expect) -> None:
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
-    parser = P.parser(__doc__, workspace=True)
+    parser = P.parser(__doc__, workspace=True, prefix=True)
     parser.add_argument("--harness", action="append", choices=tuple(ROUTERS),
                         help="write this agent's router and checkpoint, once for each; by default all three")
     parser.add_argument("--separate", action="store_true",

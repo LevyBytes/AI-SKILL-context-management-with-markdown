@@ -50,7 +50,6 @@ tools:
     path: scripts/context_management/git_guard.py
     purpose: "Tell whether a shell command runs a Git or gh command that could change something."
     commands:
-      run: "python scripts/context_management/git_guard.py"
       self_test: "python scripts/context_management/git_guard.py --self-test --work <work>"
     tags: [runtime]
     lint: none

@@ -32,9 +32,13 @@ Every command is `python scripts/self_improvement/research/studies/study_queue.p
 | After it | `outcome --work <n> --result answered`, `downloaded`, `nothing` or `refused`, with `--note <what it showed>` |
 | Record the result taken | `choose --work <n> --address <URL> --why <why>` |
 | Check and save the download | `offer --work <n> --file <file> --from <URL>` |
-| Save a web page that is the work itself | `page --work <n> --field <main subject>/<sub topic> --kind opinion` |
+| Save a web page that is the work itself | save the page the browser shows, then `page --work <n> --file <saved page> --field <main subject>/<sub topic> --kind opinion` |
 | End a work without a copy | `close --work <n> --state "no free copy" --why <why>` |
 | Read the results | `status`, `report` |
+
+`add` and `start` search the store first. A stored work ends a citation only when its record agrees with the cited title, authors and year: one that an ID led to and that disagrees goes to the owner, and one of the same title alone settles nothing, so search for the citation's ID.
+
+`page` without `--file` fetches the address itself, once, when the browser has not asked for it. It keeps what it fetched beside the queue as `work-<n>.<digest>.page.html` and reads that when it runs again, after the owner's answer or a stop.
 
 Try the free addresses `start` lists before searching. An arXiv full text, a repository's file and an author's own page are all opened this way. A paywalled publisher's page is never requested; with no legitimate free copy the outcome is "no free copy", which the script accepts only after a recorded search, an outcome for every known free address and an answer from every platform asked.
 
@@ -45,10 +49,10 @@ Try the free addresses `start` lists before searching. An arXiv full text, a rep
 A CAPTCHA, a sign-in page, HTTP 403, 429 or 503, or an "unusual traffic" page is a refusal:
 
 1. Record it: `outcome --work <n> --result refused --sign captcha --note <what the page shows>`. The other signs are `sign-in`, `http-403`, `http-429`, `http-503` and `unusual-traffic`.
-2. Tell the owner what the page shows, and wait. The service gets no request, at any of its hosts and for any work, until the owner answers. Do not reload the page, try another address of the service or change search engine to get around it.
+2. Tell the owner what the page shows, and wait. The service gets no request, at any of its hosts, for any work and from any queue on the same store, until the owner answers. Do not reload the page, try another address of the service or change search engine to get around it.
 3. When the owner has cleared it, record their words: `allow --service <service> --words <the owner's words>`. The works it held go back to where they were.
 
-A platform API that refuses is stopped the same way, and nothing is retried.
+A platform API that refuses is stopped the same way, and nothing is retried. The refusals, the owner's intervals and each service's next free time are kept in the store's `.study_services.json`, so two projects never ask one service sooner than one would.
 
 ## Check that a file is the study
 
@@ -56,12 +60,12 @@ A platform API that refuses is stopped the same way, and nothing is retried.
 
 - A match is saved, and the record's `document_check` keeps what was compared and the version: published, accepted manuscript, preprint or unknown. Read the first page when it says unknown, and give `--copy-version`.
 - Another work is refused and nothing is written to the store. No confirmation changes that.
-- A doubt goes to the owner: another title, too few authors, a year or DOI that disagrees, or a scan without text. Show the candidates and a recommendation. `decide --work <n> --words <the owner's words> --then found` lets that one file through, and its record keeps the words.
+- A doubt goes to the owner: another title, too few authors, a year or DOI that disagrees, or a scan without text. Show the candidates and a recommendation. `decide --work <n> --words <the owner's words> --then found` lets that one file through, and its record keeps the words. The answer counts for the file's exact bytes: one that changed since it was checked is not saved.
 
-A preprint or manuscript can be up to three years older than the published record without a doubt. The same check covers a copy the study script finds itself and a file given to it with `--add-file`. On 2026-12-22 it matched 601 of 622 study copies in one store with their own records, called the other 21 doubtful and none another work, and matched no copy with another work's record, neither in 622 pairs from the same field nor in 669 pairs that shared an author or a title. A match is still not a reading: open what was saved.
+A preprint or manuscript can be up to three years older than the published record without a doubt. The same check covers a copy the study script finds itself and a file given to it with `--add-file`. On 2026-12-23 it matched 604 of 625 study copies in one store with their own records, called the other 21 doubtful and none another work, and matched no copy with another work's record, neither in 625 pairs from the same field nor in 669 pairs that shared an author or a title. A match is still not a reading: open what was saved.
 
 ## Go on after a stop
 
-The queue file is replaced as a whole after every step, so a stop loses nothing. Run `next` first. It names a request that was sent but has no outcome: look at the browser window, without loading the page again, and record what it shows. A save that ended just before the stop is found in the store and not repeated.
+The queue file is replaced as a whole after every step, so a stop loses nothing. Run `next` first. It names a request that was sent but has no outcome: look at the browser window, without loading the page again, and record what it shows. A save that was under way counts only when the store holds that very file with its record and summary; otherwise `next` asks for it again. A new work's folder appears in the store whole or not at all.
 
 `report` counts the outcomes and lists, for each work, the owner's interventions and the minutes, with the time spent waiting for the owner apart, then every refusal and failure.
