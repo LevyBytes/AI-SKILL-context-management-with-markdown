@@ -58,6 +58,18 @@ def self_test(folder: Path, expect: P.Expect) -> None:
            and codex == {"sandbox_workspace_write": {"writable_roots": [str(extra)]}},
            "the folder is in the workspace and both agents' settings, which gain nothing else")
 
+    # Two folders under one label, neither with a name of its own: the one already listed only gains the agent's access.
+    root = P.sample_project(folder / "twice")
+    for name in ("first", "second"):
+        (root / name / "lib").mkdir(parents=True)
+    listed = P.read_json(root / P.DEFAULT_WORKSPACE)
+    listed["folders"] += [{"path": "../first/lib"}, {"path": "../second/lib"}]
+    (root / P.DEFAULT_WORKSPACE).write_bytes(P.I.json_bytes(listed))
+    status, lines = P.attempt(build, root, parse_args(["--folder", "first/lib", "--harness", "claude"]))
+    expect("same_label_twice", status == 0 and P.read_json(root / P.DEFAULT_WORKSPACE) == listed and P.read_json(
+        root / P.SETTINGS_FILES["claude"])["permissions"]["additionalDirectories"] == [str(root / "first" / "lib")],
+        f"a listed folder is found by its path, also when another one has its label ({lines[-1:]})")
+
     root = P.sample_project(folder / "claude")
     settings = root / P.SETTINGS_FILES["claude"]
     settings.parent.mkdir()

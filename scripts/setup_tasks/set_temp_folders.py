@@ -45,6 +45,20 @@ def self_test(folder: Path, expect: P.Expect) -> None:
            and codex == {"sandbox_workspace_write": {"exclude_tmpdir_env_var": True, "exclude_slash_tmp": True},
                          "shell_environment_policy": {"set": dict.fromkeys(P.V.CODEX_TEMP_VARIABLES, str(folders["codex"]))}},
            "both folders are made and only the temp settings are written")
+    root = P.sample_project(folder / "taken")
+    (root / "work").mkdir()
+    (root / "work" / "tmp").write_text("a file", encoding="utf-8")
+    before = P.files(root)
+    status, lines = P.attempt(build, root, parse_args(["--harness", "claude", "--harness", "codex"]))
+    dry, _ = P.attempt(build, root, parse_args(["--harness", "codex"]), apply=False)
+    (root / "work" / "tmp").unlink()
+    (root / "work").rmdir()
+    (root / "work").write_text("a file", encoding="utf-8")
+    above, _ = P.attempt(build, root, parse_args(["--harness", "codex"]))
+    expect("place_taken", status == dry == above == 2 and "work/tmp" in before and not (root / "work").is_dir()
+           and any("a file is where a folder must be" in line for line in lines),
+           f"a file in the place of a temp folder, or of one above it, is a conflict and nothing is written ({status}, {dry}, {above})")
+
     root = P.sample_project(folder / "own")
     status, _ = P.attempt(build, root, parse_args(["--harness", "claude", "--folder", ".agent-temp"]))
     expect("own_folder", status == 0 and P.read_json(root / P.SETTINGS_FILES["claude"])["env"]["CLAUDE_CODE_TMPDIR"]

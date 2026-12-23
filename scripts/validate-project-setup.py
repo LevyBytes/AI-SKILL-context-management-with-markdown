@@ -827,13 +827,15 @@ def check_git_hook(report: Report, harness: str, relative: str, data: Any, manif
     elif blocked != (state == "on"):
         flag, does = "" if blocked else f" {GIT_FLAG}", {
             "on": "still refuses Git changes", "off": "lets agents change Git",
-            "none": "has no PreToolUse handler that reads the commands of every shell tool, so it refuses no Git command"}
+            "none": "has no PreToolUse handler that runs context_hooks.py, with its options, for every shell tool, so it refuses "
+                    "no Git command"}
         report.fail(code, f"git_blocks is {json.dumps(blocked)} for this project, but {relative} {does[state]}; once the "
                           f"owner approves, run {hook_command(manifest)} --install {harness}{flag} --replace --apply")
     elif not blocked:
         report.skip(code, f"git_blocks is false in the manifest, so {harness} can commit, push and open pull requests")
     else:
-        report.pass_(code, f"{relative} refuses Git and gh commands that change something")
+        report.pass_(code, f"{relative} is set up to refuse Git and gh commands that change something; check_hooks.py checks "
+                           "whether it fires")
 
 
 def codex_home() -> Path:
@@ -1771,7 +1773,7 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
         if not imports:
             report.skip("router_imports", "manifest declares no router that imports another")
         else:
-            own_sections = [str(item) for item in (parity_value or {}).get("harness_sections") or OWN_SECTIONS]
+            own_sections = [str(item) for item in (parity_value["harness_sections"] if parity_value else OWN_SECTIONS)]
             import_failures = [problem for router_name, source_name in imports.items()
                                for problem in import_problems(root, router_name, source_name, own_sections, inputs)]
             if import_failures:
@@ -2831,7 +2833,9 @@ def run_self_test(work: Path) -> int:
     # a hook file the harness cannot read.
     saved = os.environ.get("CODEX_HOME")
     hook_root, codex_folder = temporary / "hook-rows", temporary / "hook-rows-codex"
-    handler = b'{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "python context/scripts/context_hooks.py"}]}]}}'
+    options = b" --harness codex --project-root ."
+    handler = (b'{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "python context/scripts/context_hooks.py'
+               + options + b'"}]}]}}')
 
     def hook_rows(**manifest: Any) -> dict[str, str]:
         report = Report()
@@ -2857,6 +2861,8 @@ def run_self_test(work: Path) -> int:
         rows.update({"on, but only Stop": hook_rows(), "off, only Stop": hook_rows(git_blocks=False)})
         (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(b"python context", b"python 'x " + GIT_FLAG.encode() + b"/context"))
         rows["on, flag in a path"] = hook_rows()
+        (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(options, b""))
+        rows["on, without options"] = hook_rows()
         (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(b"context_hooks.py", b"context_hooks.py " + GIT_FLAG.encode()))
         rows.update({"on, but allowed": hook_rows(), "off": hook_rows(git_blocks=False)})
         (project_scripts / "git_guard.py").write_bytes(b"")
@@ -2868,6 +2874,7 @@ def run_self_test(work: Path) -> int:
         said = {name: value.get("git_blocks_codex") for name, value in rows.items()}
         (summary.pass_ if said == {"unguarded": "failed", "off, still refusing": "failed", "no hooks": "warning",
                                    "on, but only Stop": "failed", "off, only Stop": "skipped", "on, flag in a path": "passed",
+                                   "on, without options": "failed",
                                    "on, but allowed": "failed", "off": "skipped", "off, broken guard": "failed"} else summary.fail)(
             "git_block_rows", f"the hook file and the manifest must agree on whether agents may change Git ({said})")
         from unittest.mock import patch

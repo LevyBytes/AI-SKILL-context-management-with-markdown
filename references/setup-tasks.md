@@ -39,7 +39,7 @@ Give `set_workspace.py`, `make_launcher.py` and `add_context.py` the text the ow
 
 The scripts find the project's workspace file when it is the only one in the project folder or one level down. Name it with `--workspace` when there are several. `add_folder.py`, `set_temp_folders.py` and `set_git_blocks.py` change the settings of each agent whose settings file the project already has; name others with `--harness`.
 
-`set_git_blocks.py` writes only Claude Code's deny entries. The hook that refuses every other Git command that changes something, and the only block Codex has, comes with the project's hooks. When a project lacks that hook, its hook file reads no shell commands, or its copies are damaged or older than the blocks, the script prints an `OPEN` line with the command that fixes it. A `KEEP` line speaks for the files alone: the agent runs the hook only once the project and its hooks are trusted. [Git blocks](git-blocks.md) explains both layers.
+`set_git_blocks.py` writes only Claude Code's deny entries. The hook that refuses every other Git command that changes something, and the only block Codex has, comes with the project's hooks. When a project lacks that hook, its hook file does not run it for every shell tool, or its copies are damaged or older than the blocks, the script prints an `OPEN` line with the command that fixes it. A `KEEP` line speaks for the files alone: the agent runs the hook only once the project and its hooks are trusted. [Git blocks](git-blocks.md) explains both layers.
 
 `add_context.py` writes the routers and checkpoints of Claude Code, Codex and Gemini, or only of the agents that `--harness` names. `--harness gemini` adds `GEMINI.md` to a project that has an `AGENTS.md`, which it imports and leaves as it is. `--separate` writes a full router for each agent instead, as [Shared or separate contexts](routers-and-rules.md#shared-or-separate-contexts) explains.
 
@@ -47,7 +47,7 @@ The exit status is 0 when the work is planned or done, 1 when it failed and 2 wh
 
 ## What stays as it is
 
-A script adds what is missing and keeps everything else in the file. A value that differs from the one it would write is a `CONFLICT`, and then it writes nothing. Change that value in the file by hand, or give the script the value the file has. A context document that exists is never overwritten; the copies of the skill's scripts and manuals are updated to match the skill.
+A script adds what is missing and keeps everything else in the file. A value that differs from the one it would write, or a file where a folder must be, is a `CONFLICT`, and then it writes nothing. Change that value in the file by hand, or give the script the value the file has. A context document that exists is never overwritten; the copies of the skill's scripts and manuals are updated to match the skill.
 
 A workspace file with comments is refused, because writing it again would drop them.
 

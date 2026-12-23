@@ -29,43 +29,63 @@ Every command is `python scripts/self_improvement/research/studies/study_queue.p
 | Put works in, searching the store first | `add --out-dir "$RESEARCH" --id <ID>`, `--links <links.json>`, or `--citation <text> --title <title> --author <name> --year <year>` |
 | Read the metadata and the known copies | `start --work <n>`; for a citation, `--id <ID> --why <why>` once a search found its ID |
 | Before each page the browser opens | `request --work <n> --address <URL> --query <exact search text>` |
-| After it | `outcome --work <n> --result answered`, `downloaded`, `nothing` or `refused`, with `--note <what it showed>` |
+| After it | `outcome --work <n> --request <n> --result answered`, `downloaded`, `nothing` or `refused`, with `--note <what it showed>` |
 | Record the result taken | `choose --work <n> --address <URL> --why <why>` |
 | Check and save the download | `offer --work <n> --file <file> --from <URL>` |
 | Save a web page that is the work itself | save the page the browser shows, then `page --work <n> --file <saved page> --field <main subject>/<sub topic> --kind opinion` |
+| Ask the owner, and record the answer | `ask --work <n> --question <text> --candidate <text> --recommend <text>`, then `decide --work <n> --words <the owner's words> --then <what follows>` |
 | End a work without a copy | `close --work <n> --state "no free copy" --why <why>` |
 | Read the results | `status`, `report` |
 
-`add` and `start` search the store first. A stored work ends a citation only when its record agrees with the cited title, authors and year: one that an ID led to and that disagrees goes to the owner, and one of the same title alone settles nothing, so search for the citation's ID.
+`add` and `start` search the store first. A stored work ends a citation only when its record agrees with the cited title, authors and year: one that an ID led to and that disagrees goes to the owner, and one of the same title alone settles nothing, so search for the citation's ID. When a citation gives no authors to compare, the stored work must be of the very year it gives; a year apart is not enough.
 
-`page` without `--file` fetches the address itself, once, when the browser has not asked for it. It keeps what it fetched beside the queue as `work-<n>.<digest>.page.html` and reads that when it runs again, after the owner's answer or a stop.
+`start` and `offer` read a work's metadata through the platform APIs, with the project's API keys. `--keys <folder>` names another folder of key records.
+
+`page` without `--file` fetches the address itself, once, when the browser has not asked for it. It keeps what it fetched beside the queue as `<queue>.work-<n>.<digest>.page.html` and reads that when it runs again, after the owner's answer or a stop. A fetch that failed or was stopped is made again by running `page` again.
 
 Try the free addresses `start` lists before searching. An arXiv full text, a repository's file and an author's own page are all opened this way. A paywalled publisher's page is never requested; with no legitimate free copy the outcome is "no free copy", which the script accepts only after a recorded search, an outcome for every known free address and an answer from every platform asked.
 
-`request` waits out the service's interval, writes the address down, and prints `GO` before the browser opens the page. The interval is a random 25 to 50 seconds until the owner sets one with `interval --service <service> --seconds <shortest> <longest> --words <the owner's words>`.
+`request` waits out the service's interval, writes the address down, and prints `GO` with the request's number before the browser opens the page. `outcome` takes that number, so a late answer never ends another request, and no work can be closed while one of its requests has no outcome. The interval is a random 25 to 50 seconds until the owner sets one with `interval --service <service> --seconds <shortest> <longest> --words <the owner's words>`.
+
+## When the owner answers
+
+`--then` says what follows from the owner's words:
+
+- `found`: yes, this is the cited work, or this file is the study.
+- `searching`: no to a file or a page; look for another copy.
+- `another work`: the ID or address names another work. The script gives it up with everything read and approved for it, keeps its history, and never takes that work for this citation again. Search for the right ID, then run `start --work <n> --id <ID> --why <why>`.
+- `no free copy` or `not identifiable`: the work ends there.
+
+Whether an ID is the cited work is answered with `found` or `another work`; `searching` would leave it open and is refused.
 
 ## Stop at a refusal
 
 A CAPTCHA, a sign-in page, HTTP 403, 429 or 503, or an "unusual traffic" page is a refusal:
 
-1. Record it: `outcome --work <n> --result refused --sign captcha --note <what the page shows>`. The other signs are `sign-in`, `http-403`, `http-429`, `http-503` and `unusual-traffic`.
+1. Record it: `outcome --work <n> --request <n> --result refused --sign captcha --note <what the page shows>`. The other signs are `sign-in`, `http-403`, `http-429`, `http-503` and `unusual-traffic`.
 2. Tell the owner what the page shows, and wait. The service gets no request, at any of its hosts, for any work and from any queue on the same store, until the owner answers. Do not reload the page, try another address of the service or change search engine to get around it.
-3. When the owner has cleared it, record their words: `allow --service <service> --words <the owner's words>`. The works it held go back to where they were.
+3. When the owner has cleared it, record their words: `allow --service <service> --refused-at <time> --words <the owner's words>`. The time is the one the stop gives, and `status` shows it too. When another queue has met a newer refusal since, the command says so and the service stays stopped: show the owner that one. Otherwise the works it held go back to where they were.
 
-A platform API that refuses is stopped the same way, and nothing is retried. The refusals, the owner's intervals and each service's next free time are kept in the store's `.study_services.json`, so two projects never ask one service sooner than one would: a command takes its turn only as it starts, and checks again for a refusal after its wait. A queue file from an earlier version moves its own stops and intervals there when a command next opens it.
+A platform API that refuses is stopped the same way, and nothing is retried. The refusals, the owner's intervals and each service's next free time are kept in the store's `.study_services.json`, so two projects never ask one service sooner than one would: a command takes its turn only as it starts, and looks for a refusal before and after its wait.
+
+Two things the script cannot do. A stop in a queue file from an earlier version reaches the store only when a command next opens that file, so run `status` on each such queue before starting another. And a page the browser was already allowed to open when another queue met a refusal cannot be called back.
 
 ## Check that a file is the study
 
-`offer` reads the page's tags and headings, or the first pages of a PDF, and compares the title, the authors, the year and the DOI or arXiv ID it shows with the record. A title counts only where a work's own title stands, because a later paper by the same authors names the earlier one in its text.
+`offer` reads the page's tags and headings, or the first pages of a PDF, and compares the title, the authors, the year and the DOI or arXiv ID it shows with the record. A title counts only where a work's own title stands, because a later paper by the same authors names the earlier one in its text, and only when it stands there whole, because a follow-up's title can contain it. A site's name after a dash or a bar is not part of a title. A title that continues on the next line cannot be told from one that ends there.
 
 - A match is saved, and the record's `document_check` keeps what was compared and the version: published, accepted manuscript, preprint or unknown. Read the first page when it says unknown, and give `--copy-version`.
 - Another work is refused and nothing is written to the store. No confirmation changes that.
-- A doubt goes to the owner: another title, too few authors, a year or DOI that disagrees, or a scan without text. Show the candidates and a recommendation. `decide --work <n> --words <the owner's words> --then found` lets that one file through, and its record keeps the words. The answer counts for the file's exact bytes: one that changed since it was checked is not saved.
+- A doubt goes to the owner: another or a longer title, too few authors, a year or DOI that disagrees, or a scan without text. Show the candidates and a recommendation. `decide --work <n> --words <the owner's words> --then found` lets that one file through, and its record keeps the words. The answer counts for the file's exact bytes: one that changed since it was checked is not saved.
 
-A preprint or manuscript can be up to three years older than the published record without a doubt. The same check covers a copy the study script finds itself and a file given to it with `--add-file`. On 2026-12-23 it matched 604 of 625 study copies in one store with their own records, called the other 21 doubtful and none another work, and matched no copy with another work's record, neither in 625 pairs from the same field nor in 669 pairs that shared an author or a title. A match is still not a reading: open what was saved.
+`page` compares a web page with the citation in the same way, by whichever of title, authors and year the citation gives. Without a title, a difference is a doubt and never a refusal.
+
+The queue names the file that the store took as the study. When another project saved a copy of the work first, that copy stays the study, and yours is kept beside it.
+
+A preprint or manuscript can be up to three years older than the published record without a doubt. The same check covers a copy the study script finds itself and a file given to it with `--add-file`. On 2026-12-23 it matched 603 of 625 study copies in one store with their own records, called the other 22 doubtful and none another work, and matched no copy with another work's record, neither in 625 pairs from the same field nor in 669 pairs that shared an author or a title. A match is still not a reading: open what was saved.
 
 ## Go on after a stop
 
-The queue file is replaced as a whole after every step, so a stop loses nothing. Run `next` first. It names a request that was sent but has no outcome: look at the browser window, without loading the page again, and record what it shows. A save that was under way counts only when the store holds that very file with its record and summary; otherwise `next` asks for it again. A new work's folder appears in the store whole or not at all.
+The queue file is replaced as a whole after every step, so a stop loses nothing. Run `next` first. It names a request that was sent but has no outcome: look at the browser window, without loading the page again, and record what it shows. A save that was under way counts only when the store holds that very file, from the same address, with its record and summary; otherwise `next` asks for it again. A new work's folder appears in the store whole or not at all. In a folder that is already there the record is written last, so a stopped save leaves the old record in force until the save is made again.
 
 `report` counts the outcomes and lists, for each work, the owner's interventions and the minutes, with the time spent waiting for the owner apart, then every refusal and failure.

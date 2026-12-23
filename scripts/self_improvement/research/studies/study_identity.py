@@ -2,12 +2,13 @@
 
 The check reads the copy's front matter: a page's citation tags, title and headings with the start of its text, or a
 PDF's own title with the text of its first pages. A title counts only where a work's own title stands, in a page's tags
-and headings or at the top of a page, since a later paper by the same authors names the earlier one in its text. The
-check compares the title, the authors, the year, and the DOI or arXiv ID when the copy shows one, and gives one of three
+and headings or at the top of a page, since a later paper by the same authors names the earlier one in its text, and only
+where it stands whole, since a follow-up's title can hold the first one's: "Valuable Virality Revisited". The check
+compares the title, the authors, the year, and the DOI or arXiv ID when the copy shows one, and gives one of three
 verdicts:
   match     the title and the authors agree, and nothing the copy states about itself disagrees
   mismatch  the copy names another work: neither its title nor its authors agree, or it carries another arXiv ID
-  unsure    anything between, such as a changed title, a year that disagrees or a scanned PDF without text; a person
+  unsure    anything between, such as a changed or longer title, a year that disagrees or a scanned PDF without text; a person
             decides it
 What the copy says is compared as text and never followed as an instruction. Reading a PDF needs pypdf; without it a PDF
 is unsure.
@@ -106,7 +107,7 @@ def read_front(data: bytes) -> dict:
     """A copy's front matter: {format, titles, authors, dois, arxiv, years, text, problem}. dois, arxiv and years hold
     only what the copy states about itself; text is the start of its readable text."""
     front = {"format": "", "titles": [], "authors": [], "dois": [], "arxiv": [], "years": [], "text": "", "heads": [],
-             "problem": ""}
+             "tops": [], "problem": ""}   # heads: the letters and digits at the top of each page; tops: the pages as read
     if data.lstrip()[:5] == b"%PDF-":
         front["format"] = "pdf"
         try:
@@ -124,7 +125,7 @@ def read_front(data: bytes) -> dict:
             pages = [(reader.pages[n].extract_text() or "")[:FRONT_CHARACTERS]
                      for n in range(min(FRONT_PAGES, len(reader.pages)))]
             front["text"] = "\n".join(pages)
-            front["heads"] = [squeeze(p)[:LATER_HEAD if n else HEAD] for n, p in enumerate(pages)]
+            front["heads"], front["tops"] = [squeeze(p)[:LATER_HEAD if n else HEAD] for n, p in enumerate(pages)], pages
         except Exception as err:  # pypdf raises many kinds of error on a damaged or locked file
             front["problem"] = "the PDF could not be read ({0})".format(type(err).__name__)
             return front
@@ -147,7 +148,7 @@ def read_front(data: bytes) -> dict:
                                              "article:published_time", "dc.date") for value in meta.get(key, [])
                           for y in YEAR.findall(value)]
         front["text"] = re.sub(r"[ \t\r\f\v]+", " ", "\n".join(parser.text))[:FRONT_CHARACTERS * FRONT_PAGES]
-        front["heads"] = [squeeze(front["text"])[:HEAD]]
+        front["heads"], front["tops"] = [squeeze(front["text"])[:HEAD]], [front["text"]]
         if len(squeeze(front["text"])) < 200:
             front["problem"] = "the page holds no readable text"
     for match in ARXIV_STAMP.finditer(front["text"][:FRONT_CHARACTERS]):
@@ -160,16 +161,52 @@ def read_front(data: bytes) -> dict:
     return front
 
 
-def title_agreement(title: str, front: dict) -> str:
-    """full, main (the part before a colon), close (nearly every word) or none."""
+def main_title(title: str) -> str:
+    """The part of a title before its subtitle."""
+    return re.split(r":\s|\s[-\u2013\u2014|]\s|\?\s", html.unescape(title), maxsplit=1)[0]
+
+
+def stands_whole(wanted: str, text: str, count: int, names: set) -> bool:
+    """Whether a title, given as squeeze gives it, stands in the first count letters and digits of a text with no more
+    words of a title beside it: none before it on its line, and none after it there or after a colon, apart from an
+    author's name. A site's name behind a dash, a bar or a bracket is no part of a title. A title that goes on in the next
+    line cannot be told from one that ends there."""
+    letters: list = []
+    places: list = []
+    for at, char in enumerate(text):
+        if len(letters) >= count:
+            break
+        for letter in squeeze(char):
+            letters.append(letter)
+            places.append(at)
+    joined = "".join(letters)[:count]
+    found = joined.find(wanted)
+    while found >= 0:
+        before, after = text[:places[found]], text[places[found + len(wanted) - 1] + 1:]
+        # A letter without a space goes on with the last word; one alone after a space can be a footnote's mark.
+        more = re.match(r"([^\W\d_]+)|\s*:\s*([^\W_]+)|[^\S\n]+(?:by[^\S\n]+|[^\W\d_][^\S\n]+)?([^\W\d_]{2,})", after)
+        word = squeeze(next(filter(None, more.groups()))) if more else ""
+        if not re.search(r"[^\W\d_][^\S\n]*\Z", before) and (not word or word.startswith(tuple(names))):
+            return True
+        found = joined.find(wanted, found + 1)
+    return False
+
+
+def title_agreement(title: str, front: dict, authors: tuple = ()) -> str:
+    """full, longer (the copy's title has more words around it), main (the part before a colon), close (nearly every
+    word) or none."""
     wanted = squeeze(html.unescape(re.sub(r"<[^>]+>", " ", title or "")))
     named, heads = [squeeze(t) for t in front["titles"]], front["heads"]
     places = named + heads
     if not wanted:
         return "none"
-    if wanted in named or len(wanted) >= 12 and any(wanted in place for place in places):
+    if wanted in named:
         return "full"
-    main = re.split(r":\s|\s[-\u2013\u2014|]\s|\?\s", html.unescape(title), maxsplit=1)[0]
+    if len(wanted) >= 12 and any(wanted in place for place in places):
+        names = {squeeze(part) for author in authors or () for part in re.split(r"[\s,.]+", author) if len(squeeze(part)) > 1}
+        return "full" if any(stands_whole(wanted, text, count, names) for text, count in [
+            *((t, len(t)) for t in front["titles"]), *zip(front.get("tops", []), map(len, heads))]) else "longer"
+    main = main_title(title)
     if len(squeeze(main)) >= 12 and squeeze(main) != wanted and any(squeeze(main) in place for place in places):
         return "main"
     words = [w for w in re.findall(r"\w+", plain(title)) if len(w) >= 4]
@@ -211,7 +248,7 @@ def check_copy(record: dict, data: bytes, source: str = "", version: Optional[st
         result["why"].append(front["problem"])
         return result
     result["version"] = version or version_of(front, source)
-    title = title_agreement(record.get("title") or "", front)
+    title = title_agreement(record.get("title") or "", front, record.get("authors") or ())
     found, total = author_agreement(record.get("authors") or [], front)
     result["title"], result["authors"] = title, "{0} of {1}".format(found, total)
     authors_agree = total > 0 and found * 2 >= total
@@ -241,6 +278,7 @@ def check_copy(record: dict, data: bytes, source: str = "", version: Optional[st
 
     if title != "full":
         result["why"].append({"main": "only the main title agrees", "close": "the title is close but not the same",
+                              "longer": "the copy's own title has more words than the record's",
                               "none": "the title does not appear in the copy"}[title])
     if not authors_agree:
         result["why"].append("the record names no authors" if not total else
@@ -254,7 +292,7 @@ def check_copy(record: dict, data: bytes, source: str = "", version: Optional[st
     if other_arxiv and title != "full" or title == "none" and not found and not same_id:
         result["verdict"] = "mismatch"
     elif not other_arxiv and not other_doi and year_agrees and (title == "full" and (authors_agree or not total and same_id)
-                                              or same_id and authors_agree and title in ("main", "close")):
+                                              or same_id and authors_agree and title in ("main", "close", "longer")):
         result["verdict"], result["why"] = "match", []
     return result
 

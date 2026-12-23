@@ -77,23 +77,26 @@ class Workspace:
         data = V.require_mapping(V.strict_json(original, "VS Code workspace"), "workspace file") if original else {}
         self.settings = V.require_mapping(data.get("settings", {}), "workspace settings")
         self.folders: dict[str, Path] = {}
+        self.listed: list[tuple[str, Path]] = []   # every folder, also where two have the same name
         for entry in V.require_list(data.get("folders", []), "workspace folders"):
             if isinstance(entry, dict) and isinstance(entry.get("path"), str):
                 folder = Path(os.path.abspath(self.path.parent / entry["path"]))
                 self.folders[str(entry.get("name") or folder.name)] = folder
+                self.listed.append((str(entry.get("name") or folder.name), folder))
 
     def name_of(self, folder: Path) -> str | None:
         """The workspace's name for a folder, or None when the workspace does not list it."""
-        return next((name for name, path in self.folders.items() if V.canonical(path) == V.canonical(folder)), None)
+        return next((name for name, path in self.listed if V.canonical(path) == V.canonical(folder)), None)
 
     def terminal_cwd(self, adding: bool = False) -> str:
         """Where the terminal opens: what the workspace says, else the project by its name in the workspace, which it has
-        when the task is adding it, else its absolute path."""
+        when the task is adding it, else, also where another folder has the same name, its absolute path."""
         current = self.settings.get("terminal.integrated.cwd")
         if isinstance(current, str) and current:
             return current
         name = self.name_of(self.root) or (self.root.name if adding else None)
-        return f"${{workspaceFolder:{name}}}" if name else str(self.root)
+        shared = sum(label == name for label, _ in self.listed) > 1
+        return f"${{workspaceFolder:{name}}}" if name and not shared else str(self.root)
 
     def resolved(self, value: str) -> str:
         return V.canonical(V.expand_workspace_value(value, self.folders))
@@ -153,9 +156,7 @@ def plan_harness(plan: Any, harness: str, **values: Any) -> None:
 
 
 def plan_folder(plan: Any, folder: Path) -> None:
-    if not folder.is_dir():
-        plan.folders.append(folder)
-        plan.act("MKDIR", folder)
+    I.plan_folder(plan, folder)
 
 
 def run(build: Callable[[], Any], apply: bool, out: Callable[[str], None] = print) -> int:

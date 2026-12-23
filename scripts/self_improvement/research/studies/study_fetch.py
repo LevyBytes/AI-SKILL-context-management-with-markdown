@@ -325,6 +325,7 @@ STORE_LOCK = ".study_fetch.lock"  # in the store: held by a save from its wait t
 # In the store: each service's next free time, the owner's interval for it and its refusals, which every queue and every
 # run on the store shares, so that two of them never ask a service sooner than one would, or after it refused the other.
 SERVICES_FILE = ".study_services.json"
+ARXIV_LOCK = ".study_arxiv.lock"  # in the store: held by a request to arXiv's API from its turn to its answer
 STAGE = ".study-stage-"  # starts the name of a file or folder a save is still writing
 _refusals = [0, 0.0]  # refusals answered in this process, and the longest Retry-After among them, in seconds
 # Sites whose pages are never requested as a study's copy. ScienceDirect, where doi.org sends Elsevier's DOIs through
@@ -721,6 +722,11 @@ def page_url(declared: str, served: str, choice: Optional[str] = None) -> tuple:
     return declared, ""
 
 
+def downloaded_addresses(source: str) -> list:
+    """The web addresses a file's source says it was downloaded from."""
+    return [part[len("downloaded from "):] for part in source.split(", ") if part.startswith("downloaded from ")]
+
+
 def source_address(source: str) -> str:
     """The web address a stored page's source names, or "" for a page copied from a file without one."""
     address = source.split(", copied from ", 1)[0]
@@ -985,11 +991,11 @@ def stop_service(url: str, code: int) -> None:
             _on_refusal[0](service, code)
 
 
-def check_service(url: str) -> None:
+def check_service(url: str, known: bool = False) -> None:
     """Raise before a request to a service that refused an earlier one, in this process or, by the store's record, in a
-    queue on the same store."""
+    queue on the same store. With known, what this process knows is enough."""
     service = service_of(url)
-    if service not in _stopped and _store[0] is not None:
+    if not known and service not in _stopped and _store[0] is not None:
         why = refusal_of(_store[0], service)
         if why:
             _stopped[service] = why
@@ -1069,7 +1075,11 @@ def read_services(root: Path) -> dict:
 def refusal_of(root: Path, name: str) -> str:
     """Why no request goes to a service now, as the store records it, or ""."""
     stop = (read_services(root).get(name) or {}).get("refused")
-    return "" if not stop else "{0} refused a request at {1} ({2}), so no request goes to it until the owner allows it".format(
+    return stopped_why(name, stop) if stop else ""
+
+
+def stopped_why(name: str, stop: dict) -> str:
+    return "{0} refused a request at {1} ({2}), so no request goes to it until the owner allows it".format(
         name, stop["when"], stop["sign"])
 
 
@@ -1077,11 +1087,16 @@ def take_turn(root: Path, name: str, shortest: float, longest: Optional[float] =
               told: Optional[Callable] = None) -> None:
     """Wait for a service's next free time in the store's record and take it; the turn after it starts at random from
     shortest to longest seconds later. A turn is taken only as it starts: of several commands that waited for one time,
-    one goes and the others wait again. told is given the seconds before each wait. A clock set back never makes a wait
-    longer than longest. The caller checks after it that the service has not refused a request meanwhile."""
-    longest = shortest if longest is None else longest
+    one goes and the others wait again. A service that refused a request, before or during a wait, gives no turn: that
+    raises as check_service does. told is given the seconds before each wait. A clock set back never makes a wait longer
+    than longest."""
+    longest, address = shortest if longest is None else longest, "https://{0}/".format(name)
     while True:
         with services(root) as entries:
+            stop = (entries.get(service_of(address)) or {}).get("refused")
+            if stop:
+                _stopped[service_of(address)] = stopped_why(service_of(address), stop)
+            check_service(address, known=True)
             entry, now = service_entry(entries, name), time.time()
             entry["next_at"] = min(entry["next_at"], now + longest)
             wait = entry["next_at"] - now
@@ -1155,7 +1170,9 @@ def retry_seconds(headers) -> Optional[float]:
 
 def _reserve(last: list, interval: float, sleep: Optional[Callable], clock: Optional[Callable]) -> None:
     """Wait for this caller's turn: turns start at least interval seconds apart, however many threads ask, and however
-    many commands on the store that use_store names."""
+    many commands on the store that use_store names. A service that refused a request is not waited for."""
+    if len(last) > 1:
+        check_service("https://{0}/".format(last[1]))
     if _store[0] is not None and _store[1] and len(last) > 1 and sleep is None and clock is None:
         take_turn(_store[0], last[1], interval)
         return
@@ -1259,13 +1276,15 @@ def browser_get(url: str, label: str = "arXiv", accept: Optional[str] = None, **
 
 
 def arxiv_get(url: str, sleep: Optional[Callable] = None, clock: Optional[Callable] = None):
-    """Send one request to arXiv's API and return browser_get's bytes. Requests go one at a time from any thread,
-    ARXIV_INTERVAL seconds after the previous one ends, as arXiv's API terms ask. One that another command on the store
-    sent counts from its start, and from its end once it has ended. A refusal, HTTP 403, 429 or 503, is never retried: no
-    later arXiv request is sent in this process, and each raises the reason instead."""
+    """Send one request to arXiv's API and return browser_get's bytes. Requests go one at a time from any thread, and from
+    any command on the store, ARXIV_INTERVAL seconds after the previous one ends, as arXiv's API terms ask. A refusal, HTTP
+    403, 429 or 503, is never retried: no later arXiv request is sent in this process, and each raises the reason
+    instead."""
     store = _store[0] if _store[1] and sleep is None and clock is None else None
     sleep, clock = sleep or time.sleep, clock or time.monotonic
-    with _arxiv_lock:
+    one = contextlib.nullcontext() if store is None else locked(
+        Path(store) / ARXIV_LOCK, "another command is asking arXiv; waiting for its answer")
+    with _arxiv_lock, one:
         check_service(url)
         if store is not None:
             take_turn(store, "export.arxiv.org", ARXIV_INTERVAL)
@@ -2163,7 +2182,8 @@ def check_store(root: Path) -> None:
 
 def complete(folder: Path, digest: Optional[str] = None) -> bool:
     """Whether a work's folder holds a whole save: one record, the document it names with the digest it lists, and the
-    summary. A save that was stopped lacks one of them. digest, when given, must be the document's."""
+    summary. The record is written last, so one that names a document means that its save ended. digest, when given, must
+    be the document's."""
     records = record_files(folder)
     record = json.loads(records[0].read_text(encoding="utf-8")) if len(records) == 1 else {}
     name = record.get("document") or ""
@@ -2695,7 +2715,7 @@ def mark_work_done(root: Path, refused: bool = False, retry_after: float = 0.0,
 def store_turn(root: Path, record: bool = True):
     """One turn in a store: wait for a save another command has running there, then as pause_before_work says, and
     record at the end when it ended and whether a service refused a request during it; record False keeps only a refusal.
-    A store that does not exist yet has no turns: save_study makes it, and only one save can."""
+    A store that does not exist yet has no turns: the save makes it, and takes the lock before it writes there."""
     root = Path(root)
     check_store(root)
     busy = "another save in {0} is running; waiting for it to end".format(root)
@@ -2965,7 +2985,9 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
                                                         else {}))
         if held:
             canonical = "{0}.{1}".format(folder_id, "html" if held.lower().endswith((".html", ".htm")) else "pdf")
-            if held != canonical and canonical not in available and not os.path.lexists(current_dir / canonical):
+            free = not os.path.lexists(current_dir / canonical) or (   # a stopped save can have left its copy there
+                (current_dir / canonical).is_file() and (current_dir / canonical).read_bytes() == available[held]())
+            if held != canonical and canonical not in available and free:
                 added = next((i for i, c in enumerate(copies) if c[0] == held), None)
                 if added is not None:
                     copies[added] = (canonical,) + copies[added][1:]
@@ -3028,8 +3050,7 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
         final = dict(renames).get(name, name)   # under the name the file ends with; its bytes are read where it is now
         held = files.get(final) or {"name": final, "sha256": sha256_bytes((current_dir / name).read_bytes()),
                                     "source": "", "saved": today}
-        recorded = {part[len("downloaded from "):] for part in held["source"].split(", ")
-                    if part.startswith("downloaded from ")}
+        recorded = downloaded_addresses(held["source"])
         if not downloaded_from:
             files[final] = dict(held, source=held["source"] or "copied from " + given[name])
         elif downloaded_from not in recorded:   # each address once; the earlier ones stay
@@ -3041,8 +3062,8 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
     summary_path = current_dir / "SUMMARY_{0}.md".format(folder_id)
     held_summary = current_dir / "SUMMARY_{0}.md".format(old_id or folder_id)
     body = split_summary(held_summary.read_text(encoding="utf-8")) if held_summary.exists() else ""
-    outputs = writes + copies + [(record_name, json_text(record).encode("utf-8"), ""),
-                                 (summary_path.name, render_summary(record, today, body).encode("utf-8"), "")]
+    outputs = writes + copies + [(summary_path.name, render_summary(record, today, body).encode("utf-8"), ""),
+                                 (record_name, json_text(record).encode("utf-8"), "")]   # the record last: see _publish
     result = {"directory": study_dir, "existing": existing is not None, "moved_from": moved_from, "id": folder_id,
               "field": record["field"], "kind": new_kind, "files": [name for name, _, _ in outputs],
               "skipped": skipped, "record": record, "tried": tried, "renamed": renames, "title_current": title_current,
@@ -3050,14 +3071,23 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
     if plan:
         return result
 
-    if new_store:
-        try:
-            root.mkdir(parents=True)
-        except FileExistsError:  # it had no lock to wait for, so the other save may still be writing
-            raise StudyError("Another command made the store {0} meanwhile; run this save again.".format(root))
-    else:
-        _require_plain(root, "research store root", root)
-    tree_dir = root / TREES[new_kind]
+    first = contextlib.nullcontext()
+    if new_store:   # planned without the lock, since there was no store to hold it in
+        root.mkdir(parents=True, exist_ok=True)
+        first = locked(root / STORE_LOCK, "another save in {0} is running; waiting for it to end".format(root))
+    _require_plain(root, "research store root", root)
+    with first:
+        if new_store and any((root / tree).exists() for tree in TREES.values()):
+            raise StudyError("Another command saved a work in the new store {0} meanwhile; run this save again.".format(root))
+        _publish(root, root / TREES[new_kind], study_dir, moved_from, renames, outputs, record_path)
+    return result
+
+
+def _publish(root: Path, tree_dir: Path, study_dir: Path, moved_from: Optional[Path], renames: list, outputs: list,
+             record_path: Optional[Path]) -> None:
+    """Write a planned save. outputs, (name, bytes, source), end with the record. A new work's folder appears whole. In a
+    stored work's folder the record is written last and in place of the old one, so until then the old record and all it
+    names are still there, and a save that was stopped is made again from them. Only after it do the old names go."""
     levels = [(tree_dir, "tree folder")]
     for part in study_dir.parent.relative_to(tree_dir).parts:
         levels.append((levels[-1][0] / part, "field folder"))
@@ -3086,21 +3116,29 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
         except BaseException:
             shutil.rmtree(stage, ignore_errors=True)
             raise
-        return result
+        return
+    record_name, record_data, _ = outputs[-1]
+    files = {name: data for name, data, _ in outputs[:-1]}
     for old, new in renames:
-        if _is_link(study_dir / old) or os.path.lexists(study_dir / new):
+        if _is_link(study_dir / old):
             raise StudyError("Cannot rename {0} to {1} in {2}.".format(old, new, study_dir))
-        os.rename(os.fspath(study_dir / old), os.fspath(study_dir / new))
-    for name, data, _ in outputs:
+        if new not in files:
+            files[new] = (study_dir / old).read_bytes()
+            if (study_dir / new).is_file() and (study_dir / new).read_bytes() != files[new]:
+                raise StudyError("Cannot rename {0} to {1} in {2}.".format(old, new, study_dir))
+    for name in [*files, record_name]:
         target = study_dir / name
         if _is_link(target) or (target.exists() and not target.is_file()):
             raise StudyError("Not a plain file: {0}".format(target))
-        _write(target, data)
-    if record_path is not None and record_path.name != record_name:
-        stale = study_dir / record_path.name
-        if stale.is_file() and not _is_link(stale):
-            stale.unlink()
-    return result
+    for name, data in files.items():
+        _write(study_dir / name, data)
+    current = study_dir / (record_path.name if record_path is not None else record_name)
+    _write(current, record_data)
+    if current.name != record_name:   # one step, so the folder never holds two records
+        os.replace(os.fspath(current), os.fspath(study_dir / record_name))
+    for old, _ in renames:
+        if old not in files:
+            (study_dir / old).unlink()
 
 
 def read_links(path: Path) -> dict:
@@ -3846,10 +3884,30 @@ def run_self_test(work: Path) -> int:
         other = save_page(root, pages, "/icons")
         planned = save_page(root, pages, "/color", page_address="served", plan=True)
         unmoved = summary.is_file()
+        new, real_write, real_replace = web_id("https://design.example.test/color"), _write, os.replace
+
+        def stopped(path, data):   # a stop just before the record, when the new names are written already
+            if path.name.endswith(".documentation.json"):
+                raise KeyboardInterrupt
+            real_write(path, data)
+
+        def unnamed(old_name, new_name):   # a stop between the new record and its name
+            if str(new_name).endswith(new + ".documentation.json"):
+                raise KeyboardInterrupt
+            real_replace(old_name, new_name)
+        between = []
+        for target, name, broken in ((module, "_write", stopped), (os, "replace", unnamed)):
+            try:
+                with mock.patch.object(target, name, side_effect=broken):
+                    save_page(root, pages, "/color", page_address="served")
+            except KeyboardInterrupt:
+                between.append((len(record_files(first["directory"])), summary.is_file()))
         moved = save_page(root, pages, "/color", page_address="served")
-        new = web_id("https://design.example.test/color")
+        for name in (old + ".page.html", "SUMMARY_{0}.md".format(old)):   # left by the second stop, and named by no record
+            (first["directory"] / name).unlink(missing_ok=True)
         record = moved["record"]
-        return (first["id"] == kept["id"] == old and "keeps it" in kept["address_note"] and not other["existing"]
+        return (between == [(1, True), (1, True)]
+                and first["id"] == kept["id"] == old and "keeps it" in kept["address_note"] and not other["existing"]
                 and planned["id"] == new and unmoved and moved["id"] == new and moved["directory"] == first["directory"]
                 and sorted(p.name for p in moved["directory"].iterdir()) == sorted(
                     [new + ".documentation.json", new + ".page.html", "SUMMARY_{0}.md".format(new)])
@@ -4627,12 +4685,13 @@ def run_self_test(work: Path) -> int:
 
         def stop(*args):
             raise KeyboardInterrupt
-        stops = []
+        stops, whole = [], []
+        folder = root / "studies" / "business" / "marketing" / "valuable-virality"
         for name, options in (("_rename", given), (None, dict(want_document=False)), ("_write", given)):
             real_write, count = _write, []
 
-            def last(path, data):  # the summary is the last file a save writes
-                return stop() if path.name.startswith("SUMMARY_") else real_write(path, data)
+            def last(path, data):  # the record is the last file a save writes
+                return stop() if path.name.endswith(".study.json") else real_write(path, data)
             try:
                 if name is None:
                     save(**options)
@@ -4642,9 +4701,8 @@ def run_self_test(work: Path) -> int:
             except KeyboardInterrupt:
                 stops.append(name)
             stops.append(len(index_store(root)))
-        folder = root / "studies" / "business" / "marketing" / "valuable-virality"
-        (folder / "SUMMARY_10.1509_jmr.13.0350.md").unlink()   # as if the stop had come before a first summary
-        half = complete(folder)
+            whole.append(folder.is_dir() and complete(folder))
+        half = any(whole) or not (folder / "10.1509_jmr.13.0350.pdf").is_file()
         save(**given)
         left = folder.parent / (STAGE + "0")   # a killed process leaves its half-written folder, which is no work
         shutil.copytree(folder, left)
@@ -4739,6 +4797,19 @@ def run_self_test(work: Path) -> int:
             with mock.patch.object(module, "browser_get", side_effect=AssertionError("arXiv was asked")):
                 held_back = raises(lambda: arxiv_get("https://export.arxiv.org/api/query?id_list=x"),
                                    "until the owner allows it\\.$") and len(waits) == 1
+            # One recorded before the request asks for its turn stops it without a wait, and takes no turn.
+            with services(store) as entries:
+                turn = service_entry(entries, "api.openaire.eu")["next_at"] = time.time() + 60
+                service_entry(entries, service_of("https://api.openaire.eu/"))["refused"] = {
+                    "when": "2026-12-23T07:00:00", "sign": "http-429"}
+            _stopped.clear()
+            waits[:] = []
+            unwaited = raises(lambda: _reserve(_last_openaire, OPENAIRE_INTERVAL, None, None), "until the owner allows it\\.$")
+            _stopped.clear()
+            unwaited = (raises(lambda: take_turn(store, "api.openaire.eu", OPENAIRE_INTERVAL), "until the owner allows it\\.$")
+                        and unwaited and not waits and read_services(store)["api.openaire.eu"]["next_at"] == turn)
+            with services(store) as entries:
+                entries[service_of("https://api.openaire.eu/")]["refused"] = None
             use_store(None)
             _stopped.clear()
         with services(store) as entries:
@@ -4756,8 +4827,60 @@ def run_self_test(work: Path) -> int:
         use_store(None)
         _stopped.clear()
         return (len(paced) == 1 and OPENAIRE_INTERVAL - 5 < paced[0] <= OPENAIRE_INTERVAL and set_back <= ARXIV_INTERVAL + 1
-                and len(together) == 2 and together[1] > OPENAIRE_INTERVAL - 5 and held_back and stopped and unwritten
-                and damaged)
+                and len(together) == 2 and together[1] > OPENAIRE_INTERVAL - 5 and held_back and unwaited and stopped
+                and unwritten and damaged)
+
+    @check("arxiv_one_command", "a request to arXiv's API keeps every other command on the store waiting from its turn to "
+                                "its answer, and the interval counts from the answer")
+    def _():
+        store, moved, real, seen = temporary / "arxiv-turns", [0.0], time.time, []
+        store.mkdir()
+
+        def another() -> None:   # another command, which does not wait
+            with locked(store / ARXIV_LOCK, "arXiv is being asked", 0.0):
+                seen.append("free")
+
+        def slow(url: str, label: str) -> bytes:
+            seen.append(raises(another, "being asked"))
+            moved[0] += 40   # longer than the interval
+            return b"answer"
+        with mock.patch.object(time, "sleep", side_effect=lambda seconds: moved.__setitem__(0, moved[0] + seconds)), \
+                mock.patch.object(time, "time", side_effect=lambda: real() + moved[0]), \
+                mock.patch.object(module, "browser_get", side_effect=slow):
+            use_store(store)
+            _stopped.clear()
+            _last_arxiv[0] = 0.0
+            try:
+                answer = arxiv_get("https://export.arxiv.org/api/query?id_list=x")
+                left = read_services(store)["export.arxiv.org"]["next_at"] - time.time()
+            finally:
+                use_store(None)
+                _last_arxiv[0] = 0.0
+        another()
+        return answer == b"answer" and seen == [True, "free"] and ARXIV_INTERVAL - 1 < left <= ARXIV_INTERVAL
+
+    @check("new_store_raced", "the first save in a new store that finds another command's work there writes nothing over it "
+                              "and asks to be run again")
+    def _():
+        root, local, real = temporary / "raced", temporary / "raced.pdf", render_summary
+        local.write_bytes(b"%PDF-1.4 the study\n%%EOF")
+        save = lambda **more: save_study("10.1509/jmr.13.0350", root, **more)
+        saved = []
+
+        def overtaken(*args):   # another command saves the same work after this save was planned
+            if not saved:
+                saved.append(None)
+                save(want_document=False)
+                saved[:] = [{p: p.read_bytes() for p in root.rglob("*.*") if p.is_file()}]
+            return real(*args)
+
+        def first():
+            with mock.patch.object(module, "render_summary", side_effect=overtaken):
+                return save(add_files=(str(local),))
+        net = lambda: network({"doi:10.1509/jmr.13.0350": work_doi})
+        stopped = raises(lambda: run(net(), first), "meanwhile; run this save again")
+        kept = len(saved[0]) >= 2 and all(p.read_bytes() == data for p, data in saved[0].items())
+        return stopped and kept and run(net(), lambda: save(add_files=(str(local),)))["record"]["document"]
 
     @check("s2_supplement", "Semantic Scholar's open access PDF is tried after OpenAlex's copies and before CORE")
     def _():
@@ -4892,7 +5015,7 @@ def run_self_test(work: Path) -> int:
         return (record["document"] == "" and record["document_search"]["checked"] == "2026-11-26"
                 and record["document_search"]["tried"] == [{"source": "CORE", "url": "",
                                                             "result": "no record of the DOI with a copy"}]
-                and result["files"] == ["10.1509_jmr.13.0350.study.json", "SUMMARY_10.1509_jmr.13.0350.md"]
+                and result["files"] == ["SUMMARY_10.1509_jmr.13.0350.md", "10.1509_jmr.13.0350.study.json"]
                 and record["references_search"]["result"] == "no reference list was found")
 
     @check("search_incomplete", "a platform or site that refuses for now is named apart from one without a copy, in the "

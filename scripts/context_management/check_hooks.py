@@ -212,9 +212,24 @@ def command_words(handler) -> list:
     return lines
 
 
+def runs_hook(harness: str, words: list) -> bool:
+    """Whether a command line runs context_hooks.py with the two options it stops without."""
+    at = next((n for n, word in enumerate(words) if re.split(r"[/\\]", word)[-1] == "context_hooks.py"), None)
+    if at is None:
+        return False
+
+    def value(option):
+        rest = words[at + 1:]
+        return next((word.partition("=")[2] if "=" in word else "".join(rest[n + 1:n + 2]) for n, word in enumerate(rest)
+                     if word.partition("=")[0] == option), "")
+    root = value("--project-root")
+    return value("--harness") == harness and bool(root) and not root.startswith("--")
+
+
 def git_hook(harness: str, data) -> str:
     """What a hook file does when an agent sends a Git command that changes something: "on" when a PreToolUse handler
-    refuses it in every shell tool, "off" when one lets it through by GIT_FLAG, and "none" when no handler looks."""
+    refuses it in every shell tool, "off" when one lets it through by GIT_FLAG, and "none" when no handler looks, also
+    because it lacks an option that context_hooks.py needs."""
     hooks = data.get("hooks") if isinstance(data, dict) and data.get("disableAllHooks") is not True else None
     groups = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
     refused, allowed = set(), set()
@@ -225,9 +240,8 @@ def git_hook(harness: str, data) -> str:
         except (re.error, TypeError):
             continue
         for handler in handlers if isinstance(handlers, list) else []:
-            lines = [words for words in command_words(handler)
-                     if any(re.split(r"[/\\]", word)[-1] == "context_hooks.py" for word in words)]
-            if lines:
+            lines = command_words(handler)
+            if lines and all(runs_hook(harness, words) for words in lines):
                 (allowed if any(GIT_FLAG in words for words in lines) else refused).update(tools)
     return "on" if refused == SHELL_TOOLS[harness] else "off" if allowed and not refused else "none"
 
@@ -257,7 +271,8 @@ def git_row(harness: str, root: Path, data):
     if state == "off":
         return "PASS", name, f"OFF, by {GIT_FLAG} in the hook file: agents can commit, push and open pull requests", ""
     if state == "none":
-        return "FAIL", name, "no PreToolUse handler reads the commands of every shell tool, so no Git command is refused", (
+        return "FAIL", name, ("no PreToolUse handler runs context_hooks.py, with its options, for every shell tool, so no "
+                              "Git command is refused"), (
             f"install the hooks again with --install {harness} --replace --apply")
     return "PASS", name, "on: Git and gh commands that change something are refused", ""
 
@@ -782,6 +797,14 @@ def run_self_test(work: Path) -> int:
             states[harness, "none: broken"] = git_hook(harness, {"hooks": {"PreToolUse": [{"matcher": "(", "hooks": 1}, 2]}})
         states["claude", "none: one shell tool"] = git_hook("claude", {"hooks": {"PreToolUse": [
             {**wanted["claude"]["hooks"]["PreToolUse"][0], "matcher": "Bash"}]}})
+        for harness in HOOK_FILES:
+            for option in ("--harness", "--project-root"):   # context_hooks.py stops without either one
+                hooks = json.dumps(wanted[harness]["hooks"]["PreToolUse"])
+                states[harness, f"none: no {option}"] = git_hook(harness, {"hooks": {"PreToolUse": json.loads(
+                    hooks.replace(option, "--part"))}})
+            other = json.dumps(wanted[harness]).replace(f"--harness {harness}", "--harness x").replace(
+                f'"--harness", "{harness}"', '"--harness", "x"')
+            states[harness, "none: another harness"] = git_hook(harness, json.loads(other))
         states["claude", "none: disabled"] = git_hook("claude", {**wanted["claude"], "disableAllHooks": True})
         wrong = {key: state for key, state in states.items() if state != re.split(r"\W", key[1])[0]}
         # Codex runs its command as plain text, so a project folder with a space is refused before this check.

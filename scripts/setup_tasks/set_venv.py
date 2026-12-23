@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -51,6 +52,19 @@ def self_test(folder: Path, expect: P.Expect) -> None:
     other = P.I.stand_in_venv(folder / "other")
     status, _ = P.attempt(build, root, parse_args(["--venv", str(other)]))
     expect("switch_refused", status == 2 and P.files(root) == before, "another venv in the workspace is a conflict")
+
+    # On Linux both venvs' python can be a link to one base Python; they are still two venvs.
+    real, base = os.path.realpath, str(folder / "base" / "python")
+    ours = {os.path.normcase(V.venv_interpreter(str(path))) for path in (venv, other)}
+    os.path.realpath = lambda value, *args, **more: base if os.path.normcase(os.path.abspath(value)) in ours else real(
+        value, *args, **more)
+    try:
+        linked, _ = P.attempt(build, root, parse_args(["--venv", str(other)]))
+        again, _ = P.attempt(build, root, parse_args(["--venv", str(venv.parent / "." / venv.name)]))
+    finally:
+        os.path.realpath = real
+    expect("linked_venv_refused", linked == 2 and again == 0 and P.files(root) == before,
+           f"another venv that links to the same base Python is a conflict too, the same one spelled otherwise is not ({linked}, {again})")
 
     root = P.sample_project(folder / "terminal", {V.WINDOWS_TERMINAL_ENV: {"PROJECT_PYTHON_VENV": str(other)}})
     status, lines = P.attempt(build, root, parse_args(["--venv", str(venv)]))

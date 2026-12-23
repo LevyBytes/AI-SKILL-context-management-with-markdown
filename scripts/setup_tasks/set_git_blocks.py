@@ -38,7 +38,8 @@ def hook_state(root: Path, harness: str) -> tuple[str, str]:
                         f"{trusted}, which check_hooks.py checks")
     ours = "context_hooks.py" in json.dumps(data)   # replaced; anyone else's hooks are left for the owner to compare
     what = f"its hook file lets agents change Git, with {P.V.GIT_FLAG}" if state == "off" else (
-        "its hook file has no PreToolUse handler that reads every shell command" if ours else "no hook refuses Git commands")
+        "its hook file has no PreToolUse handler that runs context_hooks.py, with its options, for every shell tool" if ours
+        else "no hook refuses Git commands")
     return "OPEN", (f"{harness}: {what}. Once the owner approves, run {f'{copy}, then ' if problem else ''}{install}"
                     f"{' --replace' if ours else ''} --apply")
 
@@ -71,7 +72,7 @@ def self_test(folder: Path, expect: P.Expect) -> None:
     scripts, hooks = root / "context" / "scripts", root / P.V.HOOK_FILES["codex"]
 
     def hook_file(event: str, flag: str = "") -> bytes:
-        handler = {"type": "command", "command": f"python context_hooks.py {flag}".strip()}
+        handler = {"type": "command", "command": f"python context_hooks.py --harness codex --project-root . {flag}".strip()}
         return P.I.json_bytes({"hooks": {event: [{"hooks": [handler]}]}})
     steps = [said(root, "codex")]
     hooks.parent.mkdir()

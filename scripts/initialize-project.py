@@ -495,7 +495,7 @@ def plan_workspace(plan: Plan, manifest: dict[str, Any]) -> None:
             if not isinstance(current, str) or not isinstance(wanted, str):
                 return False
             try:
-                return V.canonical(V.expand_workspace_value(current, folder_paths)) == V.canonical(
+                return V.interpreter_path(V.expand_workspace_value(current, folder_paths)) == V.interpreter_path(
                     V.expand_workspace_value(wanted, folder_paths))
             except ValueError:
                 return False
@@ -712,6 +712,18 @@ def plan_launcher(plan: Plan, manifest: dict[str, Any]) -> None:
         plan.conflict(path, "the launcher differs from the one the template gives; compare and merge them by hand")
 
 
+def plan_folder(plan: Plan, folder: Path) -> None:
+    """Plan a folder that does not exist yet, or a conflict where a file holds its place or that of a folder above it."""
+    if folder.is_dir():
+        return
+    taken = next((path for path in (folder, *folder.parents) if os.path.lexists(path)), None)
+    if taken is not None and not taken.is_dir():
+        plan.conflict(taken, "a file is where a folder must be; move it or choose another folder")
+        return
+    plan.folders.append(folder)
+    plan.act("MKDIR", folder)
+
+
 def plan_folders(plan: Plan, manifest: dict[str, Any]) -> None:
     wanted: list[Path] = []
     if not plan.root.is_dir():
@@ -730,9 +742,7 @@ def plan_folders(plan: Plan, manifest: dict[str, Any]) -> None:
             else:
                 plan.actions.append(("NOTE", f"{provider} temp folder {temp} is outside the context root; create it yourself"))
     for folder in dict.fromkeys(wanted):
-        if not folder.is_dir():
-            plan.folders.append(folder)
-            plan.act("MKDIR", folder)
+        plan_folder(plan, folder)
 
 
 def manifest_skill_links(manifest: dict[str, Any]) -> list[dict[str, str]]:
@@ -969,6 +979,7 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
     def document(path: Path, body: str, kind: str, description: str) -> None:
         rendered[path] = FRONTMATTER.render(body, stamp, kind, description)
 
+    own_sections = harness_sections if parity else list(V.OWN_SECTIONS)
     hand_maintained = context.get("router_ownership") == "hand-maintained"
     owned = "no sections" if parity and not harness_sections else names_text(harness_sections or V.OWN_SECTIONS)
     seeded: dict[Path, str] = {}
@@ -1021,6 +1032,11 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
             if router_name in checkpoints:
                 values["__CHECKPOINT_PATH__"] = relative_link(router, checkpoints[router_name])
             text = template
+            if source:   # a section the agents share comes with the import
+                shared = [name for name in V.OWN_SECTIONS if name not in own_sections]
+                for name in shared + (["Sections for __HARNESS__"] if not own_sections else []):
+                    text = re.sub(rf"(?ms)^## {re.escape(name)}\n.*?(?=^## |\Z)", "", text)
+                text = text.rstrip("\n") + "\n"
             text = text.replace("__TREE_ROUTES__", tree_routes)
             text = text.replace("__TASK_ROUTES__\n", task_routes(router, root, docs, form, plan.hook_clients))
             for token, value in values.items():
@@ -2487,6 +2503,27 @@ def run_self_test(work: Path) -> int:
             and not V.imported_files(read_text(shared_from), shared_from)
             and "identical in AGENTS.md and CLAUDE.md;" in read_text(shared_from),
             f"GEMINI.md imports AGENTS.md once and adds its own sections and checkpoint (sections {sections})",
+        )
+
+        # With one of the two sections shared, GEMINI.md leaves it out, and with both shared it only imports.
+        kept = {}
+        for count, own in enumerate((["Resume State"], [])):
+            base = temporary / f"routers-share-{count}"
+            manifest, root = fixture_manifest(base, "setup-manifest.template.json")
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            data["context"].update({"brief": filled_brief, "objectives": dict.fromkeys(filled_objectives, "Test the export plan.")})
+            data["context"]["router_parity"]["harness_sections"] = own
+            manifest.write_bytes(json_bytes(data))
+            status = initialize(manifest, root, apply=True, out=quiet)
+            gemini = read_text(root / "GEMINI.md")
+            report = V.validate_setup(manifest, root)
+            kept[count] = (status, [name for name, _ in V.router_sections(gemini)], "@./AGENTS.md" in gemini, [
+                check.status for check in report.checks if check.code == "router_imports"])
+        expect(
+            "init_gemini_own_sections",
+            [value[1:] for value in kept.values()] == [(["Sections for Gemini", "Resume State"], True, ["passed"]), ([], True, ["passed"])]
+            and kept[0][0] == 0,
+            f"GEMINI.md has only the sections that harness_sections names ({kept})",
         )
 
         # Separate: with no import and no shared sections declared, each agent gets a full router that may differ.
