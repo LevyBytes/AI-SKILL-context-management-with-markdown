@@ -2648,6 +2648,8 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
         manifest["context"]["router_imports"] = {"GEMINI.md": "AGENTS.md"}
         if mutation == "router-import-in-parity":
             manifest["context"]["router_parity"]["routers"].append("GEMINI.md")
+        if mutation == "router-import-parity-text":
+            manifest["context"]["router_parity"] = "AGENTS.md"
     if mutation in {"routers-differ", "routers-differ-unrouted"}:
         # Each agent has its own context: Claude Code's router leaves out a document that Codex's still routes.
         manifest["context"]["router_parity"] = None
@@ -2707,6 +2709,7 @@ ROUTER_IMPORTS = {
     "router-import-comment-too": ("<!-- This file has @./AGENTS.md in it. -->\n\n@./AGENTS.md", ""),
     "router-import-repeats-shared": ("@./AGENTS.md", "## Shared Routes\n\n- A copy of a section AGENTS.md already brings.\n\n"),
     "router-import-in-parity": ("@./AGENTS.md", ""),
+    "router-import-parity-text": ("@./AGENTS.md", ""),
 }
 FIXTURE_TOOL = (
     '"""Fixture project tool."""\nimport argparse\n\n'
@@ -3004,6 +3007,7 @@ def run_self_test(work: Path) -> int:
         ("router-import-comment-too", "router-import-comment-too", "router_imports"),
         ("router-import-repeats-shared", "router-import-repeats-shared", "router_imports"),
         ("router-import-in-parity", "router-import-in-parity", "manifest_shape"),
+        ("router-import-parity-text", "router-import-parity-text", "manifest_shape"),
         ("valid-routers-differ", "routers-differ", None),
         ("routers-differ-unrouted", "routers-differ-unrouted", "main_document_routes"),
         ("shared-checkpoint", "shared-checkpoint", "router_checkpoints"),
@@ -3060,6 +3064,7 @@ def run_self_test(work: Path) -> int:
         "router-import-comment-too": {"router_imports"},
         "router-import-repeats-shared": {"router_imports"},
         "router-import-in-parity": {"manifest_shape"},
+        "router-import-parity-text": {"manifest_shape"},
         "routers-differ-unrouted": {"main_document_routes"},
         "shared-checkpoint": {"router_checkpoints"},
         "unfilled-placeholder": {"context_placeholders"},

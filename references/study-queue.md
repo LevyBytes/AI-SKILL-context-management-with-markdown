@@ -52,7 +52,7 @@ A CAPTCHA, a sign-in page, HTTP 403, 429 or 503, or an "unusual traffic" page is
 2. Tell the owner what the page shows, and wait. The service gets no request, at any of its hosts, for any work and from any queue on the same store, until the owner answers. Do not reload the page, try another address of the service or change search engine to get around it.
 3. When the owner has cleared it, record their words: `allow --service <service> --words <the owner's words>`. The works it held go back to where they were.
 
-A platform API that refuses is stopped the same way, and nothing is retried. The refusals, the owner's intervals and each service's next free time are kept in the store's `.study_services.json`, so two projects never ask one service sooner than one would.
+A platform API that refuses is stopped the same way, and nothing is retried. The refusals, the owner's intervals and each service's next free time are kept in the store's `.study_services.json`, so two projects never ask one service sooner than one would: a command takes its turn only as it starts, and checks again for a refusal after its wait. A queue file from an earlier version moves its own stops and intervals there when a command next opens it.
 
 ## Check that a file is the study
 

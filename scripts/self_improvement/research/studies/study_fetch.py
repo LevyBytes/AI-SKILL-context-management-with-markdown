@@ -1073,16 +1073,25 @@ def refusal_of(root: Path, name: str) -> str:
         name, stop["when"], stop["sign"])
 
 
-def take_turn(root: Path, name: str, shortest: float, longest: Optional[float] = None) -> float:
-    """Take a service's next free time in the store's record and return the seconds to wait for it. The turn after it
-    starts at random from shortest to longest seconds later. A clock set back never makes a wait longer than that."""
+def take_turn(root: Path, name: str, shortest: float, longest: Optional[float] = None,
+              told: Optional[Callable] = None) -> None:
+    """Wait for a service's next free time in the store's record and take it; the turn after it starts at random from
+    shortest to longest seconds later. A turn is taken only as it starts: of several commands that waited for one time,
+    one goes and the others wait again. told is given the seconds before each wait. A clock set back never makes a wait
+    longer than longest. The caller checks after it that the service has not refused a request meanwhile."""
     longest = shortest if longest is None else longest
-    with services(root) as entries:
-        entry, now = service_entry(entries, name), time.time()
-        start = max(now, min(entry["next_at"], now + longest))
-        entry["last"] = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(start))
-        entry["next_at"] = start + random.uniform(shortest, longest)
-        return start - now
+    while True:
+        with services(root) as entries:
+            entry, now = service_entry(entries, name), time.time()
+            entry["next_at"] = min(entry["next_at"], now + longest)
+            wait = entry["next_at"] - now
+            if wait <= 0:
+                entry["last"] = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now))
+                entry["next_at"] = now + random.uniform(shortest, longest)
+                return
+        if told:
+            told(wait)
+        time.sleep(wait)
 
 
 def turn_ended(root: Path, name: str, shortest: float, longest: Optional[float] = None) -> None:
@@ -1148,9 +1157,7 @@ def _reserve(last: list, interval: float, sleep: Optional[Callable], clock: Opti
     """Wait for this caller's turn: turns start at least interval seconds apart, however many threads ask, and however
     many commands on the store that use_store names."""
     if _store[0] is not None and _store[1] and len(last) > 1 and sleep is None and clock is None:
-        wait = take_turn(_store[0], last[1], interval)
-        if wait > 0:
-            time.sleep(wait)
+        take_turn(_store[0], last[1], interval)
         return
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     with _pace_lock:
@@ -1253,20 +1260,20 @@ def browser_get(url: str, label: str = "arXiv", accept: Optional[str] = None, **
 
 def arxiv_get(url: str, sleep: Optional[Callable] = None, clock: Optional[Callable] = None):
     """Send one request to arXiv's API and return browser_get's bytes. Requests go one at a time from any thread,
-    ARXIV_INTERVAL seconds after the previous one ends, as arXiv's API terms ask, also when another command on the store
-    sent it. A refusal, HTTP 403, 429 or 503, is never retried: no later arXiv request is sent in this process, and each
-    raises the reason instead."""
+    ARXIV_INTERVAL seconds after the previous one ends, as arXiv's API terms ask. One that another command on the store
+    sent counts from its start, and from its end once it has ended. A refusal, HTTP 403, 429 or 503, is never retried: no
+    later arXiv request is sent in this process, and each raises the reason instead."""
     store = _store[0] if _store[1] and sleep is None and clock is None else None
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     with _arxiv_lock:
         check_service(url)
-        shared = take_turn(store, "export.arxiv.org", ARXIV_INTERVAL) if store is not None else 0.0
-        if shared > 0:
-            sleep(shared)
+        if store is not None:
+            take_turn(store, "export.arxiv.org", ARXIV_INTERVAL)
         now = clock()
         start = _last_arxiv[0] + ARXIV_INTERVAL if _last_arxiv[0] else now
         if start > now:
             sleep(start - now)
+        check_service(url)  # another command may have met a refusal during the wait
         try:
             return browser_get(url, "arXiv")
         except Refused as err:
@@ -3448,9 +3455,10 @@ def run_self_test(work: Path) -> int:
                                     module.http_get(url, label))
         same = mock.patch.object(module, "check_identity", side_effect=lambda record, data, source="", version=None: {
             "verdict": "match", "version": version or "unknown", "why": []})
-        clock = time   # the real module, whose name the fake one takes
+        clock, waited = time, []   # the real module, whose name the fake one takes; a faked wait moves its clock on
         with offline, browser, same, patch, mock.patch.object(module, "time") as fake_time:
-            fake_time.time.side_effect, fake_time.localtime.side_effect = clock.time, clock.localtime
+            fake_time.time.side_effect, fake_time.localtime.side_effect = lambda: clock.time() + sum(waited), clock.localtime
+            fake_time.sleep.side_effect = waited.append
             fake_time.monotonic.return_value = 100.0
             fake_time.strftime.return_value = "2026-11-26"
             return func()
@@ -4699,17 +4707,40 @@ def run_self_test(work: Path) -> int:
     @check("shared_services", "requests from two commands on a store start an API's interval apart, a refusal one queue "
                               "recorded stops the other's requests, a plan writes nothing, and a damaged record stops all")
     def _():
-        store, waits = temporary / "services", []
+        store, waits, real, during = temporary / "services", [], time.time, []
         store.mkdir()
-        with mock.patch.object(time, "sleep", side_effect=waits.append):
+
+        def wait(seconds: float) -> None:
+            waits.append(seconds)
+            if during:   # what another command does during this wait, ending as the wait does
+                during.pop()()
+        clock = lambda: real() + sum(waits)
+        with mock.patch.object(time, "sleep", side_effect=wait), mock.patch.object(time, "time", side_effect=clock):
             for _ in range(2):
                 use_store(store)
                 _last_openaire[0] = 0.0   # as in a new process
                 _reserve(_last_openaire, OPENAIRE_INTERVAL, None, None)
+            paced, waits[:] = list(waits), []
+            # Two commands wait for one time: the other goes first, so this one waits a whole interval more.
+            during.append(lambda: take_turn(store, "api.openaire.eu", OPENAIRE_INTERVAL))
+            take_turn(store, "api.openaire.eu", OPENAIRE_INTERVAL)
+            together, waits[:] = list(waits), []
+            with services(store) as entries:
+                service_entry(entries, "export.arxiv.org")["next_at"] = time.time() + 9e6
+            take_turn(store, "export.arxiv.org", ARXIV_INTERVAL)
+            set_back, waits[:] = sum(waits), []
+            # A refusal that another command meets during the wait stops the request that waited.
+            def refused() -> None:
+                with services(store) as entries:
+                    service_entry(entries, "arxiv.org")["refused"] = {"when": "2026-12-23T07:00:00", "sign": "http-429"}
+            during.append(refused)
+            _stopped.clear()
+            _last_arxiv[0] = 0.0
+            with mock.patch.object(module, "browser_get", side_effect=AssertionError("arXiv was asked")):
+                held_back = raises(lambda: arxiv_get("https://export.arxiv.org/api/query?id_list=x"),
+                                   "until the owner allows it\\.$") and len(waits) == 1
             use_store(None)
-        with services(store) as entries:
-            entries["export.arxiv.org"] = {"next_at": time.time() + 9e6}
-        set_back = take_turn(store, "export.arxiv.org", ARXIV_INTERVAL)
+            _stopped.clear()
         with services(store) as entries:
             service_entry(entries, "example.test")["refused"] = {"when": "2026-12-23T07:00:00", "sign": "captcha", "note": ""}
         before = (store / SERVICES_FILE).read_bytes()
@@ -4724,8 +4755,9 @@ def run_self_test(work: Path) -> int:
         damaged = raises(lambda: check_service("https://www.example.test/a"), "is not the record of services")
         use_store(None)
         _stopped.clear()
-        return (len(waits) == 1 and OPENAIRE_INTERVAL - 5 < waits[0] <= OPENAIRE_INTERVAL and set_back <= ARXIV_INTERVAL
-                and stopped and unwritten and damaged)
+        return (len(paced) == 1 and OPENAIRE_INTERVAL - 5 < paced[0] <= OPENAIRE_INTERVAL and set_back <= ARXIV_INTERVAL + 1
+                and len(together) == 2 and together[1] > OPENAIRE_INTERVAL - 5 and held_back and stopped and unwritten
+                and damaged)
 
     @check("s2_supplement", "Semantic Scholar's open access PDF is tried after OpenAlex's copies and before CORE")
     def _():

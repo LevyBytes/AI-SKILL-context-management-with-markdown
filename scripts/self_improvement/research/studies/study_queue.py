@@ -168,15 +168,39 @@ class Queue:
             entry["refused"] = entry["refused"] or stop
             entry["refusals"].append(stop)
 
+    def move_services(self) -> None:
+        """Move the services that an earlier version kept in the queue file to the store's record: the stops it does not
+        have yet, and the owner's interval and next free time where it has none. A stop that was moved before, as after a
+        stop between the two files, is not set again."""
+        def key(stop: dict) -> tuple:
+            return stop["when"], stop["sign"], stop.get("note") or ""
+        if "services" not in self.data:
+            return
+        if self.data["services"]:
+            with fetch.services(self.store) as entries:
+                for name, old in self.data["services"].items():
+                    entry = fetch.service_entry(entries, name)
+                    moved = {key(stop) for stop in entry["refusals"]}
+                    if old["refused"] and key(old["refused"]) not in moved:
+                        entry["refused"] = entry["refused"] or old["refused"]
+                    entry["refusals"] = sorted(entry["refusals"] + [s for s in old["refusals"] if key(s) not in moved], key=key)
+                    if old["interval"] and not entry["interval"]:
+                        entry.update({k: old[k] for k in ("interval", "set") if k in old})
+                    entry["last"], entry["next_at"] = entry["last"] or old["last"], max(entry["next_at"], old["next_at"])
+        del self.data["services"]
+        self.save()
+
     def release(self) -> list:
-        """Put back the works held for a service that the owner has allowed since, in this queue or another one."""
+        """Put back the works held for a service that the owner has allowed since, in this queue or another one, or whose
+        stop the store no longer records."""
         waiting = [w for w in self.data["works"] if w["state"] == "refused" and w.get("held")]
         entries, back = fetch.read_services(self.store) if waiting else {}, []
         for work in waiting:
             entry = entries.get(work["held"]["service"]) or {}
             if not entry.get("refused"):
-                words = ((entry.get("refusals") or [{}])[-1].get("allowed") or {}).get("words", "")
-                event(work, "owner", "allowed {0} again: {1}".format(work["held"]["service"], words), work.pop("held")["before"])
+                name, allowed = work["held"]["service"], (entry.get("refusals") or [{}])[-1].get("allowed")
+                event(work, "owner" if allowed else "script", "allowed {0} again: {1}".format(name, allowed["words"]) if allowed
+                      else "the store no longer records that {0} is stopped".format(name), work.pop("held")["before"])
                 back.append(work)
         if back:
             self.save()
@@ -469,12 +493,10 @@ def request(queue: Queue, work: dict, address: str, query: str, again: str) -> d
     if earlier and not again:
         raise QueueError("Work {0} already asked for {1}, with the outcome {2}; give --again with why to ask again.".format(
             work["n"], address, earlier["outcome"]))
-    wait = fetch.take_turn(queue.store, service, *queue.interval(service))
-    if wait > 0:
-        print("waiting {0:.0f} s before the next request to {1}".format(wait, service), file=sys.stderr, flush=True)
-        time.sleep(wait)
-        if queue.refused(service):  # another queue on the store met a refusal meanwhile
-            raise QueueError(queue.refused(service) + ".")
+    fetch.take_turn(queue.store, service, *queue.interval(service), told=lambda wait: print(
+        "waiting {0:.0f} s before the next request to {1}".format(wait, service), file=sys.stderr, flush=True))
+    if queue.refused(service):  # another queue on the store met a refusal during the wait
+        raise QueueError(queue.refused(service) + ".")
     made = {"when": now(), "service": service, "address": address, "query": query or "", "outcome": None, "note": ""}
     if again:
         made["again"] = again
@@ -852,6 +874,7 @@ def build_parser() -> argparse.ArgumentParser:
 def run_command(args) -> None:
     with locked(args.queue):
         queue = Queue(args.queue, getattr(args, "out_dir", None))
+        queue.move_services()
         queue.release()
         for stopped in queue.data["works"]:
             if stopped["state"] in OPEN and stopped["offers"] and stopped["offers"][-1]["outcome"] == "saving":
@@ -944,7 +967,11 @@ def run_self_test(work: Path) -> int:
     work = Path(os.path.abspath(work))
     work.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix="study-queue-fixtures-", dir=work))
-    checks, sent, sleeps = [], [], []
+    checks, sent, sleeps, passed_time, real_time = [], [], [], [0.0], time.time
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        passed_time[0] += seconds   # the clock moves on by each wait, which takes no real time
     refusing = {}  # an address part and the HTTP code the faked platforms answer it with
     pages = {}  # "blog": the blog's bytes when they are not the usual ones; "served": the address that answers for it
 
@@ -1221,6 +1248,36 @@ def run_self_test(work: Path) -> int:
                 and back["events"][-1]["what"] == "allowed google again: solved it" and back["events"][-1]["by"] == "owner"
                 and "captcha" in cli(other, "report")[1])
 
+    @check("older_queue_keeps_stops", "a queue file that still holds its services, as an earlier version wrote it, brings "
+                                      "its stops and intervals to the store before anything else, and only once; a stop "
+                                      "that is gone from the store is not called the owner's word")
+    def _():
+        folder, store, _ = fresh("older", "10.5555/reviews")
+        cli(folder, "start", "--work", 1)
+        cli(folder, "interval", "--service", "author.example", "--seconds", 60, 90, "--words", "slowly")
+        cli(folder, "request", "--work", 1, "--address", copy)
+        cli(folder, "outcome", "--work", 1, "--result", "refused", "--sign", "captcha", "--note", "picture puzzle")
+        record, file = store / fetch.SERVICES_FILE, folder / "queue.json"
+        kept = json.loads(record.read_text(encoding="utf-8"))
+        older = dict(json.loads(file.read_text(encoding="utf-8")), services=kept)
+        record.unlink()
+        file.write_bytes(json.dumps(older).encode("utf-8"))
+        cli(folder, "status")
+        moved = json.loads(record.read_text(encoding="utf-8")) == kept and "services" not in Queue(file).data
+        still = state(folder)["state"]
+        cli(folder, "allow", "--service", "author.example", "--words", "solved it")
+        back = state(folder)["events"][-1]
+        file.write_bytes(json.dumps(older).encode("utf-8"))   # a stop came between the store's record and the queue file
+        cli(folder, "status")
+        again = state(folder)
+        file.write_bytes(json.dumps(dict(older, services={})).encode("utf-8"))
+        record.unlink()
+        cli(folder, "status")
+        gone = state(folder)["events"][-1]
+        return (moved and still == "refused" and back["by"] == "owner" and "solved it" in back["what"]
+                and again["state"] == "searching" and again["events"][-1]["what"] == back["what"]
+                and gone["by"] == "script" and "no longer records" in gone["what"])
+
     @check("platform_refusal_kept", "a platform's HTTP 429 or 403 is kept in the store: a later command, in a new "
                                     "process, sends it nothing, and a work without metadata waits")
     def _():
@@ -1489,7 +1546,8 @@ def run_self_test(work: Path) -> int:
                mock.patch.object(fetch, "platform_key", return_value=""),
                mock.patch.object(fetch, "project_keys", return_value=None),
                mock.patch.object(fetch, "_reserve"), mock.patch.object(fetch, "pause_before_work", return_value=0.0),
-               mock.patch.object(time, "sleep", side_effect=sleeps.append)]
+               mock.patch.object(time, "sleep", side_effect=sleep),
+               mock.patch.object(time, "time", side_effect=lambda: real_time() + passed_time[0])]
     try:
         for patch in patches:
             patch.start()
