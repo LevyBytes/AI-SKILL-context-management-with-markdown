@@ -479,7 +479,8 @@ def plan_workspace(plan: Plan, manifest: dict[str, Any]) -> None:
     if contract.get("automatic_python_activation") is not None:
         desired.append(("python.terminal.activateEnvironment", contract["automatic_python_activation"]))
     for key, value in desired:
-        merge_value(data, [*settings_path, key], value, added, conflicts)
+        if value is not None:  # a setup task leaves out what it does not set
+            merge_value(data, [*settings_path, key], value, added, conflicts)
     venv = V.python_venv(contract)
     venv_path = venv["path"] if isinstance(venv, dict) else None
     if venv_path is not None:
@@ -625,10 +626,15 @@ def plan_claude(plan: Plan, manifest: dict[str, Any]) -> None:
     before = copy.deepcopy(data)
     added: list[str] = []
     conflicts: list[str] = []
-    merge_value(data, ["env", "CLAUDE_CODE_TMPDIR"], native_path(contract.get("temp_dir")), added, conflicts, same_path_value)
-    merge_list(data, ["permissions", "additionalDirectories"], contract.get("access_roots", []), added, conflicts, V.canonical)
-    merge_value(data, ["permissions", "blockWritesOutsideWorkingDirectories"], contract.get("block_writes_outside"), added, conflicts)
-    merge_list(data, ["permissions", "deny"], contract.get("required_denials", []), added, conflicts)
+    # A setup task gives None for each setting it leaves alone.
+    if contract.get("temp_dir") is not None:
+        merge_value(data, ["env", "CLAUDE_CODE_TMPDIR"], native_path(contract["temp_dir"]), added, conflicts, same_path_value)
+    if contract.get("access_roots", []) is not None:
+        merge_list(data, ["permissions", "additionalDirectories"], contract.get("access_roots", []), added, conflicts, V.canonical)
+    if contract.get("block_writes_outside") is not None:
+        merge_value(data, ["permissions", "blockWritesOutsideWorkingDirectories"], contract["block_writes_outside"], added, conflicts)
+    if contract.get("required_denials", []) is not None:
+        merge_list(data, ["permissions", "deny"], contract.get("required_denials", []), added, conflicts)
     extra = V.settings_contract(contract.get("settings"), "providers.claude.settings", V.MANAGED_CLAUDE_SETTINGS) or {}
     for key, value in extra.items():
         merge_value(data, key.split("."), value, added, conflicts)
@@ -651,12 +657,15 @@ def plan_codex(plan: Plan, manifest: dict[str, Any]) -> None:
     added: list[str] = []
     conflicts: list[str] = []
     sandbox = ["sandbox_workspace_write"]
-    merge_value(data, [*sandbox, "exclude_tmpdir_env_var"], contract.get("exclude_tmpdir_env_var"), added, conflicts)
-    merge_list(data, [*sandbox, "writable_roots"], contract.get("access_roots", []), added, conflicts, V.canonical)
+    # A setup task gives None for each setting it leaves alone.
+    if contract.get("exclude_tmpdir_env_var") is not None:
+        merge_value(data, [*sandbox, "exclude_tmpdir_env_var"], contract["exclude_tmpdir_env_var"], added, conflicts)
+    if contract.get("access_roots", []) is not None:
+        merge_list(data, [*sandbox, "writable_roots"], contract.get("access_roots", []), added, conflicts, V.canonical)
     if contract.get("network_access") is not None:
         merge_value(data, [*sandbox, "network_access"], contract["network_access"], added, conflicts)
-    for variable in ("TEMP", "TMP"):
-        merge_value(data, ["shell_environment_policy", "set", variable], native_path(contract.get("temp_dir")), added, conflicts, same_path_value)
+    for variable in ("TEMP", "TMP") if contract.get("temp_dir") is not None else ():
+        merge_value(data, ["shell_environment_policy", "set", variable], native_path(contract["temp_dir"]), added, conflicts, same_path_value)
     extra = V.settings_contract(contract.get("settings"), "providers.codex.settings", V.MANAGED_CODEX_SETTINGS) or {}
     for key, value in extra.items():
         merge_value(data, key.split("."), value, added, conflicts)
@@ -877,11 +886,16 @@ def task_routes(router: Path, root: Path, docs: Path, form: CommandForm, clients
     )
 
 
-HARNESS_NAMES = {"claude.md": "Claude Code", "agents.md": "Codex"}
+HARNESS_NAMES = {"claude.md": "Claude Code", "agents.md": "Codex", "gemini.md": "Gemini"}
 
 
 def harness_name(router: str) -> str:
     return HARNESS_NAMES.get(Path(router).name.casefold(), Path(router).stem)
+
+
+def names_text(names: Any) -> str:
+    names = list(names)
+    return ", ".join(names[:-1]) + " and " + names[-1] if len(names) > 1 else "".join(names)
 
 
 # The brief's sections the manifest can fill through context.brief, and the placeholder each one replaces.
@@ -931,7 +945,12 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
     docs = docs_folder(root, context)
     checkpoints = {str(key): V.project_path(root, str(value)) for key, value in (context.get("checkpoints") or {}).items()}
     parity = context.get("router_parity") or {}
-    routers = [str(item) for item in parity.get("routers") or V.require_list(list(context["router_targets"].keys()), "routers")]
+    try:
+        imports = V.router_imports(context)
+    except ValueError as exc:
+        raise SetupError(str(exc)) from exc
+    repeating = [str(item) for item in parity.get("routers") or []]   # the routers that repeat the shared sections
+    routers = list(dict.fromkeys([*repeating, *(str(item) for item in context["router_targets"])]))
     strays = sorted(set(objectives) - set(routers))
     if strays:
         raise SetupError(f"context.objectives names {strays}, which are not routers; it takes {routers}")
@@ -944,23 +963,33 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
         rendered[path] = FRONTMATTER.render(body, stamp, kind, description)
 
     hand_maintained = context.get("router_ownership") == "hand-maintained"
-    owned = " and ".join(harness_sections) if harness_sections else "no sections"
-    router_list = ", ".join(routers[:-1]) + " and " + routers[-1] if len(routers) > 1 else "".join(routers)
+    owned = "no sections" if parity and not harness_sections else names_text(harness_sections or V.OWN_SECTIONS)
     seeded: dict[Path, str] = {}
     for kind in DEFAULTS:
         seeded.update(seeded_documents(kind, root, docs))
 
     if hand_maintained:
-        template = (ASSETS / "context-router.md.template").read_text(encoding="utf-8")
+        full_template = (ASSETS / "context-router.md.template").read_text(encoding="utf-8")
+        importing_template = (ASSETS / "importing-router.md.template").read_text(encoding="utf-8")
         for router_name in routers:
             router = V.project_path(root, router_name)
             harness = harness_name(router_name)
-            note = (
-                f"Hand-maintained router. Keep every section except {owned} identical in {router_list}; "
-                f"Setup fills initial objectives from owner approved text. After setup {harness} alone updates {owned} here."
-            )
-            if len(routers) == 1:
+            source = imports.get(router_name)
+            template = importing_template if source else full_template
+            updates = f"After setup {harness} alone updates {owned} here."
+            filled_by = "Setup fills initial objectives from owner approved text."
+            if source:
+                # Gemini CLI also imports a path it finds in a comment, so the note names the file without its @.
+                note = (f"Hand-maintained router. The shared sections come from {source}, which this file imports; edit them "
+                        f"there and never repeat one here. {filled_by} {updates}")
+            elif len(routers) == 1:
                 note = f"Hand-maintained router. After setup {harness} updates Current Objectives and Resume State."
+            elif router_name in repeating:
+                note = (f"Hand-maintained router. Keep every section except {owned} identical in {names_text(repeating)}; "
+                        f"{filled_by} {updates}")
+            else:
+                others = names_text(name for name in routers if name != router_name)
+                note = f"Hand-maintained router. It is {harness}'s own and can differ from {others}. {filled_by} {updates}"
             # The document routes in the owner's order: the tree documents as TREE_LINTS lists them, then the decisions.
             tree_routes = "\n".join(tree_route(router, root, docs, trees[kind][0], kind, form) for kind in TREE_TOOLS)
             values = {
@@ -968,6 +997,10 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
                 "__ROUTER_OWNERSHIP_NOTE__": note,
                 "__HARNESS__": harness,
             }
+            if source:
+                values["__IMPORT_LINE__"] = V.import_line(router, V.project_path(root, source))
+                values["__IMPORT_NAME__"], values["__IMPORT_HARNESS__"] = source, harness_name(source)
+                values["__OWN_SECTIONS__"] = owned
             if objectives.get(router_name):
                 values["__HARNESS_OBJECTIVE__"] = objectives[router_name]
             if tools_map is not None:
@@ -985,7 +1018,12 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
             text = text.replace("__TASK_ROUTES__\n", task_routes(router, root, docs, form, plan.hook_clients))
             for token, value in values.items():
                 text = text.replace(token, value)
-            document(router, text, "router", f"Open before starting or resuming {harness} work in this project.")
+            codex_router = next((name for name in routers if Path(name).name.casefold() == "agents.md"), None)
+            if harness == "Gemini" and not source and codex_router:
+                # Antigravity adds AGENTS.md to GEMINI.md whatever this file says, so Gemini needs to know which one is its own.
+                text = text.replace(f"<!-- {note} -->\n", f"<!-- {note} -->\n\nAntigravity also loads `{codex_router}`, which "
+                                    "holds Codex's context. Where the two differ, follow this file.\n", 1)
+            document(router, text, "router",f"Open before starting or resuming {harness} work in this project.")
     else:
         plan.actions.append(("NOTE", f"routers are generated from {context.get('router_source')}; run their regeneration workflow"))
 
@@ -1009,13 +1047,15 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
             return ", ".join(f"`{item}`" for item in roots)
 
         access = "\n".join(
-            ([] if V.cli_only(manifest) else [
+            ([] if "claude" not in providers else [
                 f"- Claude Code access roots: {roots_text(providers['claude']['access_roots'])}. Claude Code edits and writes only inside workspace folders, so each of its access roots is also a workspace folder.",
                 f"- Claude Code temp files: `{native_path(providers['claude']['temp_dir'])}`.",
-            ]) + [
+            ]) + ([] if "codex" not in providers else [
                 f"- Codex writable roots: {roots_text(providers['codex']['access_roots'])}. Each is also a workspace folder or inside one.",
                 f"- Codex TEMP and TMP: `{native_path(providers['codex']['temp_dir'])}`.",
-            ]
+            ])
+            or ["- Each agent's project settings hold its access roots and temp folder: `.claude/settings.json` for "
+                "Claude Code and `.codex/config.toml` for Codex."]
         )
         text = (ASSETS / "project-brief.md.template").read_text(encoding="utf-8")
         text = text.replace("__PROJECT_NAME__", identity).replace("__WORKSPACE_ROOTS__", "\n".join(lines))
@@ -1459,6 +1499,9 @@ def fixture_manifest(
     if not launcher:
         manifest["paths"]["launcher"] = None
         manifest["launcher"]["enabled"] = False
+    # The templates declare a terminal; a sample has one only when its test asks for it.
+    manifest["workspace"]["terminal"] = None
+    manifest["workspace"]["automatic_python_activation"] = None
     if terminal:
         manifest["workspace"]["terminal"] = {
             "profile_name": FIXTURE_PROFILE,
@@ -1691,11 +1734,12 @@ def run_self_test(work: Path) -> int:
             "and the record opens with the standard and no rules",
         )
         headers = {
-            "AGENTS.md": "router", "CLAUDE.md": "router", "PROJECT_BRIEF.md": "project-brief",
+            "AGENTS.md": "router", "CLAUDE.md": "router", "GEMINI.md": "router", "PROJECT_BRIEF.md": "project-brief",
             "context/DEFINITIONS.md": "definitions",
             "context/FEATURES.md": "features", "context/BLOCKERS.md": "blockers", "context/GOTCHA.md": "gotcha", "context/DEBRIEF.md": "debrief",
             "context/VULNERABILITIES.md": "vulnerabilities", "context/UNIVERSAL.md": "universal",
             "context/OWNER_DECISIONS.md": "owner-decisions", "context/CHECKPOINT_CLAUDE.md": "checkpoint", "context/CHECKPOINT_CODEX.md": "checkpoint",
+            "context/CHECKPOINT_GEMINI.md": "checkpoint",
         }
         expect(
             "init_document_frontmatter",
@@ -1856,11 +1900,11 @@ def run_self_test(work: Path) -> int:
         status = initialize(manifest, root, apply=True, out=quiet)
         codes = failed_codes(manifest, root)
         docs = sorted(item.name for item in (root / "context").iterdir()) if (root / "context").is_dir() else []
-        loose = sorted(item.name for item in root.glob("*.md") if item.name not in ("AGENTS.md", "CLAUDE.md", "PROJECT_BRIEF.md"))
+        loose = sorted(item.name for item in root.glob("*.md") if item.name not in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "PROJECT_BRIEF.md"))
         expect(
             "init_split_root",
             status == PLACEHOLDERS_LEFT and codes == {"context_placeholders"} and not loose
-            and docs == ["BLOCKERS.md", "CHECKPOINT_CLAUDE.md", "CHECKPOINT_CODEX.md", "DEBRIEF.md", "DEFINITIONS.md", "FEATURES.md","GOTCHA.md", "OWNER_DECISIONS.md", "TASKS.json", "TOOLS", "TOOLS.yaml", "UNIVERSAL.md", "VULNERABILITIES.md", "manuals", "scripts"],
+            and docs == ["BLOCKERS.md", "CHECKPOINT_CLAUDE.md", "CHECKPOINT_CODEX.md", "CHECKPOINT_GEMINI.md", "DEBRIEF.md", "DEFINITIONS.md", "FEATURES.md","GOTCHA.md", "OWNER_DECISIONS.md", "TASKS.json", "TOOLS", "TOOLS.yaml", "UNIVERSAL.md", "VULNERABILITIES.md", "manuals", "scripts"],
             f"setup with separate context and source roots leaves only placeholders and starts context/ with the main documents (failed {sorted(codes)}, docs {docs}, loose {loose})",
         )
 
@@ -2330,7 +2374,8 @@ def run_self_test(work: Path) -> int:
         # fresh setup ends with nothing failed and exit 0; bad values are refused before writing.
         filled_brief = {"purpose": "Plan the fixture's exports.", "boundaries": "Only the fixture folder changes.",
                         "publication": "Nothing is published."}
-        filled_objectives = {"AGENTS.md": "Draft the export plan.", "CLAUDE.md": "Review the export plan."}
+        filled_objectives = {"AGENTS.md": "Draft the export plan.", "CLAUDE.md": "Review the export plan.",
+                             "GEMINI.md": "Test the export plan."}
         base = temporary / "brief-filled"
         manifest, root = fixture_manifest(base, "setup-manifest.template.json")
         data = json.loads(manifest.read_text(encoding="utf-8"))
@@ -2349,7 +2394,8 @@ def run_self_test(work: Path) -> int:
         refusals = []
         for name, change in (
             ("objective-two-lines", {"objectives": {"CLAUDE.md": "one\ntwo"}}),
-            ("objective-not-router", {"objectives": {"GEMINI.md": "Plan."}}),
+            ("objective-not-router", {"objectives": {"OTHER.md": "Plan."}}),
+            ("import-not-router", {"router_imports": {"GEMINI.md": "OTHER.md"}}),
             ("brief-placeholder", {"brief": {"purpose": "__PURPOSE_AND_NON_GOALS__"}}),
             ("brief-unknown", {"brief": {"audience": "Owners."}}),
         ):
@@ -2361,10 +2407,47 @@ def run_self_test(work: Path) -> int:
         expect(
             "init_brief_and_objectives",
             status == 0 and not codes and written_ok and all(refusals),
-            "context.brief and context.objectives fill the brief, both routers and a first checkpoint that says setup "
+            "context.brief and context.objectives fill the brief, the routers and a first checkpoint that says setup "
             "only, so setup ends with nothing failed and exit 0; an objective of two lines or for a router that does not "
-            f"exist, a placeholder and an unknown brief key are refused (exit {status}, failed {sorted(codes)}, written "
-            f"{written_ok}, refusals {refusals})",
+            "exist, an import of a router that does not exist, a placeholder and an unknown brief key are refused "
+            f"(exit {status}, failed {sorted(codes)}, written {written_ok}, refusals {refusals})",
+        )
+
+        # Shared: GEMINI.md imports AGENTS.md once and adds Gemini's own sections, with nothing said twice.
+        gemini, shared_from = read_text(root / "GEMINI.md"), root / "AGENTS.md"
+        sections = [name for name, _ in V.router_sections(gemini)]
+        expect(
+            "init_gemini_shares",
+            V.imported_files(gemini, root / "GEMINI.md") == [V.canonical(shared_from)] and "\n@./AGENTS.md\n" in gemini
+            and sections == ["Sections for Gemini", *V.OWN_SECTIONS]
+            and "Its Current Objectives and Resume State belong to Codex; Gemini uses the ones below instead." in gemini
+            and "- Test the export plan." in gemini and "(context/CHECKPOINT_GEMINI.md)" in gemini
+            and "Current objective: Test the export plan." in read_text(root / "context" / "CHECKPOINT_GEMINI.md")
+            and not V.imported_files(read_text(shared_from), shared_from)
+            and "identical in AGENTS.md and CLAUDE.md;" in read_text(shared_from),
+            f"GEMINI.md imports AGENTS.md once and adds its own sections and checkpoint (sections {sections})",
+        )
+
+        # Separate: with no import and no shared sections declared, each agent gets a full router that may differ.
+        base = temporary / "routers-separate"
+        manifest, root = fixture_manifest(base, "setup-manifest.template.json")
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data["context"].update({"brief": filled_brief, "objectives": filled_objectives, "router_imports": {}, "router_parity": None})
+        manifest.write_bytes(json_bytes(data))
+        status = initialize(manifest, root, apply=True, out=quiet)
+        texts = {name: read_text(root / name) for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md")}
+        same_headings = len({tuple(name for name, _ in V.router_sections(text)) for text in texts.values()}) == 1
+        router = root / "GEMINI.md"
+        router.write_text(texts["GEMINI.md"].replace("## Project Brief", "## Gemini Rules\n\n- Only Gemini reads this.\n\n## Project Brief"),
+                          encoding="utf-8", newline="\n")
+        codes = failed_codes(manifest, root)
+        expect(
+            "init_routers_separate",
+            status == 0 and not codes and same_headings and not V.imported_files(texts["GEMINI.md"], router)
+            and all("can differ from" in text for text in texts.values())
+            and [name for name, text in texts.items() if "Antigravity also loads `AGENTS.md`" in text] == ["GEMINI.md"],
+            "with router_imports empty and router_parity null each agent gets a full router, and one that then differs "
+            f"still validates (exit {status}, failed {sorted(codes)}, same headings at first {same_headings})",
         )
 
         # A portable VS Code that is not on PATH: launcher.code_exe goes into the launcher as given; a path that is not

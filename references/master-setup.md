@@ -8,7 +8,7 @@ Start with [setup and recovery](setup-readiness.md) for scope, prior decisions a
 
 Master setup can prepare a new machine or complete an existing one. Choose the tools, account links, project layout and hooks separately. A project for Codex CLI alone does not require VS Code or Claude Code.
 
-1. The path variables `DEVROOT` (projects and development files), `DEVSKILLS` (skills) and `DEVTOOLS` (tools), first, because everything after them lives in their folders. Setup cannot go on without them.
+1. The path variables `DEVROOT` (projects and development files), `DEVSKILLS` (skills), `DEVTOOLS` (tools) and `RESEARCH` (the research store every project shares, `$DEVROOT/RESEARCH` by default), first, because everything after them lives in their folders. Setup cannot go on without them. Every project setup makes lists `RESEARCH` as a workspace folder and a write root for both agents, so no project links or copies the store; see [Research store](research-store.md).
 2. Python 3.12 or newer and the tools' venv, which runs the skill's scripts and every project command setup writes. While it has none, setup asks which venv to use: Enter makes `$DEVTOOLS/Python/venvs/cm`, and an existing venv's folder is used instead and saved in `$DEVTOOLS/cm-setup/tools-venv.txt`, so later runs use it without asking. A project shares this venv unless the owner asks for another ([Project venv](project-venv.md)).
 3. Setup offers missing tools. You can decline VS Code, Git, Claude Code or Codex individually or identify an existing installation.
 4. VS Code extensions. Set `vscode_extensions` to `claude` or `codex` for one client, `y` for both or `n` for neither. Select hooks separately.
@@ -16,7 +16,8 @@ Master setup can prepare a new machine or complete an existing one. Choose the t
 6. On Windows, Git Bash named for Claude Code when Claude Code would not find it by itself.
 7. Setup copies the skill into `$DEVSKILLS` when needed. The `skills` answer selects all, none or named skills for the account. When linking, `skill_harnesses` selects `claude`, `codex` or `both`. See [Skill links](skill-links.md).
 8. A project, from a manifest that setup writes from the answers and passes to `scripts/initialize-project.py`, as [Initialization](initialization.md) describes; the manifest stays in the project's `work/<stamp>_context_setup/` folder with the setup report. Two questions choose the project's venv: `project_venv`, "Do you have an already existing venv you would like to use for this project?", answered with the venv's folder or n, and on n `project_venv_create`, "Would you like to create a new venv for this project at `$DEVROOT/Python/venvs/<project name>`?". Setup makes that venv with `python -m venv` and changes no PATH; n to both shares the tools venv.
-   For Codex CLI alone, set `project_mode` to `codex-cli`. The project gets `AGENTS.md`, a Codex checkpoint and Codex configuration alongside shared records and tools. Setup omits Claude files, the VS Code workspace and the launcher. Omit `workspace_file`, `objective_claude` and `codex_clients` in this mode. Project skill links target Codex alone. Omit `project_mode` for the full workspace.
+   For Codex CLI alone, set `project_mode` to `codex-cli`. The project gets `AGENTS.md`, a Codex checkpoint and Codex configuration alongside shared records and tools. Setup omits Claude files, the VS Code workspace and the launcher. Omit `workspace_file`, `objective_claude`, `gemini`, `objective_gemini`, `agent_context` and `codex_clients` in this mode. Project skill links target Codex alone. Omit `project_mode` for the full workspace.
+   In a full workspace, `gemini` (`y` by default) writes `GEMINI.md` and its checkpoint for Google's agents, Antigravity and Gemini CLI. Setup installs neither of them, and their settings, hooks and task claims are not supported yet. `agent_context` is `shared` by default; `separate` gives each agent a full router of its own, as [Shared or separate contexts](routers-and-rules.md#shared-or-separate-contexts) explains.
 
 9. In CLI mode `hooks` accepts `y` or `codex` for Codex CLI hooks and `n` to omit them. In a full workspace, `hooks` accepts `y` for both harnesses, `n` for neither, `claude` or `codex`. For Codex in a full workspace, `codex_clients` selects `cli`, `vscode` or `both` (default) for verification. Setup uses `check_hooks.py --install` and checks existing settings before skipping an installation. See the [hooks manual](context_management/hooks.md).
 
@@ -74,7 +75,7 @@ A second run checks installed tools and reads VS Code’s `extensions.json` to i
 
 For manifest recovery, select the same project folder, layout and answers. When the initializer plans no file changes, master setup reuses a matching `work/*_context_setup/setup-manifest.json` or proposes saving one separately. This preserves previous setup records. After applying, use the reported path for [validation](validation.md).
 
-Project setup stops if the retained initializer lacks support for `workspace.python_venv`, `context.hook_clients` or the requested `codex-cli` layout. Even an empty client selection matters because older versions can print instructions for both harnesses. Ask the owner before replacing a retained copy.
+Project setup stops if the retained initializer lacks support for `workspace.python_venv`, `context.hook_clients`, `context.router_imports` or the requested `codex-cli` layout. Even an empty client selection matters because older versions can print instructions for both harnesses. Ask the owner before replacing a retained copy.
 
 ## Self-test
 

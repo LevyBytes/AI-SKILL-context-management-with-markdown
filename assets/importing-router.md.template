@@ -1,0 +1,17 @@
+# __PROJECT_NAME__ instructions for __HARNESS__
+
+<!-- __ROUTER_OWNERSHIP_NOTE__ -->
+
+__IMPORT_LINE__
+
+## Sections for __HARNESS__
+
+`__IMPORT_NAME__` holds the sections every agent shares. Its __OWN_SECTIONS__ belong to __IMPORT_HARNESS__; __HARNESS__ uses the ones below instead.
+
+## Current Objectives
+
+- __HARNESS_OBJECTIVE__
+
+## Resume State
+
+- [__HARNESS__ checkpoint](__CHECKPOINT_PATH__): Open only when resuming or handing off; it holds the newest actionable __HARNESS__ checkpoint, and only __HARNESS__ updates it.

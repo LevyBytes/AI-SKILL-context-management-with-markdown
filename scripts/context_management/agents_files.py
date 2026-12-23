@@ -6,7 +6,9 @@ Usage:
   python agents_files.py --schema
   python agents_files.py --self-test --work <empty folder>
 
-Entries live in the routers' Repository Rules section, the same in CLAUDE.md and AGENTS.md. Collapsed, an entry is one
+Entries live in the routers' Repository Rules section, the same in CLAUDE.md, AGENTS.md and a GEMINI.md that stands
+alone; one that imports AGENTS.md gets them with the import. When each agent has its own context, a call's optional
+routers field names the ones it reads and writes, so an entry can be one agent's alone. Collapsed, an entry is one
 route line: `- <name> rules (`<path>`): Open when ...`. The path is written as code, not as a link, because router links
 stay inside the project and a repository's agent file usually sits outside it. Expanded, the route line is replaced by
 the file's full text between two HTML comments that only this script reads: the begin marker holds the source path,
@@ -36,7 +38,8 @@ TOOL_MAP = {
     "skill": "context-management-with-markdown",
     "project": True,
 }
-ROUTERS = ("CLAUDE.md", "AGENTS.md")
+ROUTERS = ("CLAUDE.md", "AGENTS.md", "GEMINI.md")
+IMPORT = re.compile(r"^@(?:\./)?((?:AGENTS|CLAUDE)\.md)\s*$")   # the line with which GEMINI.md takes in another router
 SECTION = "## Repository Rules"
 AFTER = "## When Documentation and Code Disagree"   # the section the Repository Rules section follows when present
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
@@ -61,6 +64,9 @@ SCHEMA = {
     "remove": {"action": "remove", "name": "a collapsed entry's name; takes its route line out"},
     "status": {"action": "status"},
 }
+for fields in SCHEMA.values():
+    fields["routers"] = ["optional: the routers this call reads and writes, such as GEMINI.md, for an entry that is one "
+                         "agent's alone; left out, every router"]
 
 
 class Refusal(Exception):
@@ -254,12 +260,31 @@ def block(name, stored, source, route, today):
             f'<!-- agents-file end {{"name": "{name}"}} -->']
 
 
-def routers(root: Path):
+def imported_router(root: Path):
+    """The router GEMINI.md imports, or None when it stands alone or does not exist."""
+    path = root / "GEMINI.md"
+    lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+    names = [IMPORT.match(line).group(1) for line, code in zip(lines, fenced(lines)) if not code and IMPORT.match(line)]
+    return next((name for name in names if (root / name).is_file()), None)
+
+
+def routers(root: Path, wanted=None):
+    """The routers a call reads and writes: those it names, or every one that does not get its entries by import."""
+    if wanted is not None and (not isinstance(wanted, list) or not wanted or any(name not in ROUTERS for name in wanted)):
+        raise Refusal("bad_routers", f"routers must be a list of one or more of {', '.join(ROUTERS)}")
+    source = imported_router(root)
+    if source and wanted is not None and "GEMINI.md" in wanted:
+        raise Refusal("router_imports", f"GEMINI.md imports {source}, so it gets that file's entries and holds none",
+                      f"name {source} instead")
     for name in ROUTERS:
         if (root / name).is_symlink() and not (root / name).is_file():
             raise Refusal("router_link", f"{name} is a link whose target is missing, so the routers cannot be kept "
                           "the same", "point it at the other router or replace it with a file, then send the call again")
-    found = [Router(root / name) for name in ROUTERS if (root / name).is_file()]
+    absent = [name for name in wanted or [] if not (root / name).is_file()]
+    if absent:
+        raise Refusal("no_router", f"no {' or '.join(absent)} at {root}", "name routers the project has")
+    found = [Router(root / name) for name in ROUTERS if (root / name).is_file()
+             and (name in wanted if wanted is not None else not (source and name == "GEMINI.md"))]
     if not found:
         raise Refusal("no_router", f"no {' or '.join(ROUTERS)} at {root}", "run it from the project root")
     return found
@@ -272,7 +297,7 @@ def find(routers_found, name, kinds):
         hit = [item for item in router.entries if item["name"] == name]
         if not hit:
             raise Refusal("unknown_name", f"{router.path.name} has no {name} entry",
-                          "send {\"action\": \"status\"} for the entries")
+                          "send {\"action\": \"status\"} for the entries; name the routers in \"routers\" when only some hold it")
         hits.append(hit[0])
     if len({item["kind"] for item in hits}) != 1:
         raise Refusal("routers_differ", f"{name} is collapsed in one router and expanded in the other",
@@ -379,23 +404,25 @@ def run_call(root: Path, call) -> dict:
     extra = sorted(set(call) - set(SCHEMA[action]))
     if extra:
         raise Refusal("extra_field", f"{action} takes no field {extra[0]}", "run --schema")
-    found = routers(root)
+    found = routers(root, call.get("routers"))
     today = datetime.date.today().isoformat()
     if action == "status":
-        entries = []
-        for item in found[0].entries:
-            if item["kind"] == "text":
-                continue
-            source = (root / item["path"]).resolve()
-            entry = {"name": item["name"], "state": "expanded" if item["kind"] == "block" else "collapsed",
-                     "source": item["path"], "source_exists": source.is_file()}
-            if item["kind"] == "block":
-                entry["source_changed"] = (not source.is_file() or sha256(source.read_bytes()) != item["meta"]["sha256"])
-                entry["copy_edited"] = edited(item)
-                entry["expanded"] = item["meta"].get("expanded")
-            entries.append(entry)
+        entries = {}   # each entry once, with the routers that hold it in that state
+        for router in found:
+            for item in router.entries:
+                if item["kind"] == "text":
+                    continue
+                source = (root / item["path"]).resolve()
+                entry = {"name": item["name"], "state": "expanded" if item["kind"] == "block" else "collapsed",
+                         "source": item["path"], "source_exists": source.is_file()}
+                if item["kind"] == "block":
+                    entry["source_changed"] = (not source.is_file() or sha256(source.read_bytes()) != item["meta"]["sha256"])
+                    entry["copy_edited"] = edited(item)
+                    entry["expanded"] = item["meta"].get("expanded")
+                held = entries.setdefault(json.dumps(entry, sort_keys=True), {**entry, "routers": []})
+                held["routers"].append(router.path.name)
         same = len({tuple(tuple(i["lines"]) for i in r.entries) for r in found}) == 1
-        reply = {"ok": True, "action": action, "entries": entries, "routers_agree": same}
+        reply = {"ok": True, "action": action, "entries": list(entries.values()), "routers_agree": same}
         return reply
     name = call.get("name")
     if not isinstance(name, str) or not NAME.match(name):
@@ -605,7 +632,7 @@ def self_test(work: Path) -> int:
     finally:
         os.replace = real_replace
     texts = [(pair / name).read_text(encoding="utf-8") for name in ROUTERS]
-    expect("failed_replacement_puts_the_first_back", not stopped["ok"] and texts == [router, router]
+    expect("failed_replacement_puts_the_first_back", not stopped["ok"] and texts == [router] * len(ROUTERS)
            and not list(pair.glob(".agents-files.*.tmp")), stopped)
     added = answer(pair, {"action": "add", "name": "alpha", "source": str(repo / "AGENTS.md"), "trigger": "Open when alpha."})
     expect("add_after_a_failed_one_lands", added["ok"] and all("alpha rules" in (pair / name).read_text(encoding="utf-8")
@@ -768,6 +795,37 @@ def self_test(work: Path) -> int:
     expect("failed_replacement_leaves_no_staged_copy", not denied.get("ok") and leftovers == []
            and finished.get("routers_agree") and "alpha rules" not in (stuck / "CLAUDE.md").read_text(encoding="utf-8"),
            [denied, leftovers, finished])
+    # A GEMINI.md that imports AGENTS.md is left alone: the import brings it the entry.
+    beta = str(work / "repos" / "beta" / "AGENTS.md")
+    shared = work / "shared"
+    shared.mkdir()
+    for name in ROUTERS:
+        (shared / name).write_text(router, encoding="utf-8", newline="\n")
+    importing = "# Gemini\n\n@./AGENTS.md\n\n## Resume State\n\n- x\n"
+    (shared / "GEMINI.md").write_text(importing, encoding="utf-8", newline="\n")
+    added = answer(shared, {"action": "add", "name": "beta", "source": beta, "trigger": "Open when beta."})
+    named = answer(shared, {"action": "remove", "name": "beta", "routers": ["GEMINI.md"]})
+    expect("importing_router_left_alone", added.get("routers") == ["CLAUDE.md", "AGENTS.md"]
+           and (shared / "GEMINI.md").read_text(encoding="utf-8") == importing and named.get("error") == "router_imports",
+           [added, named])
+    # With a context of its own, one agent's router can hold an entry the others do not have.
+    own = work / "own"
+    own.mkdir()
+    for name in ROUTERS:
+        (own / name).write_text(router, encoding="utf-8", newline="\n")
+    only = {"name": "beta", "routers": ["GEMINI.md"]}
+    steps = [answer(own, {"action": "add", "source": beta, "trigger": "Open when beta.", **only}),
+             answer(own, {"action": "expand", **only})]
+    listed = answer(own, {"action": "status"})
+    everywhere = answer(own, {"action": "collapse", "name": "beta"})
+    kept = all((own / name).read_text(encoding="utf-8") == router for name in ("CLAUDE.md", "AGENTS.md"))
+    steps += [answer(own, {"action": "collapse", **only}), answer(own, {"action": "remove", **only})]
+    expect("entry_of_one_router", all(step.get("routers") == ["GEMINI.md"] for step in steps) and kept
+           and [(e["name"], e["state"], e["routers"]) for e in listed["entries"]] == [("beta", "expanded", ["GEMINI.md"])]
+           and listed["routers_agree"] is False and everywhere.get("error") == "unknown_name", [steps, listed, everywhere])
+    for bad in ([], ["OTHER.md"], "GEMINI.md"):
+        wrong = answer(own, {"action": "status", "routers": bad})
+        expect("bad_routers", wrong.get("error") == "bad_routers", wrong)
     failed = [r for r in results if not r["passed"]]
     print(json.dumps({"ok": not failed, "cases": len(results), "failed": failed, "skipped": skipped}, indent=1,
                      ensure_ascii=False))

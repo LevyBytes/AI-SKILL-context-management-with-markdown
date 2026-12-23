@@ -22,7 +22,7 @@ Events:
   PreToolUse        denies a shell command that holds a heredoc and a direct edit of TASKS.json; warns when the file
                     was changed by another active session; sends the debrief, gotcha and blocker entries that name
                     the file a call reads or edits, once per session and again after a compaction
-  PostToolUse       records the files an edit tool changed, outside work/ and research/
+  PostToolUse       records the files an edit tool changed, outside work/ and the research store RESEARCH names
   Stop              asks once for a TASKS record when this session changed files after its last one
   PreCompact, PostCompact, SessionEnd   record the event; SessionEnd marks the session ended
 Several sessions of both harnesses can run at once: each writes only its own state file, under a lock, and reads
@@ -78,7 +78,7 @@ REMIND_BUDGET = BUDGET   # characters for that reminder: the constraints are sen
 SAFETY_TOPIC = "safety"
 SAFETY_HEADING = "Safety rules, which outrank every other rule:"
 WRITES_KEPT = 50
-SKIP_DIRS = ("work", "research")
+SKIP_DIRS = ("work",)   # the project's task folders and evidence, which need no task record
 UNIVERSAL_NAME = re.compile(r"UNIVERSAL(?:_[a-z0-9]+)*\.md")   # the main document and its topic breakouts
 EDIT_TOOLS = {"claude": {"Edit", "Write", "MultiEdit", "NotebookEdit"}, "codex": {"apply_patch"}}
 SHELL_TOOLS = {"claude": {"Bash", "PowerShell"}, "codex": {"Bash"}}   # Codex names its shell and exec_command Bash
@@ -611,6 +611,14 @@ class Hooks:
             return str(path)
 
     def tracked(self, path: Path):
+        """Whether an edit needs a task record: not under the project's work folder, and not in the research store
+        that RESEARCH names, which every project shares and which holds copies of other people's work."""
+        research = os.environ.get("RESEARCH", "").strip()
+        if research:
+            store, edited = (os.path.normcase(os.path.abspath(p)) for p in (research, path))
+            with contextlib.suppress(ValueError):   # paths on different drives share no folder
+                if os.path.commonpath([store, edited]) == store:
+                    return False
         try:
             parts = path.relative_to(self.root).parts
         except ValueError:
@@ -1784,8 +1792,22 @@ def self_test(work: Path) -> int:
     expect("heredoc_guard_only_for_shell_tools", not denied(out))
     hook("claude", "PostToolUse", "A", tool_name="Write", tool_input={"file_path": str(root / "docs" / "a.md")})
     hook("claude", "PostToolUse", "A", tool_name="Write", tool_input={"file_path": str(root / "work" / "x.md")})
+    # The shared research store is outside the project: an edit there is skipped, one beside it is recorded.
+    store, beside = work / "RESEARCH", work / "RESEARCH-notes"
+    saved = os.environ.get("RESEARCH")
+    os.environ["RESEARCH"] = str(store)
+    try:
+        hook("claude", "PostToolUse", "A", tool_name="Write",
+             tool_input={"file_path": str(store / "studies" / "s" / "SUMMARY_x.md")})
+        hook("claude", "PostToolUse", "A", tool_name="Write", tool_input={"file_path": str(beside / "n.md")})
+    finally:
+        if saved is None:
+            os.environ.pop("RESEARCH", None)
+        else:
+            os.environ["RESEARCH"] = saved
     state = json.loads(task_list.state_file(root, "claude", "A").read_text(encoding="utf-8"))
-    expect("post_tool_records_tracked_only", [w["path"] for w in state["writes"]] == ["docs/a.md"], state["writes"])
+    expect("post_tool_records_tracked_only", [w["path"] for w in state["writes"]] == ["docs/a.md", str(beside / "n.md")],
+           state["writes"])
     patch = "*** Begin Patch\n*** Update File: docs/a.md\n@@\n-a\n+b\n*** End Patch\n"
     out, _ = hook("codex", "PreToolUse", "B", tool_name="apply_patch", tool_input={"command": patch})
     expect("warns_about_other_sessions_file", "claude session A changed it" in ctx(out), ctx(out))

@@ -6,7 +6,7 @@
       "topic": "Context management",
       "file": "references/context-management.md",
       "summary": "Open when writing a project's AGENTS.md and CLAUDE.md routers, placing its definition, universal rule, feature, blocker, gotcha, debrief and vulnerability documents, or keeping checkpoints, resuming after compaction and finding stale context.",
-      "keywords": ["progressive disclosure", "AGENTS.md", "CLAUDE.md", "without plugins", "compaction recovery", "FEATURES.md", "BLOCKERS.md", "GOTCHA.md", "DEBRIEF.md", "VULNERABILITIES.md", "UNIVERSAL.md", "docs_folder", "stale context", "project decisions"]
+      "keywords": ["progressive disclosure", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "separate contexts", "without plugins", "compaction recovery", "FEATURES.md", "BLOCKERS.md", "GOTCHA.md", "DEBRIEF.md", "VULNERABILITIES.md", "UNIVERSAL.md", "docs_folder", "stale context", "project decisions"]
     },
     {
       "topic": "Owner decisions",
@@ -83,7 +83,7 @@
     {
       "topic": "Research",
       "file": "references/topics-research.json",
-      "summary": "Open when researching talks, articles or studies to improve a project's context, keeping studies, opinions, documentation and transcripts in the project's research store and naming its folders, or reading the text shown in a video's frames.",
+      "summary": "Open when researching talks, articles or studies to improve a project's context, keeping studies, opinions, documentation and transcripts in the research store every project shares and naming its folders, or reading the text shown in a video's frames.",
       "keywords": ["research", "self-improvement", "research store", "studies", "transcripts", "folder names", "text from video"]
     },
     {

@@ -3,8 +3,8 @@
 Start the context management setup on Windows: path variables, Python 3.12 or newer and its venv, then setup.py.
 
 .DESCRIPTION
-setup.cmd runs this script, because a double-clicked .ps1 opens in Notepad. It sets DEVROOT, DEVSKILLS and DEVTOOLS,
-asks which venv runs the tools: an existing one the owner names, saved in DEVTOOLS\cm-setup\tools-venv.txt, or
+setup.cmd runs this script, because a double-clicked .ps1 opens in Notepad. It sets DEVROOT, DEVSKILLS, DEVTOOLS and
+RESEARCH, asks which venv runs the tools: an existing one the owner names, saved in DEVTOOLS\cm-setup\tools-venv.txt, or
 DEVTOOLS\Python\venvs\cm, which it makes after finding Python 3.12 or newer or installing Python 3.14 into
 DEVTOOLS\Python\Python314. Then it runs scripts\install\setup.py with that venv for everything else.
 
@@ -50,7 +50,8 @@ $ProgressPreference = 'SilentlyContinue'
 
 $SkillRoot = $PSScriptRoot
 $SetupPy = Join-Path $SkillRoot 'scripts\install\setup.py'
-$VariableNames = @('DEVROOT', 'DEVSKILLS', 'DEVTOOLS')
+$VariableNames = @('DEVROOT', 'DEVSKILLS', 'DEVTOOLS', 'RESEARCH')
+$VariableList = 'DEVROOT, DEVSKILLS, DEVTOOLS and RESEARCH'
 $PythonSeries = '3.14'
 # python.org publishes each Windows release to nuget.org as the package "python", whose tools folder is a whole Python.
 $PythonIndex = 'https://api.nuget.org/v3-flatcontainer/python/index.json'
@@ -107,6 +108,11 @@ function Get-Suggestion([string]$Name, [hashtable]$Chosen, [string]$Drive) {
             }
             return "$Drive\tools"
         }
+        'RESEARCH' {
+            $root = $Chosen['DEVROOT']
+            if (-not $root) { $root = "$Drive\dev" }
+            return "$root\RESEARCH"
+        }
     }
     throw "unknown variable $Name"
 }
@@ -114,7 +120,7 @@ function Get-Suggestion([string]$Name, [hashtable]$Chosen, [string]$Drive) {
 function Resolve-FolderAnswer([string]$Name, $Raw, [string]$Suggested) {
     $text = ([string]$Raw).Trim()
     if ($text -match '^(y|yes)$') { return $Suggested }
-    if ($text -match '^(n|no)$') { throw [SetupStop]::new("$Name declined: setup cannot go on without DEVROOT, DEVSKILLS and DEVTOOLS") }
+    if ($text -match '^(n|no)$') { throw [SetupStop]::new("$Name declined: setup cannot go on without $VariableList") }
     $reason = Test-FolderAnswer $text
     if ($reason) { throw [SetupStop]::new("${Name}: $reason ($text)") }
     return $text
@@ -338,7 +344,7 @@ function Get-BootstrapQuestions($State, [hashtable]$Chosen, [string]$Drive, [boo
     $questions = New-Object System.Collections.Generic.List[object]
     $missing = @($VariableNames | Where-Object { -not $State[$_].Value -or $State[$_].Conflict })
     foreach ($name in $missing) {
-        $purpose = @{ DEVROOT = 'the folder for projects and development files'; DEVSKILLS = 'the folder that keeps your skills'; DEVTOOLS = 'the folder for tools such as Python, VS Code and Codex' }[$name]
+        $purpose = @{ DEVROOT = 'the folder for projects and development files'; DEVSKILLS = 'the folder that keeps your skills'; DEVTOOLS = 'the folder for tools such as Python, VS Code and Codex'; RESEARCH = 'the research store every project shares' }[$name]
         $text = "$name, $purpose"
         if ($State[$name].Conflict) { $text += " (now $($State[$name].User) for you and $($State[$name].Machine) for the system)" }
         $questions.Add([pscustomobject]@{ id = $name; text = $text; suggested = (Get-Suggestion $name $Chosen $Drive); answers = 'y, n or a folder' })
@@ -578,7 +584,7 @@ function Invoke-Setup {
                 $reply = Read-Answer $question.text "[Y = $suggested, n, or another folder]"
                 if ($reply -eq '') { $reply = 'y' }
                 if ($reply -match '^(n|no)$' -and -not $declined) {
-                    Write-Line 'Setup cannot go on without DEVROOT, DEVSKILLS and DEVTOOLS. Answer n again to stop.'
+                    Write-Line "Setup cannot go on without $VariableList. Answer n again to stop."
                     $declined = $true
                     continue
                 }
@@ -770,7 +776,8 @@ function Invoke-SelfTest([string]$Folder) {
     $populated = Join-Path $Folder 'dev\tools'
     New-Item -ItemType Directory -Force -Path (Join-Path $populated 'Git') | Out-Null
     Expect 'populated_tools' ((Get-Suggestion 'DEVTOOLS' @{ DEVROOT = (Join-Path $Folder 'dev') } 'F:') -eq $populated)
-    Expect 'suggestions' ((Get-Suggestion 'DEVSKILLS' @{ DEVROOT = 'F:\work' } 'D:') -eq 'F:\work\SKILLS' -and (Get-Suggestion 'DEVTOOLS' @{} 'D:') -eq 'D:\tools')
+    Expect 'suggestions' ((Get-Suggestion 'DEVSKILLS' @{ DEVROOT = 'F:\work' } 'D:') -eq 'F:\work\SKILLS' -and (Get-Suggestion 'DEVTOOLS' @{} 'D:') -eq 'D:\tools' -and
+        (Get-Suggestion 'RESEARCH' @{ DEVROOT = 'F:\work' } 'D:') -eq 'F:\work\RESEARCH' -and (Get-Suggestion 'RESEARCH' @{} 'D:') -eq 'D:\dev\RESEARCH')
     Expect 'folder_answers' ((Resolve-FolderAnswer 'DEVROOT' 'y' 'D:\dev') -eq 'D:\dev' -and (Resolve-FolderAnswer 'DEVROOT' 'E:\x' 'D:\dev') -eq 'E:\x' -and
         (Get-Stop { Resolve-FolderAnswer 'DEVROOT' 'n' 'D:\dev' }) -like '*declined*')
     $folderAnswer = Resolve-PythonAnswer ([pscustomobject]@{ folder = 'E:\Py' }) 'D:\tools\Python\Python314'
@@ -836,9 +843,10 @@ function Invoke-SelfTest([string]$Folder) {
         DEVROOT = [pscustomobject]@{ Machine = 'D:\dev'; User = $null; Value = 'D:\dev'; Conflict = $false }
         DEVSKILLS = [pscustomobject]@{ Machine = 'D:\dev\SKILLS'; User = 'E:\SKILLS'; Value = 'E:\SKILLS'; Conflict = $true }
         DEVTOOLS = [pscustomobject]@{ Machine = $null; User = $null; Value = $null; Conflict = $false }
+        RESEARCH = [pscustomobject]@{ Machine = $null; User = $null; Value = $null; Conflict = $false }
     }
     $asked = @(Get-BootstrapQuestions $state @{ DEVROOT = 'D:\dev' } 'D:' $true 'D:\tools\Python\Python314' | ForEach-Object { $_.id })
-    Expect 'bootstrap_questions' (($asked -join ',') -eq 'DEVSKILLS,DEVTOOLS,variable_scope,python') ($asked -join ',')
+    Expect 'bootstrap_questions' (($asked -join ',') -eq 'DEVSKILLS,DEVTOOLS,RESEARCH,variable_scope,python') ($asked -join ',')
     $settled = [ordered]@{}
     foreach ($name in $VariableNames) { $settled[$name] = [pscustomobject]@{ Machine = "D:\$name"; User = $null; Value = "D:\$name"; Conflict = $false } }
     $none = @(Get-BootstrapQuestions $settled @{} 'D:' $false 'D:\t')

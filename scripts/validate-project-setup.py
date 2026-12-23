@@ -988,17 +988,82 @@ def check_main_documents(root: Path, context: dict[str, Any], inputs: Inputs, re
         else:
             report.pass_(f"{kind}_documents", f"{lint.TOOL_FILE} documents lint clean: {lines[-1].removeprefix('SUMMARY').strip()}")
     try:
-        missing = []
-        for relative in require_mapping(context.get("router_targets"), "context.router_targets"):
+        # A router that imports another gets these links with the import, so only full routers are read.
+        imports = router_imports(context)
+        full = [name for name in require_mapping(context.get("router_targets"), "context.router_targets") if name not in imports]
+        links = {}
+        for relative in full:
             router = project_path(root, relative)
-            links = markdown_link_targets(inputs.read(router).decode("utf-8"), router, root)
-            missing.extend(f"{relative} -> {path.name}" for path in homes if path.is_file() and canonical(path) not in links)
+            links[relative] = markdown_link_targets(inputs.read(router).decode("utf-8"), router, root)
+        existing = [path for path in homes if path.is_file()]
+        if len(full) > 1 and context.get("router_parity") is None:
+            # Each agent has its own context, so one agent's router can leave out a document another one routes.
+            missing = [path.name for path in existing if not any(canonical(path) in found for found in links.values())]
+            passed = f"the routers differ, and between them they link {MAIN_NAMES}"
+        else:
+            missing = [f"{relative} -> {path.name}" for relative, found in links.items() for path in existing if canonical(path) not in found]
+            passed = f"every router links {MAIN_NAMES}"
         if missing:
             report.fail("main_document_routes", f"routers need links to the main documents: {missing}")
         else:
-            report.pass_("main_document_routes", f"every router links {MAIN_NAMES}")
+            report.pass_("main_document_routes", passed)
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         report.fail("main_document_routes", str(exc))
+
+
+OWN_SECTIONS = ("Current Objectives", "Resume State")  # each agent's own, unless context.router_parity names others
+
+
+def router_imports(context: dict[str, Any]) -> dict[str, str]:
+    """Each router that imports another one's shared sections instead of repeating them, with the router it imports."""
+    imports = require_mapping(context.get("router_imports") or {}, "context.router_imports")
+    if not imports:
+        return {}
+    targets = require_mapping(context.get("router_targets"), "context.router_targets")
+    repeating = (context.get("router_parity") or {}).get("routers") or []
+    for router, source in imports.items():
+        if not isinstance(source, str) or router not in targets or source not in targets:
+            raise ValueError(f"context.router_imports: {router} and the router it imports, {source}, must both be in context.router_targets")
+        if source in imports:
+            raise ValueError(f"context.router_imports: {router} imports {source}, which itself imports another router")
+        if router in repeating:
+            raise ValueError(f"{router} cannot be in both context.router_imports and context.router_parity.routers: "
+                             "it either imports the shared sections or repeats them")
+        if re.search(r"\s", source):
+            raise ValueError(f"context.router_imports: an import ends at the first space, so {source!r} cannot be imported")
+    return dict(imports)
+
+
+def import_line(router: Path, source: Path) -> str:
+    """The line that imports source into router. Gemini CLI puts the file's text in its place, and Antigravity, which
+    loads both files by itself, reads it as a mention of the file."""
+    return "@./" + os.path.relpath(source, router.parent).replace(os.sep, "/")
+
+
+def imported_files(text: str, router: Path) -> list[str]:
+    """The files Gemini CLI would put into a router's text. Like Gemini CLI, this skips code but not comments."""
+    plain = re.sub(r"(`+)[\s\S]*?\1", lambda code: "`" * len(code.group()), text)
+    return [canonical(router.parent / word) for word in re.findall(r"(?<!\S)@([./A-Za-z]\S*)", plain)]
+
+
+def import_problems(root: Path, router_name: str, source_name: str, own: list[str], inputs: Inputs) -> list[str]:
+    """What keeps a router from adding only its own sections to the shared ones it imports."""
+    router, source = project_path(root, router_name), project_path(root, source_name)
+    absent = [name for name, path in ((router_name, router), (source_name, source)) if not path.is_file()]
+    if absent:
+        return [f"{name} is missing" for name in absent]
+    text = inputs.read(router).decode("utf-8")
+    line = import_line(router, source)
+    count = imported_files(text, router).count(canonical(source))
+    problems = []
+    if count != 1 or line not in [item.strip() for item in visible_markdown_lines(text)]:
+        problems.append(f"{router_name} must import {source_name} once, with the line {line} outside code and comments "
+                        f"(imports found: {count})")
+    names = [name for name, _ in router_sections(text)]
+    shared = [name for name, _ in router_sections(inputs.read(source).decode("utf-8")) if name not in own]
+    problems.extend(f"{router_name} lacks its own section {name!r}" for name in own if name not in names)
+    problems.extend(f"{router_name} repeats the shared section {name!r}, which would load twice" for name in names if name in shared)
+    return problems
 
 
 def cli_only(manifest: dict[str, Any]) -> bool:
@@ -1099,6 +1164,7 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
         launcher_contract = require_mapping(manifest.get("launcher"), "launcher")
         path_policy = require_mapping(manifest.get("path_policy"), "path_policy")
         preservation = require_mapping(manifest.get("preservation"), "preservation")
+        router_imports(context)
         cli = cli_only(manifest)
         if cli:
             if clients and set(clients) != {"codex-cli"}:
@@ -1371,7 +1437,11 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
             except ValueError as exc:
                 report.fail("workspace_terminal", str(exc))
             else:
-                if terminal_settings is None:
+                if terminal_settings is None and os.name == "nt" and WINDOWS_DEFAULT_PROFILE not in settings:
+                    report.warn("workspace_terminal", "no Windows terminal profile is set up, so terminals open "
+                                "without the project's Python environment; add one with "
+                                "scripts/setup_tasks/set_terminal.py, or declare workspace.terminal in the manifest")
+                elif terminal_settings is None:
                     report.skip("workspace_terminal", "manifest declares no Windows terminal profile")
                 elif problems := terminal_problems(settings, terminal_settings):
                     report.fail("workspace_terminal", "; ".join(problems))
@@ -1606,6 +1676,19 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
                     "router_parity",
                     f"routers share every section except their own {harness_sections}",
                 )
+
+        imports = router_imports(context)
+        if not imports:
+            report.skip("router_imports", "manifest declares no router that imports another")
+        else:
+            own_sections = [str(item) for item in (parity_value or {}).get("harness_sections") or OWN_SECTIONS]
+            import_failures = [problem for router_name, source_name in imports.items()
+                               for problem in import_problems(root, router_name, source_name, own_sections, inputs)]
+            if import_failures:
+                report.fail("router_imports", f"a router that imports another adds only its own sections: {import_failures}")
+            else:
+                report.pass_("router_imports", "each importing router has one import line and its own sections: "
+                             + ", ".join(f"{router_name} imports {source_name}" for router_name, source_name in imports.items()))
 
         checkpoints_value = context.get("checkpoints")
         if checkpoints_value is None:
@@ -2470,6 +2553,30 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
         manifest["launcher"]["temp_relative"] = "..\\outside-temp"
     if mutation == "router-missing-target":
         manifest["context"]["router_targets"]["AGENTS.md"].append("context/MISSING.md")
+    if mutation in ROUTER_IMPORTS:
+        before_import, after_import = ROUTER_IMPORTS[mutation]
+        checkpoint = "context/CHECKPOINT_GEMINI.md"
+        (project / checkpoint).write_text("# CHECKPOINT_GEMINI\n", encoding="utf-8", newline="\n")
+        (project / "GEMINI.md").write_text(
+            f"# Fixture Gemini instructions\n\n{before_import}\n\n{after_import}## Current Objectives\n\n- Gemini owns this "
+            f"objective.\n\n## Resume State\n\n- [Gemini checkpoint]({checkpoint}): Gemini resume state.\n",
+            encoding="utf-8", newline="\n")
+        manifest["context"]["required_documents"].append(checkpoint)
+        manifest["context"]["router_targets"]["GEMINI.md"] = [checkpoint]
+        manifest["context"]["checkpoints"]["GEMINI.md"] = checkpoint
+        manifest["context"]["router_imports"] = {"GEMINI.md": "AGENTS.md"}
+        if mutation == "router-import-in-parity":
+            manifest["context"]["router_parity"]["routers"].append("GEMINI.md")
+    if mutation in {"routers-differ", "routers-differ-unrouted"}:
+        # Each agent has its own context: Claude Code's router leaves out a document that Codex's still routes.
+        manifest["context"]["router_parity"] = None
+        for router_name in ["CLAUDE.md"] + (["AGENTS.md"] if mutation == "routers-differ-unrouted" else []):
+            manifest["context"]["router_targets"][router_name].remove("context/GOTCHA.md")
+            router = project / router_name
+            text = router.read_text(encoding="utf-8")
+            if text.count("- [GOTCHA](context/GOTCHA.md)\n") != 1:
+                raise RuntimeError(f"the fixture's {router_name} route to GOTCHA.md changed form")
+            router.write_text(text.replace("- [GOTCHA](context/GOTCHA.md)\n", ""), encoding="utf-8", newline="\n")
     if mutation == "trees-missing-docs-folder":
         del manifest["context"]["docs_folder"]
     if mutation == "trees-retired-keys":
@@ -2511,6 +2618,15 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
     return manifest_path, project
 
 
+# The fixture's GEMINI.md: the text around its import line, and what comes before its own sections.
+ROUTER_IMPORTS = {
+    "router-import": ("@./AGENTS.md", "## Gemini Notes\n\n- A section only this router has. `@./AGENTS.md` in code imports nothing.\n\n"),
+    "router-import-missing": ("Read AGENTS.md first.", ""),
+    "router-import-code-only": ("`@./AGENTS.md`", ""),
+    "router-import-comment-too": ("<!-- This file has @./AGENTS.md in it. -->\n\n@./AGENTS.md", ""),
+    "router-import-repeats-shared": ("@./AGENTS.md", "## Shared Routes\n\n- A copy of a section AGENTS.md already brings.\n\n"),
+    "router-import-in-parity": ("@./AGENTS.md", ""),
+}
 FIXTURE_TOOL = (
     '"""Fixture project tool."""\nimport argparse\n\n'
     'TOOL_MAP = {"tags": ["implementation"], "lint": "none", "usage": "references/fixture.md", "skill": "fixture-skill", "project": True}\n\n\n'
@@ -2775,6 +2891,14 @@ def run_self_test(work: Path) -> int:
         ("codex-root-not-workspace", "codex-root-not-workspace", "codex_workspace_folders"),
         ("router-shared-drift", "router-shared-drift", "router_parity"),
         ("router-missing-harness-section", "router-missing-harness-section", "router_parity"),
+        ("valid-router-import", "router-import", None),
+        ("router-import-missing", "router-import-missing", "router_imports"),
+        ("router-import-code-only", "router-import-code-only", "router_imports"),
+        ("router-import-comment-too", "router-import-comment-too", "router_imports"),
+        ("router-import-repeats-shared", "router-import-repeats-shared", "router_imports"),
+        ("router-import-in-parity", "router-import-in-parity", "manifest_shape"),
+        ("valid-routers-differ", "routers-differ", None),
+        ("routers-differ-unrouted", "routers-differ-unrouted", "main_document_routes"),
         ("shared-checkpoint", "shared-checkpoint", "router_checkpoints"),
         ("unfilled-placeholder", "unfilled-placeholder", "context_placeholders"),
         ("claude-setting-mismatch", "claude-setting-mismatch", "claude_settings_values"),
@@ -2824,6 +2948,12 @@ def run_self_test(work: Path) -> int:
         "codex-root-not-workspace": {"codex_workspace_folders"},
         "router-shared-drift": {"router_parity"},
         "router-missing-harness-section": {"router_parity"},
+        "router-import-missing": {"router_imports"},
+        "router-import-code-only": {"router_imports"},
+        "router-import-comment-too": {"router_imports"},
+        "router-import-repeats-shared": {"router_imports"},
+        "router-import-in-parity": {"manifest_shape"},
+        "routers-differ-unrouted": {"main_document_routes"},
         "shared-checkpoint": {"router_checkpoints"},
         "unfilled-placeholder": {"context_placeholders"},
         "claude-setting-mismatch": {"claude_settings_values"},
@@ -2871,6 +3001,11 @@ def run_self_test(work: Path) -> int:
                     summary.fail(f"fixture_{name}", "a project sharing a venv, the tools' included, was warned")
                 elif name == "valid" and not tree_codes <= {check.code for check in result.checks if check.status == "passed"}:
                     summary.fail(f"fixture_{name}", f"the document tree checks did not all pass: {sorted(tree_codes)}")
+                elif os.name == "nt" and name in ("valid", "valid-terminal-profile") and not any(
+                        check.code == "workspace_terminal" and check.status == ("warning" if name == "valid" else "passed")
+                        for check in result.checks):
+                    summary.fail(f"fixture_{name}", "a workspace without a terminal profile must be warned, and one "
+                                 "with the declared profile must pass")
                 else:
                     summary.pass_(f"fixture_{name}", "the valid sample passed")
             elif expected_failure in result.failed_codes:

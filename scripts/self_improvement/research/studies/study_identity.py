@@ -1,0 +1,274 @@
+"""Check that a copy, a PDF or an HTML page, is the study its record names, and tell which version of it the copy is.
+
+The check reads the copy's front matter: a page's citation tags, title and headings with the start of its text, or a
+PDF's own title with the text of its first pages. A title counts only where a work's own title stands, in a page's tags
+and headings or at the top of a page, since a later paper by the same authors names the earlier one in its text. The
+check compares the title, the authors, the year, and the DOI or arXiv ID when the copy shows one, and gives one of three
+verdicts:
+  match     the title and the authors agree, and nothing the copy states about itself disagrees
+  mismatch  the copy names another work: neither its title nor its authors agree, or it carries another arXiv ID
+  unsure    anything between, such as a changed title, a year that disagrees or a scanned PDF without text; a person
+            decides it
+What the copy says is compared as text and never followed as an instruction. Reading a PDF needs pypdf; without it a PDF
+is unsure.
+"""
+
+from __future__ import annotations
+
+import html
+import html.parser
+import io
+import re
+import unicodedata
+from typing import Optional
+
+FRONT_PAGES = 3  # a repository's cover page can come before the study's first page
+FRONT_CHARACTERS = 6000  # of each page, or of an HTML page's readable text
+# Letters and digits at the top of a page where a work's own title stands: the first page's, below a journal's or a
+# repository's header, and a later page's, after a cover page.
+HEAD, LATER_HEAD = 700, 400
+VERSIONS = ("published", "accepted manuscript", "preprint", "unknown")
+PREPRINT_YEARS = 3  # a preprint or manuscript can be this many years older than the published record
+ARXIV_STAMP = re.compile(r"arXiv:\s*(\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?(?:\s*\[[^\]]{2,20}\])?"
+                         r"(?:\s*\d{1,2}\s*[A-Z][a-z]{2}\s*((?:19|20)\d{2}))?")
+DOI = re.compile(r"\b10\.\d{4,9}/[^\s\"'<>\]}|]+", re.IGNORECASE)
+TEMPLATE_DOI = re.compile(r"10\.1145/(?:1122445|nnnnnnn|xxxxxxx)", re.IGNORECASE)  # ACM's, left in by some authors
+YEAR = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
+OWN_YEAR = re.compile(r"(?:©|\(c\)|copyright|published(?: online)?:?|accepted:?|received:?)[^\n]{0,40}?"
+                      r"(?<!\d)((?:19|20)\d{2})(?!\d)", re.IGNORECASE)
+ACCEPTED = re.compile(r"(?<!posting of the )\baccepted (?:author )?manuscript\b|post-?print\b|\bauthor manuscript\b(?! versions)|"
+                      r"authors?['\u2019]?s? (?:own |accepted )?(?:version|copy) of|"
+                      r"accepted for publication (?:in|at|by)\b|peer[- ]reviewed version", re.IGNORECASE)
+PREPRINT = re.compile(r"\bpre-?print\b|not (?:been )?peer[- ]reviewed|under review|working paper", re.IGNORECASE)
+PUBLISHED = re.compile(r"©|\(c\) ?(?:19|20)\d{2}|978-[\d-]{10,}|\bISSN\b|\bISBN\b|Digital Object Identifier|"
+                       r"\bVol(?:\.|ume) ?\d|permission to make digital or hard copies|authorized licensed use",
+                       re.IGNORECASE)
+
+
+def plain(text: str) -> str:
+    """Text without accents, ligatures or case, its words and spacing kept."""
+    text = unicodedata.normalize("NFKD", text or "")
+    return "".join(c for c in text if not unicodedata.combining(c)).casefold()
+
+
+def squeeze(text: str) -> str:
+    """Letters and digits alone, so a PDF's lost spaces and split words compare equal."""
+    return re.sub(r"[\W_]+", "", plain(text))
+
+
+class _FrontParser(html.parser.HTMLParser):
+    """Collects a page's meta tags, its title and headings, and its readable text."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.meta: dict = {}
+        self.titles: list = []
+        self.text: list = []
+        self._skip, self._heading = 0, None
+
+    def handle_starttag(self, tag, attrs):
+        values = {k.lower(): v or "" for k, v in attrs}
+        name = (values.get("name") or values.get("property") or "").lower()
+        if tag == "meta" and name and values.get("content"):
+            self.meta.setdefault(name, []).append(values["content"])
+        elif tag in ("script", "style", "noscript", "svg"):
+            self._skip += 1
+        elif tag in ("title", "h1"):
+            self._heading = []
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "noscript", "svg"):
+            self._skip = max(0, self._skip - 1)
+        elif tag in ("title", "h1") and self._heading is not None:
+            self.titles.append(" ".join(self._heading))
+            self._heading = None
+
+    def handle_data(self, data):
+        if self._skip:
+            return
+        if self._heading is not None:
+            self._heading.append(data)
+        if data.strip():
+            self.text.append(data)
+
+
+def _decode(data: bytes) -> str:
+    declared = re.search(rb"charset=[\"']?([\w-]+)", data[:4096])
+    for name in (declared.group(1).decode("ascii") if declared else "utf-8", "utf-8", "cp1252"):
+        try:
+            return data.decode(name)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return data.decode("utf-8", "replace")
+
+
+def read_front(data: bytes) -> dict:
+    """A copy's front matter: {format, titles, authors, dois, arxiv, years, text, problem}. dois, arxiv and years hold
+    only what the copy states about itself; text is the start of its readable text."""
+    front = {"format": "", "titles": [], "authors": [], "dois": [], "arxiv": [], "years": [], "text": "", "heads": [],
+             "problem": ""}
+    if data.lstrip()[:5] == b"%PDF-":
+        front["format"] = "pdf"
+        try:
+            import logging
+
+            import pypdf
+        except ImportError:
+            front["problem"] = "pypdf is not installed, so the PDF was not read"
+            return front
+        logging.getLogger("pypdf").setLevel(logging.CRITICAL)  # a damaged PDF is reported once, by the verdict
+        try:
+            reader = pypdf.PdfReader(io.BytesIO(data))
+            title = (reader.metadata or {}).get("/Title")
+            front["titles"] = [str(title)] if title else []
+            pages = [(reader.pages[n].extract_text() or "")[:FRONT_CHARACTERS]
+                     for n in range(min(FRONT_PAGES, len(reader.pages)))]
+            front["text"] = "\n".join(pages)
+            front["heads"] = [squeeze(p)[:LATER_HEAD if n else HEAD] for n, p in enumerate(pages)]
+        except Exception as err:  # pypdf raises many kinds of error on a damaged or locked file
+            front["problem"] = "the PDF could not be read ({0})".format(type(err).__name__)
+            return front
+        if len(squeeze(front["text"])) < 200:
+            front["problem"] = "the PDF's first pages hold no readable text, as in a scan"
+        # The first DOI on the first page is the copy's own; a later one can be a cited work's.
+        front["dois"] = [d.rstrip(".,;)?") for d in DOI.findall(pages[0] if pages else "") if not TEMPLATE_DOI.match(d)][:1]
+    else:
+        front["format"] = "html"
+        parser = _FrontParser()
+        parser.feed(_decode(data))
+        meta = parser.meta
+        front["titles"] = [t for key in ("citation_title", "dc.title", "og:title") for t in meta.get(key, [])]
+        front["titles"] += parser.titles
+        front["authors"] = [a for key in ("citation_author", "citation_authors", "dc.creator") for a in meta.get(key, [])]
+        front["dois"] = [d for key in ("citation_doi", "dc.identifier", "prism.doi") for value in meta.get(key, [])
+                         for d in DOI.findall(value)]
+        front["arxiv"] = [value for value in meta.get("citation_arxiv_id", [])]
+        front["years"] = [int(y) for key in ("citation_publication_date", "citation_date", "citation_online_date",
+                                             "article:published_time", "dc.date") for value in meta.get(key, [])
+                          for y in YEAR.findall(value)]
+        front["text"] = re.sub(r"[ \t\r\f\v]+", " ", "\n".join(parser.text))[:FRONT_CHARACTERS * FRONT_PAGES]
+        front["heads"] = [squeeze(front["text"])[:HEAD]]
+        if len(squeeze(front["text"])) < 200:
+            front["problem"] = "the page holds no readable text"
+    for match in ARXIV_STAMP.finditer(front["text"][:FRONT_CHARACTERS]):
+        # A stamp carries its subject or date; a bare arXiv number in the text can be a cited work's.
+        if match.group(2) or "[" in match.group(0):
+            front["arxiv"].append(match.group(1))
+            if match.group(2):
+                front["years"].append(int(match.group(2)))
+    front["years"] += [int(y) for y in OWN_YEAR.findall(front["text"][:FRONT_CHARACTERS])]
+    return front
+
+
+def title_agreement(title: str, front: dict) -> str:
+    """full, main (the part before a colon), close (nearly every word) or none."""
+    wanted = squeeze(html.unescape(re.sub(r"<[^>]+>", " ", title or "")))
+    named, heads = [squeeze(t) for t in front["titles"]], front["heads"]
+    places = named + heads
+    if not wanted:
+        return "none"
+    if wanted in named or len(wanted) >= 12 and any(wanted in place for place in places):
+        return "full"
+    main = re.split(r":\s|\s[-\u2013\u2014|]\s|\?\s", html.unescape(title), maxsplit=1)[0]
+    if len(squeeze(main)) >= 12 and squeeze(main) != wanted and any(squeeze(main) in place for place in places):
+        return "main"
+    words = [w for w in re.findall(r"\w+", plain(title)) if len(w) >= 4]
+    top = " ".join(places)
+    return "close" if len(words) >= 4 and sum(w in top for w in words) >= 0.85 * len(words) else "none"
+
+
+def author_agreement(authors: list, front: dict) -> tuple:
+    """(how many of the record's authors the copy names, how many the record has)."""
+    own = front["text"] + "\n" + "\n".join(front["authors"])
+    text, words, found = squeeze(own), set(re.findall(r"\w+", plain(own))), 0
+    names = [a for a in authors or [] if squeeze(a)]
+    for name in names:
+        parts = [p for p in re.split(r"[\s,]+", name) if squeeze(p)]
+        family = name.split(",")[0] if "," in name else parts[-1]
+        short = len(squeeze(family)) < 4  # a short family name is a piece of many words, so it must stand alone
+        found += squeeze(name) in text or (squeeze(family) in words if short else squeeze(family) in text)
+    return found, len(names)
+
+
+def version_of(front: dict, source: str = "") -> str:
+    """published, accepted manuscript, preprint or unknown, from what the copy says and where it came from."""
+    host = re.sub(r"^https?://(?:www\.)?", "", source.lower()).split("/")[0]
+    text = front["text"][:FRONT_CHARACTERS]
+    if ACCEPTED.search(text):
+        return "accepted manuscript"
+    if front["arxiv"] or host.endswith("arxiv.org") or host.endswith("ssrn.com") or PREPRINT.search(text[:1500]):
+        return "preprint"
+    return "published" if PUBLISHED.search(text) else "unknown"
+
+
+def check_copy(record: dict, data: bytes, source: str = "", version: Optional[str] = None) -> dict:
+    """Compare a copy with a record's title, authors, published date and ids. Return {verdict, title, authors, year, id,
+    version, why}: why lists each disagreement or doubt in words, empty for a clean match. version, when given, was read
+    by a person or an agent and replaces the one found."""
+    front, ids = read_front(data), record.get("ids") or {}
+    result = {"verdict": "unsure", "title": "", "authors": "", "year": "", "id": "", "version": version or "unknown", "why": []}
+    if front["problem"]:
+        result["why"].append(front["problem"])
+        return result
+    result["version"] = version or version_of(front, source)
+    title = title_agreement(record.get("title") or "", front)
+    found, total = author_agreement(record.get("authors") or [], front)
+    result["title"], result["authors"] = title, "{0} of {1}".format(found, total)
+    authors_agree = total > 0 and found * 2 >= total
+    own_doi, own_arxiv = (ids.get("doi") or "").lower(), (ids.get("arxiv") or "").lower()
+    dois, stamps = {d.lower() for d in front["dois"]}, {re.sub(r"v\d+$", "", a.lower()) for a in front["arxiv"]}
+    same_id = bool(own_doi and any(d.startswith(own_doi) for d in dois)) or bool(own_arxiv and own_arxiv in stamps)
+    other_arxiv = bool(own_arxiv and stamps and own_arxiv not in stamps)
+    # Another DOI speaks against the copy, except arXiv's, which names the preprint of the same work, and the start of the
+    # record's own, cut off where a line ends.
+    others = sorted(d for d in dois if not d.startswith("10.48550/") and not own_doi.startswith(d))
+    other_doi = bool(own_doi and others and not same_id)
+    result["id"] = "same" if same_id else "another arXiv ID" if other_arxiv else "another DOI" if other_doi else "not shown"
+
+    recorded = YEAR.search(record.get("published") or "")
+    if recorded and own_arxiv and own_arxiv in stamps:  # the stamp dates one revision of the same arXiv work
+        result["year"] = "same"
+    elif recorded and front["years"]:
+        year = int(recorded.group(1))
+        near = min(front["years"], key=lambda y: abs(y - year))
+        older = 0 < year - near <= PREPRINT_YEARS and result["version"] in ("preprint", "accepted manuscript")
+        result["year"] = "same" if abs(year - near) <= 1 or older else "{0}, not {1}".format(near, year)
+    else:
+        result["year"] = "not shown"
+    year_agrees = result["year"] in ("same", "not shown")
+
+    if title != "full":
+        result["why"].append({"main": "only the main title agrees", "close": "the title is close but not the same",
+                              "none": "the title does not appear in the copy"}[title])
+    if not authors_agree:
+        result["why"].append("the record names no authors" if not total else
+                             "the copy names {0} of the record's {1} authors".format(found, total))
+    if not year_agrees:
+        result["why"].append("the copy gives the year {0}".format(result["year"]))
+    if other_arxiv:
+        result["why"].append("the copy carries arXiv ID {0}, not {1}".format(", ".join(sorted(stamps)), own_arxiv))
+    if other_doi:
+        result["why"].append("the copy shows DOI {0}, not {1}".format(", ".join(others[:3]), own_doi))
+    if other_arxiv and title != "full" or title == "none" and not found and not same_id:
+        result["verdict"] = "mismatch"
+    elif not other_arxiv and not other_doi and year_agrees and (title == "full" and (authors_agree or not total and same_id)
+                                              or same_id and authors_agree and title in ("main", "close")):
+        result["verdict"], result["why"] = "match", []
+    return result
+
+
+def sample_pdf(*lines: str) -> bytes:
+    """A small PDF whose one page shows the lines, for the self-tests that read a copy."""
+    shown = " ".join("({0}) Tj T*".format(re.sub(r"([()\\\\])", r"\\\1", line)) for line in lines)
+    stream = ("BT /F1 11 Tf 14 TL 40 760 Td " + shown + " ET").encode("latin-1", "replace")
+    objects = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+               b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>",
+               b"<</Length " + str(len(stream)).encode() + b">>stream\n" + stream + b"\nendstream",
+               b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"]
+    out, places = b"%PDF-1.4\n", []
+    for number, content in enumerate(objects, 1):
+        places.append(len(out))
+        out += str(number).encode() + b" 0 obj" + content + b"endobj\n"
+    table = len(out)
+    out += b"xref\n0 6\n0000000000 65535 f \n" + b"".join("{0:010d} 00000 n \n".format(p).encode() for p in places)
+    return out + b"trailer<</Size 6/Root 1 0 R>>\nstartxref\n" + str(table).encode() + b"\n%%EOF\n"

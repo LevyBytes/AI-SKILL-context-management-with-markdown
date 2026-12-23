@@ -25,9 +25,14 @@
     "terminal_cwd_resolved": "__PROJECT_ROOT__",
     "file_eol": "\n",
     "python_venv": "ask",
-    "automatic_python_activation": null,
+    "automatic_python_activation": false,
     "required_search_exclusions": [],
-    "terminal": null
+    "terminal": {
+      "profile_name": "Developer PowerShell",
+      "developer_shell": true,
+      "architecture": "amd64",
+      "environment": {}
+    }
   },
   "providers": {
     "claude": {
@@ -78,7 +83,8 @@
     },
     "objectives": {
       "AGENTS.md": null,
-      "CLAUDE.md": null
+      "CLAUDE.md": null,
+      "GEMINI.md": null
     },
     "docs_folder": "context",
     "required_documents": [
@@ -92,7 +98,8 @@
       "context/UNIVERSAL.md",
       "context/OWNER_DECISIONS.md",
       "context/CHECKPOINT_CLAUDE.md",
-      "context/CHECKPOINT_CODEX.md"
+      "context/CHECKPOINT_CODEX.md",
+      "context/CHECKPOINT_GEMINI.md"
     ],
     "router_targets": {
       "AGENTS.md": [
@@ -118,7 +125,13 @@
         "context/UNIVERSAL.md",
         "context/OWNER_DECISIONS.md",
         "context/CHECKPOINT_CLAUDE.md"
+      ],
+      "GEMINI.md": [
+        "context/CHECKPOINT_GEMINI.md"
       ]
+    },
+    "router_imports": {
+      "GEMINI.md": "AGENTS.md"
     },
     "router_parity": {
       "routers": [
@@ -132,7 +145,8 @@
     },
     "checkpoints": {
       "AGENTS.md": "context/CHECKPOINT_CODEX.md",
-      "CLAUDE.md": "context/CHECKPOINT_CLAUDE.md"
+      "CLAUDE.md": "context/CHECKPOINT_CLAUDE.md",
+      "GEMINI.md": "context/CHECKPOINT_GEMINI.md"
     }
   },
   "launcher": {

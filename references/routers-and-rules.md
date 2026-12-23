@@ -4,9 +4,9 @@ Open when checking what setup writes into a new project's routers, its starting 
 
 ## What the routers and rules hold
 
-Setup writes routers when the manifest marks them `hand-maintained`. Generated routers belong to their generation workflow. In full mode `CLAUDE.md` and `AGENTS.md` share common sections. Each has its own objectives and Resume State with a link to its checkpoint. A `codex-cli` project uses `AGENTS.md` and the Codex checkpoint alone.
+Setup writes routers when the manifest marks them `hand-maintained`. Generated routers belong to their generation workflow. In full mode `CLAUDE.md` and `AGENTS.md` repeat common sections, and `GEMINI.md` imports them from `AGENTS.md`. Each has its own objectives and Resume State with a link to its checkpoint. [Shared or separate contexts](#shared-or-separate-contexts) explains how to give each agent its own context instead. A `codex-cli` project uses `AGENTS.md` and the Codex checkpoint alone.
 
-Every router opens with When Documentation and Code Disagree, which holds two sentences, shared when both routers exist: "When a repository's documentation and its existing code disagree, follow the conventions used in the existing code, and in your final reply point out each inconsistency you found between the documentation and the code. The owner's rules and requests are not documentation: when one of them changes a convention the existing code uses, follow it in the code you write, change existing code only when a request asks for that, and in your final reply point out each place the code still uses the old convention." The first is word for word from the study below; the second keeps the owner's rules and requests above the code and keeps an agent from rewriting existing code to match them unasked. They are the one rule a router carries. When the project routes other repositories' agent files, the Repository Rules section follows it, kept by [`agents_files.py`](context_management/agents-files.md). Next comes Context Documents, which routes to the main documents in this order: `DEFINITIONS.md`, `UNIVERSAL.md`, `FEATURES.md`, `BLOCKERS.md`, `GOTCHA.md`, `DEBRIEF.md`, `VULNERABILITIES.md` and the decision record, followed by the task list and the hooks manual when setup wrote the task list. Each of these routes gives the command that runs the project's copy of its script in `context/scripts/`, with the interpreter that ran setup.
+Every full router opens with When Documentation and Code Disagree, which holds two sentences, shared when both routers exist: "When a repository's documentation and its existing code disagree, follow the conventions used in the existing code, and in your final reply point out each inconsistency you found between the documentation and the code. The owner's rules and requests are not documentation: when one of them changes a convention the existing code uses, follow it in the code you write, change existing code only when a request asks for that, and in your final reply point out each place the code still uses the old convention." The first is word for word from the study below; the second keeps the owner's rules and requests above the code and keeps an agent from rewriting existing code to match them unasked. They are the one rule a router carries. When the project routes other repositories' agent files, the Repository Rules section follows it, kept by [`agents_files.py`](context_management/agents-files.md). Next comes Context Documents, which routes to the main documents in this order: `DEFINITIONS.md`, `UNIVERSAL.md`, `FEATURES.md`, `BLOCKERS.md`, `GOTCHA.md`, `DEBRIEF.md`, `VULNERABILITIES.md` and the decision record, followed by the task list and the hooks manual when setup wrote the task list. Each of these routes gives the command that runs the project's copy of its script in `context/scripts/`, with the interpreter that ran setup.
 
 The commands are written for the shell that `context.command_shell` names, because a command one shell runs can fail in another:
 
@@ -25,6 +25,45 @@ A project's own standing rules go in the decision record, and further rules for 
 A manifest that still declares `features_index`, `feature_documents`, `documents.workspace_feature` or `issue_records`, or that has no `docs_folder`, is refused before planning. Move its feature documents into `FEATURES.md` with `features.py` and its vulnerability records into `VULNERABILITIES.md` with `vulnerabilities.py` first.
 
 After editing a document that shapes the project, refresh and check its frontmatter as [Document frontmatter](document-frontmatter.md) describes.
+
+## Shared or separate contexts
+
+The agents can share one set of sections, or each can have a context of its own. The manifest's `context.router_imports` and `context.router_parity` choose.
+
+### Which file each agent reads
+
+| Agent | What it reads in the project's folder |
+| --- | --- |
+| Claude Code | `CLAUDE.md` |
+| Codex | `AGENTS.override.md` when there is one, otherwise `AGENTS.md` ([Codex](https://learn.chatgpt.com/docs/agent-configuration/agents-md)) |
+| Google Antigravity | `AGENTS.md` and `GEMINI.md`, both of them ([customization discovery](https://antigravity.google/docs/customization-discovery/)) |
+| Gemini CLI | `GEMINI.md`, unless its `context.fileName` setting names other files ([context files](https://geminicli.com/docs/cli/gemini-md/)) |
+| Meta's Muse Code | the first it finds of `AGENTS.md`, `CLAUDE.md`, `.agents/AGENTS.md` and `.claude/CLAUDE.md`, once the workspace is trusted ([configuration](https://dev.meta.ai/docs/muse-code/configuration)) |
+
+Setup writes no file for Muse Code, which reads Codex's `AGENTS.md`.
+
+### Shared, the default
+
+`CLAUDE.md` and `AGENTS.md` repeat the shared sections, and `context.router_parity` keeps them the same. `context.router_imports` holds `{"GEMINI.md": "AGENTS.md"}`, so `GEMINI.md` has one import line, `@./AGENTS.md`, and Gemini's own Current Objectives and Resume State. Gemini CLI puts the text of `AGENTS.md` in place of that line. Antigravity loads `AGENTS.md` by itself and reads the line as a mention of the file. A full copy in `GEMINI.md` would reach Antigravity twice.
+
+Agents that share can still differ in part:
+
+- Add a section that only Gemini needs to `GEMINI.md`, under a heading `AGENTS.md` does not have.
+- To let one section differ between all the routers, add its heading to `context.router_parity.harness_sections` and write that section in each router.
+
+Keep `@` paths out of comments in `GEMINI.md`: Gemini CLI imports those too, and only skips code.
+
+### Separate
+
+Leave `context.router_imports` empty and set `context.router_parity` to null. Setup then writes a full router for each agent, and each can change on its own. Validation still checks the links `context.router_targets` lists for each router, so take out of a router's list what that agent does not need. Between them the routers must still link every main document.
+
+In [master setup](master-setup.md) the answer `separate` to `agent_context` does this, and in a project without a manifest `add_context.py --separate` does.
+
+Antigravity still loads `AGENTS.md` beside `GEMINI.md`, and no file layout setup writes prevents that. The separate `GEMINI.md` therefore says that Antigravity also loads Codex's file and that `GEMINI.md` decides where the two differ.
+
+### Changing an existing project
+
+Setup never overwrites a router. To add Gemini to a project that has an `AGENTS.md`, run `add_context.py --harness gemini`, as [Single setup tasks](setup-tasks.md) describes. When the project keeps a manifest, add `GEMINI.md` to its `context.objectives`, `context.router_targets`, `context.router_imports` and `context.checkpoints`, and `context/CHECKPOINT_GEMINI.md` to `context.required_documents`, as in [the template](../assets/setup-manifest.template.json).
 
 ## Related studies
 

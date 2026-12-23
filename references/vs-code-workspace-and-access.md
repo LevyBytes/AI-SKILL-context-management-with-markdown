@@ -9,7 +9,7 @@ Choose one layout:
 - Single-root: the context and the source are one repository.
 - Split-root: the context, or the documentation, has its own folder beside one source repository.
 
-Add other folders, called auxiliary roots, only when the owner has put them in the project's scope.
+Add other folders, called auxiliary roots, only when the owner has put them in the project's scope. The master setup adds one to every project: the shared research store that `RESEARCH` names, as a workspace folder named `RESEARCH` and an access root for both agents, so each project reads and writes the one store without a link, as [Research store](research-store.md) describes.
 
 A hub project is a single-root manifest whose `source_root` is the context root and whose `auxiliary_roots` list the outside repositories or tool installations it works on. Use one hub instead of a workspace for each outside folder. Keep the hub's evidence, temp files and context in its own folder, and read each auxiliary root's own instructions before changing it.
 
@@ -33,7 +33,7 @@ Keep workspace folder paths relative where you can, then check the order and the
 
 ## Windows terminal
 
-On Windows, declare `workspace.terminal` so the VS Code terminal opens as a Developer PowerShell with the project's Python environment, and set `automatic_python_activation` to false so the Python extension does not activate the environment a second time:
+On Windows, `workspace.terminal` makes the VS Code terminal open as a Developer PowerShell with the project's Python environment, and `automatic_python_activation` set to false keeps the Python extension from activating the environment a second time. Both manifest templates declare this, and master setup turns `developer_shell` off where the Visual Studio Installer is missing. For a project that only needs its terminal set up, run [`set_terminal.py`](setup-tasks.md) instead of a full setup:
 
 ```json
 "terminal": {

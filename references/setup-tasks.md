@@ -1,0 +1,55 @@
+# Single setup tasks
+
+Open when a project needs one part of its setup made or repaired, such as its terminal, without a manifest or the full setup.
+
+## Choosing a script
+
+Each script does one task and needs only the project's folder:
+
+| Task | Script | Writes |
+| --- | --- | --- |
+| Make the VS Code workspace file, or add its missing title, terminal folder and LF setting | `set_workspace.py` | the workspace file |
+| Give the workspace a Windows terminal that activates the project's venv | `set_terminal.py` | the workspace file |
+| Point the workspace at a Python venv, or make the venv first | `set_venv.py` | the workspace file, and the venv with `--create` |
+| Add a folder to the workspace and to what each agent may write to | `add_folder.py` | the workspace file, `.claude/settings.json`, `.codex/config.toml` |
+| Give each agent a temp folder in the project | `set_temp_folders.py` | the temp folders, `.claude/settings.json`, `.codex/config.toml` |
+| Write the Windows launcher | `make_launcher.py` | `open_<project>_vscode.cmd` |
+| Add missing routers, brief, checkpoints and records | `add_context.py` | the missing documents, the tool map, and the copies in `context/scripts/` and `context/manuals/` |
+
+These tasks have scripts of their own elsewhere:
+
+- `copy_tools.py` refreshes the project's copies of the context scripts and manuals, as [Initialization](initialization.md) describes.
+- `check_hooks.py --install` installs one agent's hooks, as [Hooks](context_management/hooks.md) describes.
+- `link_skills.py` links skills, as [Skill links](skill-links.md) describes.
+
+Use [the full setup](initialization.md) for a new project that needs most of these, or one whose setup a manifest should record and the validator should check.
+
+## Running one
+
+```text
+python scripts/setup_tasks/set_terminal.py --project-root <project folder> --venv <venv folder>
+```
+
+1. Run the script without `--apply`. It prints its plan and writes nothing.
+2. Show the owner the plan. Settings, access and hook changes need the owner's approval.
+3. Run the same command with `--apply`. The script writes its files, then plans again and fails if a second run would still change anything.
+
+The scripts find the project's workspace file when it is the only one in the project folder or one level down. Name it with `--workspace` when there are several. `add_folder.py` and `set_temp_folders.py` change the settings of each agent whose settings file the project already has; name others with `--harness`.
+
+`add_context.py` writes the routers and checkpoints of Claude Code, Codex and Gemini, or only of the agents that `--harness` names. `--harness gemini` adds `GEMINI.md` to a project that has an `AGENTS.md`, which it imports and leaves as it is. `--separate` writes a full router for each agent instead, as [Shared or separate contexts](routers-and-rules.md#shared-or-separate-contexts) explains.
+
+The exit status is 0 when the work is planned or done, 1 when it failed and 2 when the script refused.
+
+## What stays as it is
+
+A script adds what is missing and keeps everything else in the file. A value that differs from the one it would write is a `CONFLICT`, and then it writes nothing. Change that value in the file by hand, or give the script the value the file has. A context document that exists is never overwritten; the copies of the skill's scripts and manuals are updated to match the skill.
+
+A workspace file with comments is refused, because writing it again would drop them.
+
+## Projects with a manifest
+
+The scripts neither read nor change a setup manifest. When the project keeps one, put the same value in it, such as `workspace.terminal` or `workspace.python_venv`, so the validator checks what the project now has. The scripts share the full setup's planning code, so both write the same values.
+
+## Self-test
+
+Each script has `--self-test --work <folder>`. It checks that a dry run writes nothing, that `--apply` writes only that task's files, that a second run changes nothing, and that conflicts are refused with nothing written.

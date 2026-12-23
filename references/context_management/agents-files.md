@@ -8,7 +8,7 @@ This is a workflow with the owner in the loop: the owner asks to expand or colla
 
 ## What the script keeps
 
-Entries live in the routers' Repository Rules section, which follows When Documentation and Code Disagree, the same in `CLAUDE.md` and `AGENTS.md`; the script writes both routers in one call and creates the section with the first entry. A route line or marker inside a code block is an example, kept as text and never an entry, and a router whose new section would land in a code block that is never closed is refused with `open_code_block`, both routers unchanged. It needs Python 3.12 or newer and only the standard library, writes only the routers and its two working files beside them, starts no process, uses no network and runs no Git.
+Entries live in the routers' Repository Rules section, which follows When Documentation and Code Disagree, the same in `CLAUDE.md`, `AGENTS.md` and a `GEMINI.md` that stands alone; the script writes the routers in one call and creates the section with the first entry. It leaves a `GEMINI.md` that imports `AGENTS.md` as it is, because the import brings it the entries. When each agent has [its own context](../routers-and-rules.md#shared-or-separate-contexts), a call can name the `routers` it reads and writes, so one agent's router can hold an entry the others do not have. A route line or marker inside a code block is an example, kept as text and never an entry, and a router whose new section would land in a code block that is never closed is refused with `open_code_block`, both routers unchanged. It needs Python 3.12 or newer and only the standard library, writes only the routers and its two working files beside them, starts no process, uses no network and runs no Git.
 
 Each call holds `.agents-files.lock` from reading the routers to writing them, so two calls never interleave. When replacing the second router fails, the call puts the first back as it read it; when that fails too, or a process stops between the two replacements, the routers can be left apart, and `status` reports that as `routers_agree: false`. A router that links to the other is written through the link, once; a router that links anywhere else, or to a file that is missing, is refused as `router_link`, and nothing is written. A call refuses an entry whose route line differs between the routers, rather than writing one router's line into both.
 
@@ -37,7 +37,9 @@ python context/scripts/agents_files.py --schema
 - `collapse` takes `name` and puts the route line back.
 - `refresh` takes `name` and copies the source's current text into an expanded entry again.
 - `remove` takes `name` and takes a collapsed entry's route line out.
-- `status` lists each entry: collapsed or expanded, whether the source exists, and for an expanded entry whether the source changed and whether the copy was edited.
+- `status` lists each entry: collapsed or expanded, whether the source exists, and for an expanded entry whether the source changed and whether the copy was edited. It names the routers that hold the entry.
+
+Every call also takes an optional `routers`, a list such as `["GEMINI.md"]`. Without it a call works on every router, and `expand`, `collapse`, `refresh` and `remove` refuse an entry that only some of them hold. While routers hold different entries, `status` gives `routers_agree: false`.
 
 A reply is one JSON object with `ok`; a refusal names its `error`, a `message` and, where there is one, a `fix`.
 

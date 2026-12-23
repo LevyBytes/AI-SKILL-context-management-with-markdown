@@ -10,7 +10,7 @@ Documentation kept next to the work is read the same way every time. Later sessi
 
 - Documentation that only this project needs goes in `references/<language or content name>/` at the context root, such as `references/python/` or `references/openvmm/`. Name the folder for what it actually covers, as [Organization and naming](organization-and-naming.md) describes.
 - Documentation that any project using the subject would need goes in the references of the skill that covers that subject, so every project that installs the skill gets it. A skill is outside the project's own context, so present the exact change with its evidence and wait for the owner's approval before changing the skill. When the skill-drafting skill is installed, follow its staging, checking and deployment steps; its `verify` and `quality` commands check a skill's references the way the [structural lints](structural-lints.md) and [audit lints](audit-lints.md) check a project's.
-- Studies, talks and transcripts go in the [research store](../research-store.md) instead. `references/` holds the documentation the work follows; `research/` holds what the project learns from.
+- Studies, talks and transcripts go in the [research store](../research-store.md) instead. `references/` holds the documentation the work follows; `$RESEARCH/` holds what the project learns from.
 
 The project's router routes to `references/INDEX.md` once, from Document Triggers, and that index routes to each area, as [Routes and catalogs](routes-and-catalogs.md) describes. The project's own context documents stay where [Context management](../context-management.md) puts them; `references/` holds outside documentation only.
 

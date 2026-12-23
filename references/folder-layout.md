@@ -38,7 +38,7 @@ Databases, schemas, migrations and their checks are outside this skill; use a wo
 
 Add folders for generated files, graphs, lints, runtime data, session data, project skills or a programming language only when the chosen workflow owns and uses them.
 
-A research workflow keeps fetched papers, articles and transcripts in one `research/` store at the context root, ignored by version control: studies in `research/studies/`, opinions in `research/opinions/`, loose documentation in `research/documentation/` and transcripts in `research/YouTube/`, as [Research store](research-store.md) describes. Technical documentation from outside sources that the work follows goes in `references/<language or content name>/` at the context root, organized as [Technical documentation](technical-documentation/INDEX.md) describes.
+A research workflow keeps fetched papers, articles and transcripts in one store that every project shares, the folder `RESEARCH` names outside every repository, which each project's workspace lists as a folder rather than a link: studies in `$RESEARCH/studies/`, opinions in `$RESEARCH/opinions/`, loose documentation in `$RESEARCH/documentation/` and transcripts in `$RESEARCH/YouTube/`, as [Research store](research-store.md) describes. Technical documentation from outside sources that the work follows goes in `references/<language or content name>/` at the context root, organized as [Technical documentation](technical-documentation/INDEX.md) describes.
 
 ## Running setup again
 
