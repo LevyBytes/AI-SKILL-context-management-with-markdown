@@ -972,6 +972,17 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
     if strays:
         raise SetupError(f"context.objectives names {strays}, which are not routers; it takes {routers}")
     harness_sections = [str(item) for item in parity.get("harness_sections") or []]
+    sharing = [name for name in routers if name in repeating or name in imports]
+    if parity and context.get("router_ownership") == "hand-maintained" and any(
+            not V.project_path(root, name).exists() for name in sharing):
+        # Each router that setup writes has these sections of its own, so shared ones would differ.
+        if "Resume State" not in harness_sections:
+            raise SetupError("context.router_parity.harness_sections leaves out Resume State, but that section links each "
+                             "router's own checkpoint; add it to the list")
+        texts = {objectives.get(name) for name in repeating} | {objectives[name] for name in imports if name in objectives}
+        if "Current Objectives" not in harness_sections and len(texts) > 1:
+            raise SetupError("context.router_parity.harness_sections leaves out Current Objectives, but context.objectives "
+                             "gives the routers different ones; add it to the list or give them all the same text")
     rendered: dict[Path, str] = {}
     stamp = FRONTMATTER.now()
     trees = {kind: main_document(kind, root, docs, stamp) for kind in TREE_TOOLS}
@@ -1033,8 +1044,7 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
                 values["__CHECKPOINT_PATH__"] = relative_link(router, checkpoints[router_name])
             text = template
             if source:   # a section the agents share comes with the import
-                shared = [name for name in V.OWN_SECTIONS if name not in own_sections]
-                for name in shared + (["Sections for __HARNESS__"] if not own_sections else []):
+                for name in (name for name in V.OWN_SECTIONS if name not in own_sections):
                     text = re.sub(rf"(?ms)^## {re.escape(name)}\n.*?(?=^## |\Z)", "", text)
                 text = text.rstrip("\n") + "\n"
             text = text.replace("__TREE_ROUTES__", tree_routes)
@@ -2505,25 +2515,27 @@ def run_self_test(work: Path) -> int:
             f"GEMINI.md imports AGENTS.md once and adds its own sections and checkpoint (sections {sections})",
         )
 
-        # With one of the two sections shared, GEMINI.md leaves it out, and with both shared it only imports.
-        kept = {}
-        for count, own in enumerate((["Resume State"], [])):
+        # Objectives can be shared when all routers have the same one, and GEMINI.md then leaves them out. A shared Resume
+        # State or different objectives cannot be, and setup says so before it writes anything.
+        same, kept = dict.fromkeys(filled_objectives, "Test the export plan."), []
+        for count, (own, given) in enumerate(((["Resume State"], same), (["Resume State"], filled_objectives),
+                                              (["Current Objectives"], filled_objectives), ([], same))):
             base = temporary / f"routers-share-{count}"
             manifest, root = fixture_manifest(base, "setup-manifest.template.json")
             data = json.loads(manifest.read_text(encoding="utf-8"))
-            data["context"].update({"brief": filled_brief, "objectives": dict.fromkeys(filled_objectives, "Test the export plan.")})
+            data["context"].update({"brief": filled_brief, "objectives": given})
             data["context"]["router_parity"]["harness_sections"] = own
             manifest.write_bytes(json_bytes(data))
-            status = initialize(manifest, root, apply=True, out=quiet)
-            gemini = read_text(root / "GEMINI.md")
-            report = V.validate_setup(manifest, root)
-            kept[count] = (status, [name for name, _ in V.router_sections(gemini)], "@./AGENTS.md" in gemini, [
-                check.status for check in report.checks if check.code == "router_imports"])
+            said: list[str] = []
+            status = initialize(manifest, root, apply=True, out=said.append)
+            written = (root / "GEMINI.md").is_file()
+            kept.append((status, [name for name, _ in V.router_sections(read_text(root / "GEMINI.md"))] if written else [],
+                         [name for name in ("Resume State", "Current Objectives") if f"leaves out {name}" in " ".join(said)]))
         expect(
             "init_gemini_own_sections",
-            [value[1:] for value in kept.values()] == [(["Sections for Gemini", "Resume State"], True, ["passed"]), ([], True, ["passed"])]
-            and kept[0][0] == 0,
-            f"GEMINI.md has only the sections that harness_sections names ({kept})",
+            kept == [(0, ["Sections for Gemini", "Resume State"], []), (2, [], ["Current Objectives"]), (2, [], ["Resume State"]),
+                     (2, [], ["Resume State"])],
+            f"GEMINI.md has only the sections that harness_sections names, and sections that cannot be shared are refused ({kept})",
         )
 
         # Separate: with no import and no shared sections declared, each agent gets a full router that may differ.

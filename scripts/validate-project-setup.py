@@ -2648,6 +2648,8 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
         manifest["context"]["router_targets"]["GEMINI.md"] = [checkpoint]
         manifest["context"]["checkpoints"]["GEMINI.md"] = checkpoint
         manifest["context"]["router_imports"] = {"GEMINI.md": "AGENTS.md"}
+        if mutation == "router-import-none-own":
+            manifest["context"]["router_parity"]["harness_sections"] = []
         if mutation == "router-import-in-parity":
             manifest["context"]["router_parity"]["routers"].append("GEMINI.md")
         if mutation == "router-import-parity-text":
@@ -2710,6 +2712,7 @@ ROUTER_IMPORTS = {
     "router-import-code-only": ("`@./AGENTS.md`", ""),
     "router-import-comment-too": ("<!-- This file has @./AGENTS.md in it. -->\n\n@./AGENTS.md", ""),
     "router-import-repeats-shared": ("@./AGENTS.md", "## Shared Routes\n\n- A copy of a section AGENTS.md already brings.\n\n"),
+    "router-import-none-own": ("@./AGENTS.md", ""),
     "router-import-in-parity": ("@./AGENTS.md", ""),
     "router-import-parity-text": ("@./AGENTS.md", ""),
 }
@@ -3013,6 +3016,7 @@ def run_self_test(work: Path) -> int:
         ("router-import-code-only", "router-import-code-only", "router_imports"),
         ("router-import-comment-too", "router-import-comment-too", "router_imports"),
         ("router-import-repeats-shared", "router-import-repeats-shared", "router_imports"),
+        ("router-import-none-own", "router-import-none-own", "router_imports"),
         ("router-import-in-parity", "router-import-in-parity", "manifest_shape"),
         ("router-import-parity-text", "router-import-parity-text", "manifest_shape"),
         ("valid-routers-differ", "routers-differ", None),
@@ -3070,6 +3074,7 @@ def run_self_test(work: Path) -> int:
         "router-import-code-only": {"router_imports"},
         "router-import-comment-too": {"router_imports"},
         "router-import-repeats-shared": {"router_imports"},
+        "router-import-none-own": {"router_imports", "router_parity"},
         "router-import-in-parity": {"manifest_shape"},
         "router-import-parity-text": {"manifest_shape"},
         "routers-differ-unrouted": {"main_document_routes"},

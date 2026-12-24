@@ -1037,12 +1037,18 @@ def locked(path: Path, busy: str, wait: Optional[float] = None):
         os.close(handle)  # closing the handle drops the lock
 
 
-@contextlib.contextmanager
-def services(root: Path):
-    """The store's SERVICES_FILE as {service: entry}, read and written back under a lock; see service_entry."""
+def opened_store(root: Path) -> Path:
+    """The store's folder, made when there is none yet, for a command that keeps a lock or a record in it."""
     root = Path(root)
     check_store(root)
     root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+@contextlib.contextmanager
+def services(root: Path):
+    """The store's SERVICES_FILE as {service: entry}, read and written back under a lock; see service_entry."""
+    root = opened_store(root)
     path = root / SERVICES_FILE
     with locked(root / (SERVICES_FILE + ".lock"), "{0} is held by another command.".format(path), 30.0):
         try:
@@ -1283,7 +1289,7 @@ def arxiv_get(url: str, sleep: Optional[Callable] = None, clock: Optional[Callab
     store = _store[0] if _store[1] and sleep is None and clock is None else None
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     one = contextlib.nullcontext() if store is None else locked(
-        Path(store) / ARXIV_LOCK, "another command is asking arXiv; waiting for its answer")
+        opened_store(store) / ARXIV_LOCK, "another command is asking arXiv; waiting for its answer")
     with _arxiv_lock, one:
         check_service(url)
         if store is not None:
@@ -2715,15 +2721,17 @@ def mark_work_done(root: Path, refused: bool = False, retry_after: float = 0.0,
 def store_turn(root: Path, record: bool = True):
     """One turn in a store: wait for a save another command has running there, then as pause_before_work says, and
     record at the end when it ended and whether a service refused a request during it; record False keeps only a refusal.
-    A store that does not exist yet has no turns: the save makes it, and takes the lock before it writes there."""
+    A store that does not exist yet has no turns: the save makes it, and takes the lock before it writes there. Yields
+    whether the turn holds the lock."""
     root = Path(root)
     check_store(root)
     busy = "another save in {0} is running; waiting for it to end".format(root)
-    with locked(root / STORE_LOCK, busy) if root.is_dir() else contextlib.nullcontext():
+    held = root.is_dir()
+    with locked(root / STORE_LOCK, busy) if held else contextlib.nullcontext():
         pause_before_work(root)
         refusals, _refusals[1] = _refusals[0], 0.0
         try:
-            yield
+            yield held
         finally:
             refused = _refusals[0] > refusals
             if refused or record:
@@ -2744,9 +2752,8 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
                    page_address=page_address, confirmed=confirmed, version=version, page_from=page_from)
     if plan:
         return _save_one(value, out_dir, **options)
-    new_store = not Path(out_dir).exists()
-    with store_turn(Path(out_dir)):
-        return _save_one(value, out_dir, new_store=new_store, **options)
+    with store_turn(Path(out_dir)) as held:
+        return _save_one(value, out_dir, new_store=not held, **options)
 
 
 def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files: tuple = (), want_document: bool = True,
@@ -4831,10 +4838,9 @@ def run_self_test(work: Path) -> int:
                 and unwritten and damaged)
 
     @check("arxiv_one_command", "a request to arXiv's API keeps every other command on the store waiting from its turn to "
-                                "its answer, and the interval counts from the answer")
+                                "its answer, and the interval counts from the answer, also in a store that is made for it")
     def _():
         store, moved, real, seen = temporary / "arxiv-turns", [0.0], time.time, []
-        store.mkdir()
 
         def another() -> None:   # another command, which does not wait
             with locked(store / ARXIV_LOCK, "arXiv is being asked", 0.0):
@@ -4880,7 +4886,29 @@ def run_self_test(work: Path) -> int:
         net = lambda: network({"doi:10.1509/jmr.13.0350": work_doi})
         stopped = raises(lambda: run(net(), first), "meanwhile; run this save again")
         kept = len(saved[0]) >= 2 and all(p.read_bytes() == data for p, data in saved[0].items())
-        return stopped and kept and run(net(), lambda: save(add_files=(str(local),)))["record"]["document"]
+        again = run(net(), lambda: save(add_files=(str(local),)))["record"]["document"]
+        # Another command makes the store just as this save's turn begins: the turn takes the lock, and the save not again.
+        early, real_turn, real_lock, held_now = temporary / "raced-early", store_turn, locked, set()
+
+        @contextlib.contextmanager
+        def made_meanwhile(path, *args, **more):
+            path.mkdir()
+            with real_turn(path, *args, **more) as held:
+                yield held
+
+        @contextlib.contextmanager
+        def lock_once(path, *args):   # fails where the real lock would wait for itself without end
+            if path in held_now:
+                raise AssertionError("{0} is taken twice".format(path.name))
+            held_now.add(path)
+            try:
+                with real_lock(path, *args):
+                    yield
+            finally:
+                held_now.discard(path)
+        with mock.patch.object(module, "store_turn", new=made_meanwhile), mock.patch.object(module, "locked", new=lock_once):
+            result = run(net(), lambda: save_study("10.1509/jmr.13.0350", early, add_files=(str(local),)))
+        return stopped and kept and again and result["record"]["document"]
 
     @check("s2_supplement", "Semantic Scholar's open access PDF is tried after OpenAlex's copies and before CORE")
     def _():

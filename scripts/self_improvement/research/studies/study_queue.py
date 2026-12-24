@@ -39,7 +39,8 @@ Rules the script keeps
     only one of that title and the citation's authors agree or its year is the same. A citation that holds fewer than
     three words besides a year and no ID is not identifiable, with no request and no guess.
   - An ID the owner says names another work is given up with decide --then "another work": what was read and approved for
-    it is dropped, its history stays, and neither it nor another ID of that work is taken for this citation again.
+    it is dropped, its history stays, and neither it nor another ID of that work is taken for this citation again. The
+    requests and queries made for it no longer count as a search for the right work.
   - One request at a time: request writes the exact address and query before the browser opens the page, waits out the
     service's interval, and refuses while an earlier request has no outcome. An address already answered for a work is
     not requested again without --again and why. An outcome names its request, so a late one never ends the next request.
@@ -421,6 +422,12 @@ def forget_id(work: dict) -> None:
         work.pop(key, None)
 
 
+def made_for(work: dict, kind: str) -> list:
+    """A work's requests or queries that count for it now: those made for its ID or before it had one. Those made for an ID
+    that was given up since are only history."""
+    return [made for made in work[kind] if made.get("id", "") in ("", work["id"])]
+
+
 def disagreement(cited: dict, found: dict) -> list:
     """How a citation's own title, authors and year differ from the metadata read for its ID."""
     if not any((cited["title"], cited["authors"], cited["year"])):
@@ -543,7 +550,7 @@ def request(queue: Queue, work: dict, address: str, query: str, again: str, by: 
     service = fetch.service_of(address)
     if fetch.unrequested(address) == fetch.PAYWALLED_NOTE:
         raise QueueError("A paywalled publisher's page is never requested; look for the authors' free copy.")
-    earlier = next((r for r in work["requests"] if r["address"] == address and r["outcome"] not in UNTRIED), None)
+    earlier = next((r for r in made_for(work, "requests") if r["address"] == address and r["outcome"] not in UNTRIED), None)
     if earlier and not again:
         raise QueueError("Work {0} already asked for {1}, with the outcome {2}; give --again with why to ask again.".format(
             work["n"], address, earlier["outcome"]))
@@ -552,12 +559,13 @@ def request(queue: Queue, work: dict, address: str, query: str, again: str, by: 
             "waiting {0:.0f} s before the next request to {1}".format(wait, service), file=sys.stderr, flush=True))
     except fetch.StudyError as err:
         raise QueueError(str(err))
-    made = {"when": now(), "service": service, "address": address, "query": query or "", "outcome": None, "note": "", "by": by}
+    made = {"when": now(), "id": work["id"], "service": service, "address": address, "query": query or "", "outcome": None,
+            "note": "", "by": by}
     if again:
         made["again"] = again
     work["requests"].append(made)
     if query:
-        work["queries"].append({"when": made["when"], "service": service, "query": query})
+        work["queries"].append({"when": made["when"], "id": work["id"], "service": service, "query": query})
     queue.save()
     return made
 
@@ -692,7 +700,7 @@ def fetch_page_once(queue: Queue, work: dict, address: str) -> Path:
             raise QueueError("{0} changed since it was fetched. Move it away and run page again to fetch the page again, or "
                              "give the changed file with --file.".format(file))
         return file
-    earlier = [r.get("by") for r in work["requests"] if r["address"] == address and r["outcome"] not in UNTRIED]
+    earlier = [r.get("by") for r in made_for(work, "requests") if r["address"] == address and r["outcome"] not in UNTRIED]
     if earlier and "script" not in earlier:
         raise QueueError("The browser already opened {0}; save the page there and give it with --file.".format(address))
     made = request(queue, work, address, "", "the page kept from the last request is gone" if kept else
@@ -838,14 +846,14 @@ def close(queue: Queue, work: dict, state: str, why: str) -> None:
         raise QueueError("Request {0} of work {1}, of {2}, has no outcome yet; record it first.".format(
             number_of(work, waiting), work["n"], waiting["address"]))
     if state == "no free copy":
-        asked = {r["address"] for r in work["requests"] if r["outcome"] not in UNTRIED}
+        asked = {r["address"] for r in made_for(work, "requests") if r["outcome"] not in UNTRIED}
         left = [c["address"] for c in work["candidates"] if not c["note"] and c["address"] not in asked]
         if left:
             raise QueueError("Not every known free address was tried: {0}".format(", ".join(left)))
         if work.get("unanswered"):
             raise QueueError("{0} gave no answer for work {1}; start it again once the owner allows the service, or ask the "
                              "owner to close it.".format(", ".join(work["unanswered"]), work["n"]))
-        if not work["queries"]:
+        if not made_for(work, "queries"):
             raise QueueError("No search is recorded for work {0}; search before calling it without a free copy.".format(work["n"]))
     event(work, "agent", why, state)
     queue.save()
@@ -861,7 +869,7 @@ def next_step(queue: Queue) -> tuple:
         if work["state"] in OPEN:
             if work["id"] and "url" not in work["ids"] and "published" not in work:
                 return work, "start it"   # its metadata was not read yet, as after an answer about the store's record
-            asked = {r["address"] for r in work["requests"] if r["outcome"] not in UNTRIED}
+            asked = {r["address"] for r in made_for(work, "requests") if r["outcome"] not in UNTRIED}
             left = [c for c in work["candidates"] if not c["note"] and c["address"] not in asked
                     and not queue.refused(fetch.service_of(c["address"]))]
             last = work["offers"][-1] if work["offers"] else {}
@@ -873,7 +881,7 @@ def next_step(queue: Queue) -> tuple:
                 return work, "download the chosen copy and offer the file"
             if left:
                 return work, "request {0} ({1})".format(left[0]["address"], left[0]["source"])
-            return work, "search for it in the browser" + ("" if work["queries"] else ", no query recorded yet")
+            return work, "search for it in the browser" + ("" if made_for(work, "queries") else ", no query recorded yet")
     for work in queue.data["works"]:
         if work["state"] == "queued":
             return work, "start it"
@@ -1142,7 +1150,7 @@ def run_self_test(work: Path) -> int:
              "10.5555/defects": article(4000000002, "Defects Nobody Reports", ["Cleo Vance"], "2008-03-01",
                                      doi="https://doi.org/10.5555/defects"),
              "10.5555/hale": article(4000000003, "Reviews That Teach", ["Tom Hale", "Ada Stone"], "2004-05-01",
-                                     doi="https://doi.org/10.5555/hale")}
+                                     doi="https://doi.org/10.5555/hale", best_oa_location={"is_oa": True, "pdf_url": copy})}
     works["W4000000001"] = works["10.5555/reviews"]
     filler = ["Developers read each change and say what they would do differently and why."] * 6
     good = study_identity.sample_pdf("Reviews That Teach", "Ada Stone and Ben Ruiz", "Preprint, 2020", *filler)
@@ -1392,6 +1400,39 @@ def run_self_test(work: Path) -> int:
                 and state(folder)["ids"]["doi"] == "10.5555/hale" and state(folder)["state"] == "searching"
                 and second == "needs owner" and state(folder, 4)["state"] == "saved" and state(folder, 3)["state"] == "searching"
                 and other_id[0] == 1 and "not the cited" in other_id[2] and state(folder, 5)["id"] == "")
+
+    @check("rejected_search", "what was asked for an ID that was given up does not count for the right one: its search and its "
+                              "answers are needed again, while a search made before any ID still counts")
+    def _():
+        folder, store, _ = fresh("rejected-search")
+        search, end = "https://www.bing.com/search?q=", ("--state", "no free copy", "--why", "nothing is free")
+        cite = lambda text: cli(folder, "add", "--out-dir", store, "--citation", text, "--title", "Reviews that teach",
+                                "--author", "Ada Stone")
+        ask_for = lambda n, address, *words: (cli(folder, "request", "--work", n, "--address", address, *words),
+                                              cli(folder, "outcome", "--work", n, "--result", "nothing", "--note", "no copy"))[0]
+        cite("Stone, Reviews that teach")
+        cli(folder, "start", "--work", 1, "--id", "10.5555/reviews", "--why", "the title")
+        ask_for(1, search + "one", "--query", "one")
+        ask_for(1, copy)
+        cli(folder, "ask", "--work", 1, "--question", "Is it the later edition?", "--recommend", "look")
+        cli(folder, "decide", "--work", 1, "--words", "no, the earlier one", "--then", "another work")
+        cli(folder, "start", "--work", 1, "--id", "10.5555/hale", "--why", "the earlier edition")
+        step, untried = cli(folder, "next")[1], cli(folder, "close", "--work", 1, *end)
+        again = ask_for(1, copy)
+        unsearched, second_step = cli(folder, "close", "--work", 1, *end), cli(folder, "next")[1]
+        ask_for(1, search + "two", "--query", "two")
+        closed = cli(folder, "close", "--work", 1, *end)
+        cite("Stone, 2004, Reviews that teach, first edition")
+        cli(folder, "start", "--work", 2)
+        ask_for(2, search + "three", "--query", "three")
+        cli(folder, "start", "--work", 2, "--id", "10.5555/hale", "--why", "the first edition")
+        ask_for(2, copy)
+        item = state(folder)
+        return ("request " + copy in step and untried[0] == 1 and copy in untried[2] and again[0] == 0
+                and unsearched[0] == 1 and "No search is recorded" in unsearched[2] and "no query recorded yet" in second_step
+                and closed[0] == 0 and item["state"] == "no free copy" and len(item["requests"]) == 4
+                and [q["query"] for q in item["queries"]] == ["one", "two"]
+                and cli(folder, "close", "--work", 2, *end)[0] == 0)
 
     @check("wrong_file", "a file that is another work is refused, nothing is written to the store, and the work stays open; "
                          "an unfinished download is refused")

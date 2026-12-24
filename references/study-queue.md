@@ -53,7 +53,7 @@ Try the free addresses `start` lists before searching. An arXiv full text, a rep
 
 - `found`: yes, this is the cited work, or this file is the study.
 - `searching`: no to a file or a page; look for another copy.
-- `another work`: the ID or address names another work. The script gives it up with everything read and approved for it, keeps its history, and never takes that work for this citation again. Search for the right ID, then run `start --work <n> --id <ID> --why <why>`.
+- `another work`: the ID or address names another work. The script gives it up with everything read and approved for it, keeps its history, and never takes that work for this citation again. Search for the right ID, then run `start --work <n> --id <ID> --why <why>`. The searches and requests made for the wrong work do not count for the right one.
 - `no free copy` or `not identifiable`: the work ends there.
 
 Whether an ID is the cited work is answered with `found` or `another work`; `searching` would leave it open and is refused.
