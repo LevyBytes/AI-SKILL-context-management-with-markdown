@@ -11,10 +11,12 @@ refused, so a command nobody thought of is refused too.
 The command line is read as Bash or PowerShell reads it: chained commands, subshells, substitutions, script blocks,
 variables set first, wrappers such as xargs and sudo, and text handed to another shell, such as bash -c "...", also
 behind a wrapper. A program or an option in a variable, such as $g, ${g}t or $options, is followed when the line sets the
-variable, and a program that a substitution works out, such as $(command -v git), is refused. A variable that makes Git
-or gh run another program, such as GIT_PAGER, is refused when Git or gh gets it. Text that only mentions git, in quotes,
-a comment or another program's argument, is not a command and passes. What a script, an alias or inline code does when it
-runs is not on the command line, so this cannot see it; the project's written rule covers it.
+variable, by an assignment or a loop, and becomes the arguments that the shell makes of it: Bash splits $o at its spaces
+and keeps "$o" whole, and PowerShell hands on a string whole and a list item by item. Every value that the line gives a
+variable is checked. A program that a substitution works out, such as $(command -v git), is refused. A variable that makes
+Git or gh run another program, such as GIT_PAGER, is refused when Git or gh gets it. Text that only mentions git, in
+quotes, a comment or another program's argument, is not a command and passes. What a script, an alias or inline code does
+when it runs is not on the command line, so this cannot see it; the project's written rule covers it.
 
 It reads text only: it starts no process, writes nothing and runs no Git.
 """
@@ -38,22 +40,44 @@ TOOL_MAP = {
 }
 MENTIONS = re.compile(r"\b(?:git|gh)\b", re.I)
 QUOTING = re.compile(r"[\\`]\r?\n|[\\`'\"^]")   # what a shell drops from a word, so g"it" is still git
-GUARDED = ("git", "gh")
+LINE_BREAK = re.compile(r"[\\`][nrt]")   # in $'a\ngit push' or, in PowerShell, "a`ngit push"
+GUARDED = {"git", "gh"}
 # Words a command can stand behind in its own line.
-PREFIXES = {"if", "then", "elif", "else", "while", "until", "do", "!", "{", "}", "time", "return"}
+PREFIXES = {"if", "then", "elif", "else", "while", "until", "do", "!", "{", "}", "coproc", "return"}
 SHELLS = {"bash": "sh", "sh": "sh", "zsh": "sh", "dash": "sh", "ksh": "sh", "ssh": "sh", "wsl": "sh", "trap": "sh",
-          "powershell": "ps", "pwsh": "ps", "iex": "ps", "invoke-expression": "ps", "cmd": "ps", "eval": None}
-WRAPPERS = {"sudo", "doas", "env", "timeout", "nohup", "nice", "ionice", "stdbuf", "setsid", "command", "builtin",
+          "powershell": "ps", "pwsh": "ps", "iex": "ps", "invoke-expression": "ps", "cmd": "ps", "eval": None}   # None: the same
+WRAPPERS = {"sudo", "doas", "env", "time", "timeout", "nohup", "nice", "ionice", "stdbuf", "setsid", "command", "builtin",
             "exec", "xargs", "parallel", "watch", "winpty", "start", "start-process", "saps", "call", "find"}
 TEXT_WRAPPERS = {"watch", "parallel", "env"}   # these also take a whole command line as one argument
+# These join their arguments and read the text again, as eval does, so that a space inside an argument separates words too.
+REREADERS = {"ssh", "wsl", "powershell", "pwsh", "watch", "parallel", "start", "start-process", "saps"}
+RUNNERS = GUARDED | WRAPPERS | SHELLS.keys()
 # Programs that take git as text: behind one of these, a wrapper's git is an argument and not a command.
 TEXT_PROGRAMS = {"grep", "egrep", "fgrep", "rg", "ls", "echo", "printf", "cat", "which", "where", "sed", "awk", "man",
                  "test"}
+# What Reader puts into a word for the steps after it; refusal takes these characters out of a line first. JOIN goes between
+# words, BARE and QUOTED before a variable outside and inside double quotes, and BREAK where one word becomes two arguments. A
+# list is its items with BREAK before each, or BREAK alone.
+JOIN, BARE, QUOTED, BREAK = "\1", "\2", "\3", "\4"
+MARKS = re.compile("[\1-\4]")
+# A variable on the line, as $a, ${a}, Bash's ${a[0]} and ${a:-b} or PowerShell's @a, and the same in Reader's words, where it has a
+# mark, its name in braces and a Bash list's index.
+NAMED = {"sh": re.compile(r"\$(?:(?P<a>[A-Za-z_]\w*|\d)|\{(?P<b>\w+(?:\[[^\]$`(]*\])?)\}|"
+                          r"\{(?P<c>\w+):?[-=+](?P<other>[^{}$`()'\"\\]*)\})"),
+         "ps": re.compile(r"\$(?:(?P<a>(?:\w+:)?\w+)|\{(?P<b>(?:\w+:)?\w+)\})|@(?P<c>\w+)")}
+VARIABLE = re.compile(rf"([{BARE}{QUOTED}])[$@]\{{(?:\w+:)?(\w+)(\[[^\]]*\])?\}}")
 ASSIGNMENT = re.compile(r"[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=")
-PS_ASSIGNMENT = re.compile(r"\$[\w:]+\+?=(?=.)")
 DECLARES = {"export", "declare", "typeset", "local", "readonly", "set"}
-VARIABLE = re.compile(r"\$(?:\{(?:\w+:)?(\w+)\}|(?:\w+:)?(\w+))")
+CAST = r"(?:\[[\w.\[\]]+\]\s*)*"   # PowerShell's [string[]]
+PS_ASSIGNMENT = re.compile(CAST + BARE + r"\$\{[\w:]+\}\+?=(?=.)")
+# What a PowerShell command sets, $a = 'x', $a += 'x' or, in foreach, $a in 'x', 'y': its name, how, and the values' text.
+PS_SETS = re.compile(rf"\s*{CAST}\$(?:\{{(?:\w+:)?(\w+)\}}|(?:\w+:)?(\w+)\b)\s*(\+?=(?!=)|in\b)\s*{CAST}(.*)", re.S | re.I)
+PS_ITEM = r"""(?:'(?:[^']|'')*'|"(?:[^"`]|`.|"")*"|\$(?:\{[^}]*\}|(?:\w+:)?\w+)|\d+)"""
+PS_ITEMS = re.compile(rf"[\s,]*(?:{PS_ITEM}(?=[\s,]|$)[\s,]*)*", re.S)
+ANSI = re.compile(r"((?:[^'\\]|\\.)*)'?", re.S)   # the text of Bash's $'a\tb'
+BRACES = re.compile(r"([^\s{}()'\"`$\\;|&<>]*,[^\s{}()'\"`$\\;|&<>]*)\}")   # Bash's {a,b}, after its first bracket
 GLUED = re.compile(r"\w\$|\$\w+\$|\$\{[\w:]+\}[\w$]")   # a variable that is a part of a word, as in ${g}t
+UNSET = re.compile(r"\$(?:\{[^}]*\}|(?:\w+:)?\w+|[@*])")   # a program that is a variable the line does not set
 COMPUTED = re.compile(r"\$\(.*\)(?:\.\w+)*", re.S)   # how Reader keeps a substitution, its spaces turned into NUL
 # A program word whose value the line does not show, but which names git: $(command -v git), unlike $(git rev-parse HEAD),
 # whose output is a word and no program, and a variable such as $GIT.
@@ -61,6 +85,7 @@ COMPUTED_GIT = re.compile(r"\$\((?!(?:[^\0]*[/\\])?(?:git|gh)(?:\.exe)?\b).*(?<!
                           re.S | re.I)
 GIT_NAME = re.compile(r"\$\{?(?:env:)?(?:git|gh)(?:_?(?:bin|cmd|exe|path))?\}?", re.I)
 UNREADABLE = "the program it runs is worked out when the line runs, and it can be git or gh"
+UNFOLLOWED = "its variables have too many values to be followed"
 # The variables that name a program for Git or gh to run, or settings and protocols that can.
 RUNS_PROGRAM = re.compile(r"GIT_(?:PAGER|EDITOR|SEQUENCE_EDITOR|EXTERNAL_DIFF|SSH|SSH_COMMAND|ASKPASS|PROXY_COMMAND|EXEC_PATH|"
                           r"ALLOW_PROTOCOL|CONFIG\w*)|GH_(?:PAGER|EDITOR|BROWSER|PATH)|PAGER", re.I)
@@ -75,15 +100,27 @@ EXPANSION = re.compile(r"[$@](?:\w+(?::\w+)?|[@*]|\{[^}]*\}|\$?\(.*\)(?:\.\w+)*)
 MAX_DEPTH = 5
 MAX_FORMS = 5000   # the steps that text with variables is followed for; long text takes more than one at a time
 MAX_STEPS = 50000   # the same for all the text of one command line
-UNFOLLOWED = "${GIT"   # stands for what was not followed: it can be git, as GIT_NAME reads it, and no line can write it
 _steps = [0]   # taken for the line that refusal is judging
 
 
 class Reader:
-    """Splits a command line into simple commands, each a list of its words with quotes and escapes resolved."""
+    """Splits a command line into simple commands. Each is a pair: its words, with quotes and escapes resolved and variables
+    marked, and its own text when it is a PowerShell command that can set a variable."""
 
     def __init__(self, text, shell):
         self.text, self.ps, self.at, self.found = text, shell == "ps", 0, []
+
+    def variable(self, mark):
+        """The variable that starts at the character just read, marked and with its name in braces, so that what follows it
+        stays apart; that character when none starts there or when PowerShell hands it on as it is written."""
+        part = NAMED["ps" if self.ps else "sh"].match(self.text, self.at - 1)
+        if not part or not mark:
+            return self.text[self.at - 1]
+        self.at = part.end()
+        name = part["a"] or part["b"] or part["c"]
+        if part["c"] and not self.ps:   # ${a:-b} is b or what the line does not show, as if the line set both
+            self.found += [([f"{name}={part['other']}"], ""), ([f"{name}=${{{name}}}"], "")]
+        return f"{mark}{part[0][0]}{{{name}}}"
 
     def inside(self, start):
         """A substitution's text from start, as one word of the command around it: $(which git) without its spaces."""
@@ -115,8 +152,12 @@ class Reader:
             c = self.text[self.at]
             self.at += 1
             if c == escape:
-                part += self.text[self.at:self.at + 1]
+                after = self.text[self.at:self.at + 1]
                 self.at += 1
+                if self.ps:
+                    part += {"n": "\n", "r": "\r", "t": "\t"}.get(after, after)
+                elif after != "\n":
+                    part += after if after in '$`"\\' else c + after   # "C:\Git" keeps its backslash in Bash
             elif c == '"':
                 if not (self.ps and self.text[self.at:self.at + 1] == '"'):
                     return part
@@ -132,12 +173,13 @@ class Reader:
                 self.nested(self.until("`"))
                 part += self.inside(start)
             else:
-                part += c
+                part += self.variable(QUOTED) if c == "$" else c
         return part
 
     def read(self, closer=None):
-        """Read commands up to closer, or to the end, adding each to found."""
+        """Read commands up to closer, or to the end, adding each to found; return those that are not inside another."""
         text, words, word, target = self.text, [], None, False   # target: the next word is a redirection's file
+        begin, here, own = self.at, self.at, []
 
         def end_word():
             nonlocal word, target
@@ -147,15 +189,17 @@ class Reader:
                 word, target = None, False
 
         def end_command():
-            nonlocal words, target
+            nonlocal words, target, begin
             end_word()
             target = False
             if words:
-                self.found.append(words)
-            words = []
+                sets = self.ps and re.match(CAST + BARE + r"\$", words[0])
+                own.append((words, text[begin:here] if sets else ""))
+                self.found.append(own[-1])
+            words, begin = [], self.at
 
         while self.at < len(text):
-            c, after = text[self.at], text[self.at + 1:self.at + 2]
+            c, after, here = text[self.at], text[self.at + 1:self.at + 2], self.at
             self.at += 1
             if c == closer:
                 break
@@ -175,28 +219,51 @@ class Reader:
                     word = (word or "") + after
             elif self.ps and c == "@" and word is None and after and after in "'\"":   # a here-string
                 self.at += 1
-                body = self.until("\n" + after + "@")
+                body = self.until("\n" + after + "@").partition("\n")[2]   # it starts on the next line
                 if after == '"' and "$(" in body:
                     self.nested('"' + body.replace('"', '""') + '"')
+                if after == '"':
+                    body = NAMED["ps"].sub(lambda part: part[0] if part["c"] else f"{QUOTED}${{{part['a'] or part['b']}}}", body)
                 word = body
-            elif c == "'":
-                word = (word or "") + self.single()
-            elif c == '"':
-                word = (word or "") + self.double()
+            elif c == "$" and not self.ps and after and after in "'\"":   # $'a\tb', and $"a", which is "a"
+                if after == "'":
+                    body = ANSI.match(text, self.at + 1)
+                    word = (word or "") + re.sub(r"\\(.)", lambda part: {"n": "\n", "t": "\t"}.get(part[1], part[1]), body[1],
+                                                 flags=re.S)
+                    self.at = body.end()
+            elif c in "'\"":
+                first, word = word is None, (word or "") + (self.single() if c == "'" else self.double())
+                if self.ps and first and text[self.at:self.at + 1] not in tuple(" \t\r\n,;|&)}"):
+                    end_word()   # in PowerShell "a"b is two arguments
             elif c == "`":
                 start = self.at
                 self.nested(self.until("`"))
                 word = (word or "") + self.inside(start)
+            elif (c == "$" or c == "@" and self.ps and word is None) and NAMED["ps" if self.ps else "sh"].match(text, here):
+                # PowerShell hands on -X$o as it is written, unlike --x=$o.
+                word = (word or "") + self.variable("" if self.ps and re.fullmatch(r"-[A-Za-z_?][^:]*", word or "") else BARE)
             elif c == "$" and after == "{" or c == "{" and self.ps:
                 body = self.until("}")
                 if "$(" in body or "`" in body:
                     self.nested(body)
                 word = (word or "") + c + body + "}"
+            elif c == "{" and not ASSIGNMENT.match(word or "") and BREAK not in (word or "") and (
+                    listing := BRACES.match(text, self.at)):   # x{a,b} is xa and xb; a second one in a word stays as it is
+                word = BREAK.join((word or "") + part for part in listing[1].split(","))
+                self.at = listing.end()
             elif c == "(" or (c in "$<>" and after == "(" and not (self.ps and c in "<>")):
                 self.at += c != "("
-                start = self.at
-                self.read(")")
-                word = (word or "") + (self.inside(start) if c == "$" or self.ps else "()")
+                start, before = self.at, len(self.found)
+                inner = self.read(")")
+                items = listed(text[start:self.at - 1]) if self.ps and c == "(" and word in (None, "@") else None
+                if items is not None:   # ('a', 'b') and @('a', 'b') stand for their items
+                    word = BREAK.join(items)
+                elif c == "(" and not self.ps and ASSIGNMENT.fullmatch(word or ""):   # o=(a b) sets a list and runs nothing
+                    ids = {id(command) for command in inner}
+                    self.found[before:] = [command for command in self.found[before:] if id(command) not in ids]
+                    word += "".join(BREAK + item for command, _ in inner for item in command) or BREAK
+                else:
+                    word = (word or "") + (self.inside(start) if c == "$" or self.ps else "()")
             elif self.ps and c == "<" and after == "#":
                 self.until("#>")
             elif c in "<>&":
@@ -208,7 +275,23 @@ class Reader:
                 target = True
             else:
                 word = (word or "") + c
+        else:
+            here = self.at
         end_command()
+        return own
+
+
+def listed(text):
+    """The items of a PowerShell list of strings, variables and numbers, such as 'a', "b$c", $d, as Reader's words; None for any
+    other expression and for a command, whose values the line does not show."""
+    text, items = text.replace("`\n", " "), []
+    if not PS_ITEMS.fullmatch(text):
+        return None
+    for item in re.findall(PS_ITEM, text, re.S):
+        reader = Reader(item, "ps")
+        reader.read()
+        items.append(reader.found[-1][0][0])
+    return items
 
 
 def program(word):
@@ -267,23 +350,49 @@ def gh_reason(argv):
     return f"gh {' '.join(words)}".strip() + " is not a gh command that only shows something"
 
 
-def assigned(words, shell):
-    """The (name, value) pairs one command sets, A=1 git, export A=1, env A=1 git, $a = 1, $env:A = 1 or for a in 1 2, and
-    whether only the program it runs gets them, as in the first and third."""
+def assigned(words, raw, shell):
+    """What one command sets, as in A=1 git, export A=1, env A=1 git, a=(1 2), $a = 1, 2 or $env:A = 1: a list of its names, values
+    and whether += adds them; whether only the program it runs gets them, as in the first and third; and the name and list of a
+    loop, as in for a in 1 2 or foreach ($a in 1, 2), or None."""
     words = list(itertools.dropwhile(lambda word: word == "&" or word.lower() in PREFIXES, words))
     if not words:
-        return [], False
+        return [], False, None
     if shell == "ps" and program(words[0]) not in DECLARES:
-        name = VARIABLE.match(words[0])
-        text = " ".join([words[0][name.end():], *words[1:]]).lstrip(" +") if name else ""
-        return [(name[1] or name[2], text[1:].strip())] if text.startswith("=") else [], False
+        part = PS_SETS.match(raw)
+        if not part:
+            return [], False, None
+        name, how, text = part[1] or part[2], part[3], part[4].strip()
+        inner = re.fullmatch(r"@?\((.*)\)", text, re.S)
+        items = listed(inner[1] if inner else text)
+        if items is None:   # worked out when the line runs, so kept as Reader keeps a substitution
+            items = ["$(" + re.sub(r"\s", "\0", text) + ")"]
+        if how.lower() == "in":
+            return [], False, (name, items)
+        value = ("".join(BREAK + item for item in items) or BREAK) if text.startswith("@") or len(items) != 1 else items[0]
+        return [(name, value, how == "+=")], False, None
     if len(words) > 3 and words[0] == "for" and words[2] == "in":
-        return [(words[1], value) for value in words[3:]], False
+        return [], False, (words[1], words[3:])
     first = next((n for n, word in enumerate(words) if not ASSIGNMENT.match(word)), len(words))
     own = first < len(words) and program(words[first]) not in DECLARES
     if program(words[0]) not in DECLARES | WRAPPERS:   # only the assignments before the program
         words = words[:first]
-    return [(re.split(r"\W", word, maxsplit=1)[0], word.split("=", 1)[1]) for word in words if ASSIGNMENT.match(word)], own
+    words = itertools.takewhile(lambda word: ASSIGNMENT.match(word) or program(word) not in GUARDED, words)
+    pairs = [word.split("=", 1) for word in words if ASSIGNMENT.match(word)]
+    return [(re.split(r"\W", name, maxsplit=1)[0], value, name.endswith("+")) for name, value in pairs], own, None
+
+
+def total(last, value, shell):
+    """What += makes of the last value a variable had. A list gets more items, though Bash adds text to a list's first item."""
+    if not last.startswith(BREAK):
+        if not last or not value.startswith(BREAK):
+            return last + value
+        if shell == "ps":
+            return last + value[1:].replace(BREAK, " ")
+        last = BREAK + last.replace(BARE, QUOTED)   # text is not split when it is set
+    elif shell == "sh" and not value.startswith(BREAK):
+        first, *rest = last[1:].split(BREAK)
+        return BREAK + BREAK.join([first + value.replace(BARE, QUOTED), *rest])
+    return BREAK + BREAK.join(part for part in (last[1:], value.removeprefix(BREAK)) if part)
 
 
 def variable_reason(name, value):
@@ -293,59 +402,109 @@ def variable_reason(name, value):
     return f"the variable {name} can make Git or gh run another program"
 
 
-def forms(word, names):
-    """What a word can be once the values that the same line gives its variables are put in, each variable once. One with
-    too many forms to follow can also be UNFOLLOWED."""
-    waiting, found, start = [(word, frozenset())], [], _steps[0]
+def forms(text, names, shell):
+    """Text once for each choice among the values that the same line gives its variables, each variable once, and None after them
+    when there are too many to follow. Where a value separates words, BREAK stands."""
+    def put(part):   # value in the place of a variable: Bash splits it unless it is quoted, PowerShell hands on a list's items
+        mark, _, index = part.groups()
+        many, items = value.startswith(BREAK), value.removeprefix(BREAK).split(BREAK)
+        number = re.fullmatch(r"\[(-?\d{1,9})\]", index or "[0]")
+        if shell == "sh" and number:   # $a is the first item of a Bash list
+            at = int(number[1])
+            text = items[at] if (-len(items) if many else 0) <= at < len(items) else ""
+        elif mark == QUOTED and (shell == "ps" or index == "[*]"):
+            text = " ".join(items)
+        else:
+            text = BREAK.join(items) or BREAK * many
+        if mark == QUOTED:
+            return text.replace(BARE, QUOTED)
+        return re.sub(r"\s+", BREAK, text).replace(QUOTED, BARE) if shell == "sh" else text
+
+    order = {name: n for n, name in enumerate(names) if names[name]} if BARE in text or QUOTED in text else {}
+    waiting, start = [(text, frozenset())], _steps[0]
     while waiting:
         if _steps[0] >= min(start + MAX_FORMS, MAX_STEPS):
-            return [*found, UNFOLLOWED]
+            yield None
+            return
         text, done = waiting.pop()
         _steps[0] += 1 + len(text) // 500
-        name = next((name for part in VARIABLE.finditer(text) if (name := (part[1] or part[2]).lower()) in names
-                     and name not in done), None)
+        # The one set last goes first, since its value can hold the others.
+        name = max((name for part in VARIABLE.finditer(text) if (name := part[2].lower()) in order and name not in done),
+                   key=order.get, default=None)
         if name is None:
-            found.append(text)
+            yield text.replace(BARE, "").replace(QUOTED, "")
             continue
-        waiting += [(VARIABLE.sub(lambda part: value if (part[1] or part[2]).lower() == name else part[0], text), done | {name})
-                    for value in names[name]]
-    return found
+        for value in names[name]:
+            waiting.append((VARIABLE.sub(lambda part: put(part) if part[2].lower() == name else part[0], text), done | {name}))
 
 
-def stand_in(word, names):
-    """The words that a word with variables stands for when the same line sets them, such as $g or ${g}t: those that run
-    git or can, if any do, else those that run a shell or a wrapper. Any other word stands for itself."""
-    if "$" not in word:
-        return [word]
-    values = [words for form in forms(word, names) if form != word for words in ([form], form.split())]
-    return next((value for group in (GUARDED, SHELLS, WRAPPERS) for value in values if value and (
-        program(value[0]) in group or group is GUARDED and (GIT_NAME.fullmatch(value[0]) or COMPUTED_GIT.fullmatch(value[0])))),
-        [word])
-
-
-def guarded_reason(words, shell, names):
-    """Why a git or gh command could change something, with the values that the line gives its variables put in. A value
-    that holds options, as in o='-X POST'; gh api $o a, becomes the words that the shell makes of it."""
-    check = git_reason if program(words[0]) == "git" else gh_reason
-    if shell == "ps":   # @o hands a program the items of $o
-        words = [re.sub(r"^@(?=\w+$)", "$", word) for word in words]
+def expanded(words, names, shell):
+    """The arguments that the shell makes of a command's words, once for each choice among the values that the same line gives its
+    variables, and None after them when there are too many to follow."""
+    if shell == "ps":   # a comma with a space beside it only separates arguments
+        words = [word.strip(",") for word in words if word.strip(",") or not word]
+        words = [word if VARIABLE.fullmatch(word) else word.replace(BARE, QUOTED) for word in words]   # x$list is one argument
     different = list(dict.fromkeys(words))
-    for form in [UNFOLLOWED] if UNFOLLOWED in words else forms("\1".join(different), names):
-        if form == UNFOLLOWED:
-            return "its variables have too many values to be followed"
-        value = dict(zip(different, form.split("\1")))
-        parts = [[part for part in re.split(r"[\s,]+" if shell == "ps" else r"\s+", value[word]) if part]
-                 if value[word] != word else [word] for word in words]
-        options = any(len(split) > 1 and any(part.startswith("-") for part in split) for split in parts)
-        for argv in [[value[word] for word in words]] + ([list(itertools.chain(*parts))] if options else []):
-            if reason := check(argv):
+    for form in forms(JOIN.join(different), names, shell):
+        if form is None:
+            yield None
+            return
+        made = {word: [part for part in text.split(BREAK) if part or BARE not in word and BREAK not in text]   # an empty $o is none
+                for word, text in zip(different, form.split(JOIN))}
+        argv = [part for word in words for part in made[word]]
+        yield argv
+        if shell == "ps" and "" in argv:   # Windows PowerShell does not hand on an empty argument
+            yield [part for part in argv if part]
+
+
+def argv_reason(words, shell, depth, names, ran):
+    """Why the program that a command's arguments run could change something; ran gets its name when it is git or gh."""
+    while words and (UNSET.fullmatch(words[0]) or COMPUTED.fullmatch(words[0])):
+        if GIT_NAME.fullmatch(words[0]) or COMPUTED_GIT.fullmatch(words[0]):
+            return UNREADABLE
+        words = words[1:]   # it may be empty or a wrapper, so the next word may be the program
+    if not words:
+        return None
+    name = program(words[0])
+    if name in GUARDED:
+        ran.append(name)
+        return (git_reason if name == "git" else gh_reason)(words)
+    if name not in RUNNERS or name == "command" and words[1:2] in (["-v"], ["-V"]):   # command -v git shows where git is
+        return None
+    if name == "eval":
+        return text_reason(" ".join(words[1:]), shell, depth + 1, names, ran)
+    if name in ("start", "start-process", "saps"):   # -ArgumentList 'a','b' is one word here
+        words = [part for word in words for part in word.split(",") if part]
+    elif name == "cmd":
+        words = [word.replace("^", "") for word in words]   # cmd's escape character
+    elif name == "env":   # -S takes a whole command line
+        words = [re.sub(r"^(?:-\w*S|--split-string=)", "", word) for word in words]
+    if name == "find":   # only what -exec and its kind run is a command; git elsewhere is a name to look for
+        starts = [n for n, word in enumerate(words) if word in ("-exec", "-execdir", "-ok", "-okdir")] + [len(words)]
+        return next((reason for n, end in zip(starts, starts[1:])
+                     if (reason := argv_reason(words[n + 1:end], shell, depth, names, ran))), None)
+    inner = SHELLS.get(name) or shell
+    if name in SHELLS or name in TEXT_WRAPPERS:
+        for word in words[1:]:
+            if name in SHELLS and COMPUTED_GIT.fullmatch(word):
+                return UNREADABLE
+            if re.search(r"\s", word) and (reason := text_reason(word, inner, depth + 1, names, ran)):
                 return reason
+    for n, word in enumerate(words[1:-1], 1):
+        if program(word) in TEXT_PROGRAMS:
+            break
+        if name in REREADERS and program((word.split() or [""])[0]) in GUARDED | SHELLS.keys():
+            return text_reason(" ".join(words[n:]), inner, depth + 1, names, ran)
+        if program(word) in GUARDED or name in WRAPPERS and program(word) in SHELLS:
+            return argv_reason(words[n:], shell, depth, names, ran)
+        if name in WRAPPERS and (GIT_NAME.fullmatch(word) or COMPUTED_GIT.fullmatch(word)):
+            return UNREADABLE
     return None
 
 
 def command_reason(words, shell, depth, names, ran):
-    """Why one simple command could change something; names holds the values this line gives its variables, and ran gets
-    the name of each git or gh it runs, also through a wrapper or another shell."""
+    """Why one simple command could change something with any of the values this line gives its variables, which names holds. ran
+    gets the name of each git or gh it runs, also through a wrapper or another shell."""
     words, called = list(words), shell == "sh"
     while words:
         if words[0].lower() in PREFIXES or (shell == "sh" and ASSIGNMENT.match(words[0])):
@@ -361,62 +520,55 @@ def command_reason(words, shell, depth, names, ran):
             words[0] = PS_ASSIGNMENT.sub("", words[0], count=1)
         else:
             break
-    stands = {word: stand_in(word, names) for word in set(words)}
-    words = [part for n, word in enumerate(words) for part in (stands[word] if n or called else [word])]
-    while called and words and (words[0] == UNFOLLOWED or VARIABLE.fullmatch(words[0]) or COMPUTED.fullmatch(words[0])):
-        if GIT_NAME.fullmatch(words[0]) or COMPUTED_GIT.fullmatch(words[0]):
-            return UNREADABLE
-        words.pop(0)   # it may be empty or a wrapper, so the next word may be the program
-    if not words:
+    if not words or not called and re.match(rf"[{BARE}{QUOTED}]?[$@]|.*{BREAK}", words[0], re.S):   # a PowerShell expression
         return None
-    name = program(words[0])
-    if name in GUARDED:
-        ran.append(name)
-        return guarded_reason(words, shell, names)
-    if name not in SHELLS and name not in WRAPPERS:
+    if not re.search(f"[${BREAK}]", words[0]) and program(words[0]) not in RUNNERS:
         return None
-    if name in ("start", "start-process", "saps"):   # -ArgumentList 'a','b' is one word here
-        words = [part for word in words for part in word.split(",") if part]
-    elif name == "cmd":
-        words = [word.replace("^", "") for word in words]   # cmd's escape character
-    elif name == "env":   # -S takes a whole command line
-        words = [re.sub(r"^(?:-\w*S|--split-string=)", "", word) for word in words]
-    if name == "find":   # only what -exec and its kind run is a command; git elsewhere is a name to look for
-        starts = [n for n, word in enumerate(words) if word in ("-exec", "-execdir", "-ok", "-okdir")] + [len(words)]
-        return next((reason for n, end in zip(starts, starts[1:])
-                     if (reason := command_reason(words[n + 1:end], shell, depth, names, ran))), None)
-    if name in SHELLS or name in TEXT_WRAPPERS:
-        for word in words[1:]:
-            if re.search(r"\s", word) and (reason := text_reason(word, SHELLS.get(name) or shell, depth + 1, names, ran)):
-                return reason
-    for n, word in enumerate(words[1:-1], 1):
-        if program(word) in TEXT_PROGRAMS:
-            break
-        if program(word) in GUARDED or name in WRAPPERS and program(word) in SHELLS:
-            return command_reason(words[n:], shell, depth, names, ran)
-        if name in WRAPPERS and (GIT_NAME.fullmatch(word) or COMPUTED_GIT.fullmatch(word)):
-            return UNREADABLE
+    for argv in expanded(words, names, shell):
+        if reason := UNFOLLOWED if argv is None else argv_reason(argv, shell, depth, names, ran):
+            return reason
     return None
+
+
+def commands_in(text, shell):
+    reader = Reader(text.replace("\r\n", "\n"), shell)
+    while reader.at < len(reader.text):   # a stray closing bracket ends one read, not the line
+        reader.read()
+    return reader.found
 
 
 def text_reason(text, shell, depth=0, names=None, ran=None):
     bare = QUOTING.sub("", text)
-    if not names and not MENTIONS.search(text) and not MENTIONS.search(bare) and not GLUED.search(bare):
+    if not names and not any(map(MENTIONS.search, (text, bare, LINE_BREAK.sub(" ", text)))) and not GLUED.search(bare):
         return None
     if depth > MAX_DEPTH:
         return "the line hands text from shell to shell too many times to be read"
-    reader = Reader(text.replace("\r\n", "\n"), shell)
-    while reader.at < len(reader.text):   # a stray closing bracket ends one read, not the line
-        reader.read()
+    _steps[0] += 1 + len(text) // 500 + len(names or ()) // 200   # the names are copied for each text
+    if _steps[0] > MAX_STEPS:
+        return UNFOLLOWED
     names = {name: list(values) for name, values in (names or {}).items()}
-    lasting, commands = None, []   # lasting: a variable that every program of the line gets, for example by export
-    for words in reader.found:
-        pairs, own = assigned(words, shell)
-        for name, value in pairs:
-            names.setdefault(name.lower(), []).append(value)
-        reason = next((reason for pair in pairs if (reason := variable_reason(*pair))), None)
+    lasting, commands, loops = None, [], []   # lasting: a variable that every program of the line gets, for example by export
+    for words, raw in commands_in(text, shell):
+        pairs, own, loop = assigned(words, raw, shell)
+        for name, value, added in pairs:
+            values = names.setdefault(name.lower(), [])
+            if added and values:
+                value = total(values[-1], value, shell)
+            if value not in values:
+                values.append(value)
+        reason = next((reason for name, value, _ in pairs if (reason := variable_reason(name, value))), None)
         lasting = lasting or (None if own else reason)
         commands.append((words, reason if own else None))
+        if loop:
+            names.setdefault(loop[0].lower(), [])   # its values follow, once every other value is known
+            loops.append(loop)
+    for name, items in loops:
+        made = [value for argv in expanded(items, names, shell) for value in (["$()"] if argv is None else argv or [""])]
+        names[name.lower()] = list(dict.fromkeys(names[name.lower()] + made))
+    for name, values in names.items():   # a Bash list gets the words of $a, and the items of "${a[@]}", as items of its own
+        if shell == "sh" and any(BARE in value or QUOTED in value for value in values if value.startswith(BREAK)):
+            names[name] = list(dict.fromkeys(value if argv is None else BREAK + BREAK.join(argv) for value in values for argv in (
+                expanded(value[1:].split(BREAK), names, shell) if value.startswith(BREAK) else [None])))
     for words, risky in commands:
         runs = []
         if reason := command_reason(words, shell, depth, names, runs):
@@ -430,9 +582,14 @@ def text_reason(text, shell, depth=0, names=None, ran=None):
 
 def refusal(command, shells):
     """Why a command line could change something through git or gh, read as each of the shells named, "sh" for Bash and
-    "ps" for PowerShell; None when it only reads or runs neither."""
-    command, _steps[0] = command.replace("\1", ""), 0   # guarded_reason puts that character between words
+    "ps" for PowerShell; None when it only reads or runs neither. A line that sets variables the way only one of them does is read
+    as that one."""
+    command, _steps[0] = MARKS.sub("", command), 0
     try:
+        if len(shells) > 1:
+            setting = [shell for shell in shells if any(pairs or loop for pairs, _, loop in (
+                assigned(words, raw, shell) for words, raw in commands_in(command, shell)))]
+            shells = setting if len(setting) == 1 else shells
         return next((reason for shell in shells if (reason := text_reason(command, shell))), None)
     except RecursionError:
         return "the line nests its brackets too deep to be read"
@@ -462,7 +619,7 @@ REFUSED = {
         "gh api repos/a/b --input body.json", "gh pr view 4; gh pr close 4", "gh api repos/a/b -f --method=GET",
         "gh api repos/a/b -F -XGET", "gh api -H --method=GET repos/a/b -if a=b", "gh api a -f x=y -- --method GET",
         "sudo bash -c \"git push\"", "timeout 5 pwsh -c \"git add .\"", "Start-Process pwsh -ArgumentList '-c','git push'",
-        "cmd /c g^it push", "g\"it\" push", "'gi't push", "git grep -O x", "git grep -nOless x",
+        "cmd /c g^it push", "g\"it\" push", "git grep -O x", "git grep -nOless x", "command -p git push",
         "git grep --open-files x", "git ls-remote --upload-pa=x .", "git ls-remote --exec=x .", "git log -p --ext-diff",
         "git show --textconv HEAD:a"],
     "sh": [
@@ -470,7 +627,8 @@ REFUSED = {
         "if git diff --quiet; then git push; fi", "for f in a b; do git add $f; done", "! git push",
         "{ git push; }", "f() { git push; }; f", "ls | xargs git add", "ls | xargs -I {} git add {}",
         "find . -name a -exec git add {} \\;", "`git push`", "echo `git push`", "cat <(git push)", "\\git push",
-        "/usr/bin/git push", "git \\\n  push", "env A=1 git push", "nohup git push &", "eval 'git push'",
+        "/usr/bin/git push", "git \\\n  push", "env A=1 git push", "nohup git push &", "eval 'git push'", "'gi't push",
+        "\"C:\\Program Files\\Git\\cmd\\git.exe\" push", "time git push", "time -p git push", "coproc git push",
         "case $x in a) git push;; esac", "echo ${x:-$(git push)}", "trap 'git push' EXIT",
         # A shell behind a wrapper, and text a wrapper hands on.
         "env A=1 sh -c 'cd x && git push'", "ls | xargs -I {} sh -c 'git add {}'", "find . -exec sh -c 'git add {}' \\;",
@@ -493,6 +651,18 @@ REFUSED = {
         "o=$(cat options); gh api $o repos/a/b", "gh api $(cat options) repos/a/b", "o=--output=a; git diff $o",
         "o='-p --output=a'; git diff $o", "o=-O; git grep $o x", "s=push; git $s", "o='-X POST'; sudo gh api $o repos/a/b",
         "o='-X POST'; bash -c \"gh api $o repos/a/b\"", "a=merge; gh pr $a 4", f"{MANY} git log {ALL_OF_THEM}",
+        # The words that the shell makes of a variable, a list or a loop.
+        "o='log --output=a'; git $o", "o=--output=a; git show $o:b", "o=-XPOST; bash -c \"gh api a \\\"$o\\\"\"",
+        "o=(--output=a); git diff \"${o[@]}\"", "o=(-XPOST b); gh api \"$o\" a", "o=(-q -f); gh api a \"${o[1]}\" x=y",
+        "c=(git); c+=(push); \"${c[@]}\"", "o=(-i a); o+=f; gh api \"${o[@]}\" b=c",
+        "o=(a -X); o+=(POST); gh api ${o[@]}", "o=--out; o+=put=a; git log $o",
+        "a='x y'; b=$a; b+=(--output=a); git log \"${b[1]}\"", "for f in git --output=a; do git log $f; done",
+        "l='a --output=b'; for f in $l; do git log \"$f\"; done",
+        "${GIT:-git} push", "git log ${o:---output=a}", "gh api ${o:-a}", "git \"${c-push}\"", "gh api {-X,POST} a",
+        "gh api $'-X' POST a", "gh api $\"-X\" POST a", "bash -c $'cd x\\ngit push'",
+        # Words that are put together and read again.
+        "eval gh api 'a -X POST'", "eval 'cd x && git' push", "ssh h gh api 'a -X POST'", "watch -n 5 gh api 'a -X POST'",
+        "o='a -X POST'; eval gh api \"$o\"", "c=\"bash -c 'git push'\"; eval $c", "bash -c \"$(echo git push)\"",
         # Variables that name a program for Git or gh to run.
         "GIT_PAGER='git push' git log", "PAGER='sh x' git log", "export GIT_SSH_COMMAND='sh x'; git ls-remote o",
         "env GIT_EXTERNAL_DIFF=x git diff", "PAGER=less git log", "PAGER='sh x' bash -c 'git log'", "export PAGER=x; ls; git log",
@@ -508,7 +678,14 @@ REFUSED = {
         "$env:GIT_SSH='x'; git ls-remote o", "$g='gi'; & \"${g}t\" push", "$d='C:\\Git'; & \"$d\\git.exe\" push",
         "cmd /c \"set GIT_PAGER=x&& git log\"", "$o = '-X','POST'; gh api $o repos/a/b", "$m='POST'; gh api -X $m repos/a/b",
         "$o = '-X','POST'; gh api @o repos/a/b", "$o = @('-X','POST'); gh api @o repos/a/b", "gh api $env:OPTIONS repos/a/b",
-        "$o = '--stat','--output=a'; git diff @o"],
+        "$o = '--stat','--output=a'; git diff @o", "$o = @('--output=a'); git diff $o", "git log ('--output=a')",
+        "$o = @('a'); $o += '-X', 'POST'; gh api $o", "$o = [string[]]('-X','POST'); gh api $o a", "gh api \"a\"-X POST",
+        "foreach ($m in 'GET','POST') { gh api -X $m a }", "foreach ($f in 'a','--output=b') { git log $f }",
+        "$g = Get-Command git; & $g push", "$c = 'git ' + 'push'; iex $c", "$o = 'a -X POST'.Split(' '); gh api $o",
+        "$o = Get-Content o.txt; gh api $o a", "Start-Process gh 'api','a -X POST'", "iex \"cd x`ngit push\"",
+        "bash -c \"cd x`ngit push\"", "git diff a, '--output', 'b'", "$o = '--output=a'; git diff @\"\n$o\n\"@",
+        # PowerShell hands on -X$m as it is written, and Windows PowerShell leaves an empty argument out.
+        "$m = 'GET'; gh api -X$m a", "$e = ''; git -C \"$e\" status push"],
 }
 PASSED = {
     "both": [
@@ -541,7 +718,17 @@ PASSED = {
         "gh api \"$R/pulls\"", "q='.[] | -1'; gh api a --jq \"$q\"", "for n in 4 5; do gh pr view $n --json title; done",
         "s=status; git $s", "p='D:/My Files/x'; git -C \"$p\" status", "f='a b.py'; git diff -- \"$f\"", "git show $sha",
         "o='--stat -p'; git diff $o", "for f in a -b c; do git log -1 -- $f; done",
-        "gh api repos/a/b --jq=$q", "gh api repos/a/b -q$q", "gh api $a/$b/pulls"],
+        "gh api repos/a/b --jq=$q", "gh api repos/a/b -q$q", "gh api $a/$b/pulls",
+        # The words that the shell makes of a variable or a list.
+        "o='-X GET'; gh api $o repos/a/b", "o='-X GET'; sudo gh api $o a", "o='-X GET'; bash -c \"gh api $o a\"",
+        "o='-X GET'; eval gh api $o a", "o='log --oneline'; git $o", "o='--repo a/b'; gh pr $o view 4", "o=; git $o status",
+        "m='fix: --output=a'; git log --grep \"$m\"", "q='.a -X .b'; gh api a --jq \"$q\"", "o=-i; p=$o; gh api $o$p a",
+        "o=(); o+=(-X GET); gh api \"${o[@]}\" a", "o=(log --output=a); git \"$o\"", "c=(git push); echo \"${c[@]}\"",
+        "c=(git log -1); \"${c[@]}\"", "a='log --output=b'; o=($a); git \"$o\"", "a=x; a+=(); git log \"${a[@]}\"",
+        "a=(x log); b=(status \"${a[@]}\"); git \"${b[2]}\"",
+        "a=1; sudo git log --grep a=--output=b $a", "command -v git gh",
+        "git diff ${b:-main}", "gh pr view \"${n:-4}\"", "git diff a{,.old}", "\"C:\\Git\\git.exe\" status",
+        "eval echo git push"],
     "ps": [
         "& git status", "& \"C:\\Program Files\\Git\\cmd\\git.exe\" status", "$x = git status --short",
         "if (git status --short) { 'dirty' }", "git show 'HEAD@{1}'", "git show stash@{0}", "(git status).Length",
@@ -550,7 +737,13 @@ PASSED = {
         "Select-String \"git `\"push\" a.md", "$g = 'git'; & $g status", "$g = 'git push'; $g.Length",
         "(git log).Count -gt 5", "$py = 'C:\\git\\python.exe'; & $py x.py push", "& $py x.py push; git status",
         "$env:GIT_PAGER = 'cat'; git log", "$n = (git status).Length; $n -eq 0", "git status && git log -1",
-        "$r = 'repos/a/b'; gh api \"$r/pulls\"", "$p = 'D:\\My Files\\x'; git -C $p status", "$o = '--stat','-p'; git diff @o"],
+        "$r = 'repos/a/b'; gh api \"$r/pulls\"", "$p = 'D:\\My Files\\x'; git -C $p status", "$o = '--stat','-p'; git diff @o",
+        "$o = '-X','GET'; gh api $o a", "$o = \"-X\", \"GET\"; gh api @o a", "$a = @('log', '--oneline'); git @a",
+        "$a = @(\n  'api'\n  'a'\n  '-XGET'\n); gh @a", "$o = [string[]]('-X','GET'); gh api $o a",
+        "$q = '.a -X .b'; gh api a --jq $q", "$q = '.a','-X','.b'; gh api a --jq=$q",
+        "$q = '.a','-X','.b'; gh api a --jq \"$q\"", "$p = Join-Path a b; git -C $p status", "$admin -eq 1; git status",
+        "$o = '-q'; $o += '.a','-X'; gh api $o POST", "gh api '-X', 'GET' a", "$f = @(git ls-files); git log -- $f",
+        "foreach ($n in 4, 5) { gh pr view $n --json title,body }"],
 }
 
 
@@ -567,12 +760,16 @@ def self_test(work: Path) -> int:
                 for shell in (("sh", "ps") if group == "both" else (group,))]
     expect("refused", [case for case in cases(REFUSED) if refusal(case[1], (case[0],)) is None])
     expect("passed", [(*case, reason) for case in cases(PASSED) if (reason := refusal(case[1], (case[0],)))])
-    expect("either_shell", [text for text in ("`git push`", "& git push") if not refusal(text, ("sh", "ps"))])
+    expect("either_shell", [text for text in ("`git push`", "& git push", "a=1; git push", "a=1; $g = 'git'; & $g push")
+                            if not refusal(text, ("sh", "ps"))])
+    expect("shell_that_sets", [text for text in ("o='-X GET'; gh api $o a", "$o = '-X','GET'; gh api $o a")
+                               if refusal(text, ("sh", "ps"))])
     # No text an agent can send may raise an error or never end.
     draw, broken = random.Random(7), []
     parts = ["git", "gh", "push", "status", " ", "\n", "'", '"', "`", "\\", "$", "(", ")", "{", "}", "<", ">", "&", "|",
              ";", "#", "@", "@'", "'@", "$(", "${", "2", "=", "bash -c ", "\r\n", "\0", "\u00e9", "$a", "a=", "for ",
-             " in ", "sudo ", "env ", "find ", " -exec ", "^", ",", "$env:"]
+             " in ", "sudo ", "env ", "find ", " -exec ", "^", ",", "$env:", "$a = ", "+=", "a=(", "@(", "[@]}", "[9]}", "{a,",
+             "$'", "eval ", "foreach (", "@a", "`n", "\\n", "\2", "\4"]
     for _ in range(20000):
         text = "".join(draw.choice(parts) for _ in range(draw.randint(1, 14)))
         try:
@@ -587,7 +784,11 @@ def self_test(work: Path) -> int:
                  chain + " $a0 git x", chain + " $a0" * 3000 + " git x", "a=b;a=$a$a;a=c;" * 60 + "$a$a git x",
                  "if " * 5000 + "git", f"{MANY} {ALL_OF_THEM} git x", chain + " git log" + " $a0" * 3000,
                  chain + " git log " + " ".join(f"$a0{n}x$a{n}" for n in range(2000)),
-                 "for f in " + "a.py " * 3000 + "; do git log -1 -- $f; done"):
+                 "for f in " + "a.py " * 3000 + "; do git log -1 -- $f; done", "git log " + "{a,b}" * 3000,
+                 "a=(" + "x " * 3000 + "); git log ${a[@]}", "a=();" + "a+=(x);" * 3000 + "git log \"${a[@]}\"",
+                 chain + "; ".join(f"git log $a{n}" for n in range(1900, 2000)),
+                 "".join(f"a{n}=1; a{n}=2; " for n in range(11)) + f"git log {''.join(f'$a{n}' for n in range(11))}; " * 400,
+                 "$a = " + "'a'," * 3000 + "'a'; git log $a"):
         refusal(text, ("sh", "ps"))
         slow.append(round(time.monotonic() - started, 1))
     expect("slow_lines", slow[::-1] if slow[-1] > 8 else [])   # each took under a second when this was written

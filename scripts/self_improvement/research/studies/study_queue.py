@@ -424,8 +424,8 @@ def forget_id(work: dict) -> None:
 
 def made_for(work: dict, kind: str) -> list:
     """A work's requests or queries that count for it now: those made for its ID or before it had one. Those made for an ID
-    that was given up since are only history."""
-    return [made for made in work[kind] if made.get("id", "") in ("", work["id"])]
+    that was given up since are only history, and so are those whose record does not say what they were made for."""
+    return [made for made in work[kind] if made.get("id") in ("", work["id"])]
 
 
 def disagreement(cited: dict, found: dict) -> list:
@@ -1402,7 +1402,8 @@ def run_self_test(work: Path) -> int:
                 and other_id[0] == 1 and "not the cited" in other_id[2] and state(folder, 5)["id"] == "")
 
     @check("rejected_search", "what was asked for an ID that was given up does not count for the right one: its search and its "
-                              "answers are needed again, while a search made before any ID still counts")
+                              "answers are needed again, while a search made before any ID still counts, unless the queue "
+                              "does not say what it was made for")
     def _():
         folder, store, _ = fresh("rejected-search")
         search, end = "https://www.bing.com/search?q=", ("--state", "no free copy", "--why", "nothing is free")
@@ -1427,8 +1428,21 @@ def run_self_test(work: Path) -> int:
         ask_for(2, search + "three", "--query", "three")
         cli(folder, "start", "--work", 2, "--id", "10.5555/hale", "--why", "the first edition")
         ask_for(2, copy)
+        # The same as the second, in a queue that does not say it.
+        cite("Stone, 2004, Reviews that teach, reprinted")
+        cli(folder, "start", "--work", 3)
+        ask_for(3, search + "four", "--query", "four")
+        file = folder / "queue.json"
+        data = json.loads(file.read_text(encoding="utf-8"))
+        for made in (*data["works"][2]["requests"], *data["works"][2]["queries"]):
+            del made["id"]
+        file.write_bytes(json.dumps(data).encode("utf-8"))
+        cli(folder, "start", "--work", 3, "--id", "10.5555/hale", "--why", "the reprint")
+        ask_for(3, copy)
+        unsaid = cli(folder, "close", "--work", 3, *end)
         item = state(folder)
-        return ("request " + copy in step and untried[0] == 1 and copy in untried[2] and again[0] == 0
+        return (unsaid[0] == 1 and "No search is recorded" in unsaid[2]
+                and "request " + copy in step and untried[0] == 1 and copy in untried[2] and again[0] == 0
                 and unsearched[0] == 1 and "No search is recorded" in unsearched[2] and "no query recorded yet" in second_step
                 and closed[0] == 0 and item["state"] == "no free copy" and len(item["requests"]) == 4
                 and [q["query"] for q in item["queries"]] == ["one", "two"]
