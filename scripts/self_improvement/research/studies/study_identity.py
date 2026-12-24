@@ -298,7 +298,7 @@ def check_copy(record: dict, data: bytes, source: str = "", version: Optional[st
 
 
 def sample_pdf(*lines: str) -> bytes:
-    """A small PDF whose one page shows the lines, for the self-tests that read a copy."""
+    """A small PDF whose one page shows the lines, for the tests that read a copy."""
     shown = " ".join("({0}) Tj T*".format(re.sub(r"([()\\\\])", r"\\\1", line)) for line in lines)
     stream = ("BT /F1 11 Tf 14 TL 40 760 Td " + shown + " ET").encode("latin-1", "replace")
     objects = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>",

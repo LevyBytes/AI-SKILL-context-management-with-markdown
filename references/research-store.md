@@ -54,7 +54,7 @@ Requests stay small whatever a platform allows, because these are free services:
 
 No bot check or empty page is saved as a document. A page, whether fetched, given with `--page` or added as an HTML file, stops the script when its title is a bot check's or when it is empty, with no readable text; save it from a browser once it shows the work. A study's copy, fetched or already in its folder, is also refused when it is too short to be the full text, as above.
 
-Save one work per run and read the folder the script prints to stderr. Between saves the script pauses on its own, a random 25 to 50 seconds that grows after a refusal and comes back, as [Research pacing](research-pacing.md) explains. The script's opening docstring explains each failure, and `--self-test --work <empty folder>` runs its offline checks.
+Save one work per run and read the folder the script prints to stderr. Between saves the script pauses on its own, a random 25 to 50 seconds that grows after a refusal and comes back, as [Research pacing](research-pacing.md) explains. The script's opening docstring explains each failure, and `scripts/tests/test_study_fetch.py` runs its offline checks.
 
 ## Search the store first
 

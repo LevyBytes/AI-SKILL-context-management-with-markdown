@@ -78,7 +78,7 @@ Its live part reads `runs.log` for each harness from the later of the hook file 
 
 Claude Code's workspace trust cannot be read from a file, and a Codex trust entry may hold a hook's old hash, so these runs are what confirm that each harness loads the hooks.
 
-`python context/scripts/context_hooks.py --self-test --work <empty folder>` runs two sessions side by side and thirty runs of one session at the same time. `python context/scripts/check_hooks.py --self-test --work <empty folder>` installs both hook files in a sample project, with the refusals and the repairs.
+The skill's `scripts/tests/test_context_hooks.py` runs two sessions side by side and thirty runs of one session at the same time. `test_check_hooks.py` installs both hook files in a sample project, with the refusals and the repairs.
 
 ## Related studies
 

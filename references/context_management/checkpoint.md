@@ -66,7 +66,7 @@ A file that holds a line the script did not write, such as a dated section added
 - **supersede**, when an entry is no longer exactly true. Do not add a second entry beside a stale one.
 - **resolve**, when a subgoal is done, a process has ended or a constraint is lifted.
 
-`python context/scripts/checkpoint.py --self-test --work <empty folder>` runs every call, the budget, the archive and the hand-edit check.
+The skill's `scripts/tests/test_checkpoint.py` runs every call, the budget, the archive and the hand-edit check.
 
 ## Related studies
 

@@ -21,7 +21,7 @@ Master setup writes `context.hook_clients` in the manifest. An explicit list can
 3. Read the plan, obtain approval, then run the same command with `--apply`. The script writes the planned files and then runs the validator. Add `--report <new file>` in the task folder to keep the output as evidence, as [Validation](validation.md#what-validation-does-not-show) describes.
 4. A missing brief or objective can leave a placeholder and cause exit 3 after apply. Resolve each with the owner and rerun the validator. Follow [client actions and completion](setup-readiness.md#client-actions) before reporting combined setup complete.
 
-The script needs no other tool. It never opens VS Code, starts a terminal or changes PATH. The one program it starts is `python -m venv`, hidden, when the manifest asks for a new venv; its self-test also starts PowerShell and `sh`, hidden, to check the commands it writes.
+The script needs no other tool. It never opens VS Code, starts a terminal or changes PATH. The one program it starts is `python -m venv`, hidden, when the manifest asks for a new venv; its test also starts PowerShell and `sh`, hidden, to check the commands it writes.
 
 ## A prefix on the project folder
 
@@ -77,9 +77,9 @@ A second run on an unchanged project plans no change and leaves every byte as it
 
 [Routers and starting rules](routers-and-rules.md) gives the sections setup writes into each router, the shell form of the router commands, the order of the starting rules in `UNIVERSAL.md`, and what a project's brief and first checkpoints hold.
 
-## Self-test
+## Tests
 
-`scripts/initialize-project.py --self-test --work <approved temp folder>` builds sample projects in that folder and checks:
+`scripts/tests/test_initialize_project.py` builds sample projects in [the temp folder](self-tests.md#the-temp-folder) and checks:
 
 - the dry run, creation from a manifest, keeping existing files, and a second run that changes nothing;
 - split-root projects and projects that span several repositories;

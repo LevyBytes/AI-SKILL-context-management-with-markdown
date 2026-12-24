@@ -66,15 +66,15 @@ The validator writes nothing but the `--report` file, and at the end it checks t
 
 Each result includes a reason. A project check can exit successfully with pending observations. With `--clients`, missing machine settings or required live evidence give exit 1. The combined check leaves terminal startup and a repeat plan for separate verification. A passing hook check also leaves task approval untested. See [completion](setup-readiness.md#completion).
 
-## Self-test
+## Tests
 
-The self-test builds sample projects that must pass: one root, separate context and source roots, generated routers and routers kept by hand, a `GEMINI.md` that imports `AGENTS.md`, routers that differ, a Claude root and a Codex root inside a workspace folder, a declared Developer PowerShell profile whose `Join-Path` and `Test-Path` calls must not count as PATH changes, a decision record with metadata blocks, and the seven main documents written by their scripts.
+`scripts/tests/test_validate_project_setup.py` builds sample projects that must pass: one root, separate context and source roots, generated routers and routers kept by hand, a `GEMINI.md` that imports `AGENTS.md`, routers that differ, a Claude root and a Codex root inside a workspace folder, a declared Developer PowerShell profile whose `Join-Path` and `Test-Path` calls must not count as PATH changes, a decision record with metadata blocks, and the seven main documents written by their scripts.
 
 It also builds samples that must fail: a terminal profile that drifted, a decision record with quotes, one with a rule that has no metadata or with old source lines, a missing `docs_folder`, a retired feature key, a missing `GOTCHA.md`, a hand edit that breaks `FEATURES.md`, a misnamed blocker document, a router without its `BLOCKERS.md` route, a hand edit that breaks `VULNERABILITIES.md`, a universal rule document with a project prefix, a retired `issue_records` key, an old schema, invalid JSON, wrong or missing roots, paths that resolve outside the context root, roots the manifest does not approve, a Claude or Codex root outside the workspace, broken router links, shared sections that differ, a missing harness section, an import that is missing, only in code, made twice or beside a copy of a shared section, a router both importing and repeating the shared sections, a main document that none of several separate routers links, a shared checkpoint, an unfilled template placeholder, harness settings that differ or overlap, missing or misdirected skill links, a skill link in `.codex/skills`, a skill link the workspace search does not exclude, a skill source that includes a skill it does not hold, a missing work root or one outside the context root, a missing session log copies folder, a workspace line ending that differs, a launcher with the wrong suffix or commands, a launcher that starts VS Code without `--preserve-env` or calls `code.cmd`, CRLF line endings, and PATH changes. Each sample made for one main document, router, settings file, skill link, terminal, work root, session log copies folder or decision record must fail with only its own code. The frontmatter sample uses generated Markdown routers and a JSON source file to show that the check applies only to Markdown.
 
-The samples go under an approved evidence or temp folder, never into real project data, proprietary archives or other installations.
+The samples go in [the temp folder](self-tests.md#the-temp-folder), never into real project data, proprietary archives or other installations.
 
-The self-test checks each expected failure code and a nonzero exit, and does not accept just any failure.
+The test checks each expected failure code and a nonzero exit, and does not accept just any failure.
 
 ## What validation does not show
 

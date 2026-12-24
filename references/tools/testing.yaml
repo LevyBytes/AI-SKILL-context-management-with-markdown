@@ -3,10 +3,9 @@
 tools:
   - name: self_tests
     path: scripts/testing/self_tests.py
-    purpose: "Run the self-tests of a codebase's scripts: all of them, or only those that new and modified files can affect."
+    purpose: "Run a codebase's tests: all of them, or only those that new and modified files can affect."
     commands:
-      run: "python scripts/testing/self_tests.py [--root <root>] [--changed] [--files <files>...] [--exclude <exclude>]"
-      self_test: "python scripts/testing/self_tests.py --self-test --work <work>"
+      run: "python scripts/testing/self_tests.py --root <root> [--changed] [--files <files>...] [--exclude <exclude>]"
     tags: [implementation]
     lint: none
     usage: references/self-tests.md
@@ -27,7 +26,6 @@ tools:
       exec: "python scripts/testing/wsbctl.py exec [--folder <folder>] [--id <id>] [--as {system|user}] [--cwd <cwd>] [--cores <cores>] [--timeout <timeout>] [--tail <tail>] <command>"
       result: "python scripts/testing/wsbctl.py result [--folder <folder>] [--id <id>] <run> [--tail <tail>]"
       share: "python scripts/testing/wsbctl.py share [--folder <folder>] [--id <id>] <host> <sandbox> [--write]"
-      self_test: "python scripts/testing/wsbctl.py --self-test --work <work>"
     tags: [implementation]
     lint: none
     usage: references/test-machines.md
@@ -44,7 +42,6 @@ tools:
       pull: "python scripts/testing/wslctl.py pull [--folder <folder>] <path> --to <to> [--exclude <exclude>]..."
       status: "python scripts/testing/wslctl.py status [--folder <folder>]"
       stop: "python scripts/testing/wslctl.py stop [--folder <folder>]"
-      self_test: "python scripts/testing/wslctl.py --self-test --work <work>"
     tags: [implementation]
     lint: none
     usage: references/test-machines.md

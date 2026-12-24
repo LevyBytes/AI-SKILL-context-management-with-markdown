@@ -55,6 +55,6 @@ A workspace file with comments is refused, because writing it again would drop t
 
 The scripts neither read nor change a setup manifest. When the project keeps one, put the same value in it, such as `workspace.terminal` or `workspace.python_venv`, so the validator checks what the project now has. The scripts share the full setup's planning code, so both write the same values.
 
-## Self-test
+## Tests
 
-Each script has `--self-test --work <folder>`. It checks that a dry run writes nothing, that `--apply` writes only that task's files, that a second run changes nothing, and that conflicts are refused with nothing written.
+Each script has its test in `scripts/tests/`, such as `test_set_terminal.py`. It checks that a dry run writes nothing, that `--apply` writes only that task's files, that a second run changes nothing, and that conflicts are refused with nothing written.

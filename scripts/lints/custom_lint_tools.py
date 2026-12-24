@@ -10,7 +10,6 @@ import argparse
 import importlib.util
 import os
 import sys
-import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -39,55 +38,8 @@ def lint(root: Path, scripts: Path | list[Path], map_path: Path, out=print) -> i
     return 1 if problems else 0
 
 
-def run_self_test(work: Path) -> int:
-    work = Path(os.path.abspath(work))
-    work.mkdir(parents=True, exist_ok=True)
-    base = Path(tempfile.mkdtemp(prefix="tool-lint-fixtures-", dir=work))
-    results: list[tuple[str, bool, str]] = []
-    quiet = lambda _line: None
-
-    def expect(code: str, condition: bool, detail: str) -> None:
-        results.append((code, condition, detail))
-
-    root = base / "skill"
-    scripts = tool_map.write_fixture(root, skill=True)
-    map_path = root / "references" / "tools.yaml"
-    expect("lint_missing_map", lint(root, scripts, map_path, quiet) == 1, "a missing map fails")
-    text, _ = tool_map.build(tool_map.folder_items(root, scripts), True)
-    map_path.write_bytes(text.encode("utf-8"))
-    expect("lint_clean", lint(root, scripts, map_path, quiet) == 0, "a map written from the tools passes")
-    (root / "references" / "fixture.md").unlink()
-    lines: list[str] = []
-    expect("lint_usage_missing", lint(root, scripts, map_path, lines.append) == 1 and any("usage reference is missing" in line for line in lines), "in a skill, a usage reference that does not exist fails")
-    project = base / "project"
-    project_scripts = tool_map.write_fixture(project, skill=False)
-    project_map = project / "context" / "TOOLS.yaml"
-    project_map.parent.mkdir(parents=True)
-    project_text, _ = tool_map.build(tool_map.folder_items(project, project_scripts), False)
-    project_map.write_bytes(project_text.encode("utf-8"))
-    (project / "references" / "fixture.md").unlink()
-    expect("lint_project_usage", lint(project, project_scripts, project_map, quiet) == 0, "in a project, a usage reference that names a skill's page is not checked, since the project does not hold it")
-    copies = project / "context" / "scripts"
-    copies.mkdir(parents=True)
-    (copies / "copied_tool.py").write_bytes(tool_map.FIXTURE_TOOL.encode("utf-8"))
-    missing_copies = lint(project, [project_scripts, copies], project_map, quiet)
-    maps, _ = tool_map.build_folders(project, [project_scripts, copies], project_map, False)
-    for path, text in maps.items():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(text.encode("utf-8"))
-    expect("lint_project_two_folders", missing_copies == 1 and lint(project, [project_scripts, copies], project_map, quiet) == 0,
-           f"a project map that leaves out the copies' folder fails, and one written for both folders passes (first exit {missing_copies})")
-    for code, condition, detail in results:
-        print(f"{'PASSED' if condition else 'FAILED':8} {code}: {detail}")
-    failed = sum(1 for _, condition, _ in results if not condition)
-    print(f"SUMMARY passed={len(results) - failed} failed={failed} skipped=0 not-run=0")
-    return 1 if failed else 0
-
-
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--self-test", action="store_true", help="run the self-test on sample scripts")
-    parser.add_argument("--work", type=Path, help="an approved folder for the self-test's sample files")
     parser.add_argument("--root", type=Path, help="the skill or project root")
     parser.add_argument("--scripts", type=Path, action="append", help="the tool folder, relative to --root (default in a "
                         "skill: scripts); repeat it for each folder the map covers")
@@ -97,11 +49,6 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.self_test:
-        if args.work is None:
-            print("REFUSED  --self-test needs --work")
-            return 2
-        return run_self_test(args.work)
     if args.root is None or not args.root.is_dir():
         print("REFUSED  --root must name the skill or project root")
         return 2

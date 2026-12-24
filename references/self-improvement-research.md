@@ -64,6 +64,6 @@ Show the same numbers in chat, so the owner can approve items by number, and rec
 
 Keep what a source claims apart from what was checked locally.
 
-## Self-test
+## Tests
 
-`--self-test --work <empty folder>` runs its checks offline under the given folder and removes its samples afterwards. They cover URL forms; the folder names a title gives, and the titles, channels and names already taken that call for `--name` or `--channel-name`; finding a video by the ID in a folder's files, refusing a video in two folders and reusing an empty folder; `--name` renaming a stored video; refusing files and links in the folder path; putting the files in place together and restoring them on failure; and the required `--out-dir`. On a system that cannot create a junction or symbolic link without extra rights, the link check is reported as skipped.
+`scripts/tests/test_yt_transcript.py` runs its checks offline and removes its samples afterwards. They cover URL forms; the folder names a title gives, and the titles, channels and names already taken that call for `--name` or `--channel-name`; finding a video by the ID in a folder's files, refusing a video in two folders and reusing an empty folder; `--name` renaming a stored video; refusing files and links in the folder path; putting the files in place together and restoring them on failure; and the required `--out-dir`. On a system that cannot create a junction or symbolic link without extra rights, the link check is reported as skipped.

@@ -6,7 +6,6 @@ Usage:
   python check_hooks.py --project-root <root> --print-expected claude|codex   the exact hook file to install
   python check_hooks.py --project-root <root> --install claude|codex [--replace] [--apply]   write that hook file
   python check_hooks.py ... --install claude|codex --allow-git-changes   the same, with the Git blocks turned off
-  python check_hooks.py --self-test --work <folder>
 
 The expected hooks run context/scripts/context_hooks.py by absolute paths, with the interpreter that runs this check, so
 run it with the project's Python. Claude Code's go in .claude/settings.local.json and Codex's in .codex/hooks.json.
@@ -39,10 +38,8 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
-import tempfile
 import tomllib
 from datetime import datetime
 from pathlib import Path
@@ -663,224 +660,6 @@ def install(harness: str, root: Path, replace: bool, apply: bool, out=print, *, 
     return 0
 
 
-def run_self_test(work: Path) -> int:
-    """Install both hook files in a sample project under work and check each plan, the bytes written and the refusals."""
-    work = Path(os.path.abspath(work))
-    work.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix="check-hooks-", dir=work))
-    results = []
-
-    def expect(name, ok, detail):
-        results.append((name, bool(ok), detail))
-
-    def quiet(_line):
-        pass
-
-    try:
-        sessions = [("one", "codex-tui 1", 3, "1"), ("two", "codex_vscode 2", 1, "2")]
-        runs = [{"session": "one", "event": event} for event in EVERY_TURN]
-        runs.append({"session": "two", "event": "SessionStart", "result": "error"})
-        latest = selected_sessions(sessions, CLIENT_NAMES)
-        states = list(client_evidence(latest, CLIENT_NAMES, runs))
-        expect("separate_clients", [r[0] for r in states] == ["PASS", "WARN"] and "Stop" in states[1][2], str(states))
-        expect("missing_client", list(client_evidence({}, ["codex-cli"], runs))[0][0] == "WARN", "no live evidence")
-        latest = selected_sessions(sessions + [("three", "codex-tui 1", 0, "3")], ["codex-cli"])
-        expect("newest_session", list(client_evidence(latest, ["codex-cli"], runs))[0][0] == "WARN",
-               "old activity cannot mask a silent session")
-        latest = selected_sessions(sessions + [("exec", "codex_exec 0.177.4", 3, "3")], CLIENT_NAMES)
-        expect("cli_exec", latest == {"codex-cli": "exec", "codex-vscode": "two"}, str(latest))
-        expect("claude_only", not list(selected_rows(states, ["claude"])), "no Codex requirement")
-        only = check(temporary / "project with spaces", ("claude",))
-        expect("claude_without_codex", not any("codex" in name or name.endswith(" path") for _, name, _, _ in only),
-               "no Codex configuration or command path restrictions for Claude alone")
-        root = temporary / "project"
-        (root / "context" / "scripts").mkdir(parents=True)
-        claude_file, codex_file = root / HOOK_FILES["claude"], root / HOOK_FILES["codex"]
-        wanted = {harness: expected(harness, root) for harness in HOOK_FILES}
-        written = {harness: file_bytes(value) for harness, value in wanted.items()}
-
-        def parts(harness):
-            start = wanted[harness]["hooks"]["SessionStart"][0]["hooks"]
-            texts = [" ".join(h.get("args", [])) if "args" in h else h["command"] for h in start]
-            return [text.rsplit("--part ", 1)[1] for text in texts if "--part " in text]
-        order = ["state", "state2", "checkpoint", "rules", "rules2"]
-        expect("expected_session_start_parts", parts("claude") == order and parts("codex") == order,
-               f"both harnesses send the parts {order} at session start (claude {parts('claude')}, codex "
-               f"{parts('codex')})")
-        expect("expected_claude_matcher_every_tool", wanted["claude"]["hooks"]["PreToolUse"][0]["matcher"] == "*",
-               "Claude Code's PreToolUse hook sees every tool, so the held call and the reminder count cover MCP tools")
-
-        status = install("claude", root, False, False, quiet)
-        expect("install_dry_run", status == 0 and not claude_file.exists(), "without --apply nothing is written")
-        statuses = [install(harness, root, False, True, quiet) for harness in HOOK_FILES]
-        expect("install_create",
-               statuses == [0, 0] and claude_file.read_bytes() == written["claude"]
-               and codex_file.read_bytes() == written["codex"] and load_json(claude_file)[1] is None
-               and not differences(load_json(codex_file)[0], wanted["codex"], "hooks.json"),
-               "both files are written as --print-expected prints them, and the check reads them back")
-        before = {path: path.read_bytes() for path in (claude_file, codex_file)}
-        plans = [install_plan(harness, root, False)[0] for harness in HOOK_FILES]
-        again = [install(harness, root, False, True, quiet) for harness in HOOK_FILES]
-        expect("install_keep", plans == ["KEEP", "KEEP"] and again == [0, 0]
-               and all(path.read_bytes() == data for path, data in before.items()),
-               f"a second run keeps both files byte for byte (plans {plans})")
-
-        other = {"permissions": {"allow": ["Read"]}, "env": {"EXAMPLE": "1"}}
-        claude_file.write_bytes(file_bytes(other))
-        status = install("claude", root, False, True, quiet)
-        expect("install_merge", status == 0 and json.loads(claude_file.read_text(encoding="utf-8"))
-               == {**other, "hooks": wanted["claude"]["hooks"]},
-               "hooks are added to an existing Claude settings file, and its other settings stay")
-
-        changed = {**other, "hooks": {"Stop": []}}
-        claude_file.write_bytes(file_bytes(changed))
-        refused = install("claude", root, False, True, quiet), claude_file.read_bytes() == file_bytes(changed)
-        replaced = install("claude", root, True, True, quiet)
-        expect("install_replace", refused == (1, True) and replaced == 0
-               and json.loads(claude_file.read_text(encoding="utf-8")) == {**other, "hooks": wanted["claude"]["hooks"]},
-               f"different hooks are refused and left alone, then --replace replaces only the hooks object "
-               f"(refused {refused}, replaced {replaced})")
-
-        # What Windows PowerShell 5.1 writes for `--print-expected claude > file`: UTF-16 with a byte order mark and
-        # CRLF, or UTF-8 with one when a profile sets Out-File's encoding.
-        text = json.dumps(wanted["claude"], indent=2).replace("\n", "\r\n") + "\r\n"
-        for name, raw in (("utf16", b"\xff\xfe" + text.encode("utf-16-le")), ("utf8_bom", b"\xef\xbb\xbf" + text.encode("utf-8"))):
-            claude_file.write_bytes(raw)
-            broken = load_json(claude_file)[1] is not None
-            plan = install_plan("claude", root, False)[0]
-            status = install("claude", root, False, True, quiet)
-            expect(f"install_repair_{name}", broken and plan == "REPAIR" and status == 0
-                   and claude_file.read_bytes() == written["claude"],
-                   f"a file the check cannot read ({name}) is rewritten clean (plan {plan}, exit {status})")
-
-        claude_file.write_bytes(b"{not json")
-        status = install("claude", root, True, True, quiet)
-        expect("install_claude_unreadable", status == 1 and claude_file.read_bytes() == b"{not json",
-               "a Claude settings file that is not valid JSON is refused, even with --replace, and left alone")
-
-        codex_file.write_bytes(file_bytes({"hooks": {}}))
-        refused = install("codex", root, False, True, quiet)
-        replaced = install("codex", root, True, True, quiet)
-        expect("install_codex_replace", refused == 1 and replaced == 0 and codex_file.read_bytes() == written["codex"],
-               f"a different Codex file is refused, then replaced with --replace (exits {refused} and {replaced})")
-        # The Git blocks: on in the expected files, reported missing without the guard, and off only by the flag.
-        claude_file.write_bytes(file_bytes(other))   # the file that is not valid JSON, above, is always refused
-        install("claude", root, True, True, quiet)
-        rows = lambda: {name: (status, detail) for status, name, detail, _ in check(root)}
-        missing = rows()
-        scripts = root / "context" / "scripts"
-        for name in GIT_PARTS:
-            shutil.copyfile(Path(__file__).resolve().with_name(name), scripts / name)
-        on = rows()
-        refused = [install(harness, root, False, True, quiet, git_changes=True) for harness in HOOK_FILES]
-        turned = [install(harness, root, True, True, quiet, git_changes=True) for harness in HOOK_FILES]
-        off = rows()
-        texts = [path.read_text(encoding="utf-8") for path in (claude_file, codex_file)]
-        back = [install(harness, root, True, True, quiet) for harness in HOOK_FILES]
-        names = [f"{harness} git blocks" for harness in HOOK_FILES]
-        expect("git_blocks", all(missing[n][0] == "FAIL" and on[n] == ("PASS", "on: Git and gh commands that change "
-               "something are refused") and off[n][1].startswith("OFF") for n in names) and refused == [1, 1]
-               and turned == back == [0, 0] and texts[0].count(GIT_FLAG) == 1 and texts[1].count(GIT_FLAG) == 2
-               and off["claude hooks match"][0] == off["codex hooks match"][0] == "PASS"
-               and codex_file.read_bytes() == written["codex"],
-               f"the check says whether Git changes are refused, and only --allow-git-changes turns that off ({missing[names[0]]}, "
-               f"{off[names[1]]}, refused {refused})")
-        # What a hook file does is read from its PreToolUse handlers' own words, not from text anywhere in the file.
-        states = {}
-        for harness in HOOK_FILES:
-            for name, flag in (("on", False), ("off", True)):
-                for case, base in (("", root), (" in a folder named like the flag", temporary / f"a {GIT_FLAG} b")):
-                    states[harness, name + case] = git_hook(harness, expected(harness, base, None, flag))
-            hooks = wanted[harness]["hooks"]
-            states[harness, "none: Stop only"] = git_hook(harness, {"hooks": {"Stop": hooks["PreToolUse"]}})
-            states[harness, "none: edits only"] = git_hook(harness, {"hooks": {"PreToolUse": hooks["PostToolUse"]}})
-            states[harness, "none: broken"] = git_hook(harness, {"hooks": {"PreToolUse": [{"matcher": "(", "hooks": 1}, 2]}})
-        states["claude", "none: one shell tool"] = git_hook("claude", {"hooks": {"PreToolUse": [
-            {**wanted["claude"]["hooks"]["PreToolUse"][0], "matcher": "Bash"}]}})
-        for harness in HOOK_FILES:
-            for option in ("--harness", "--project-root"):   # context_hooks.py stops without either one
-                hooks = json.dumps(wanted[harness]["hooks"]["PreToolUse"])
-                states[harness, f"none: no {option}"] = git_hook(harness, {"hooks": {"PreToolUse": json.loads(
-                    hooks.replace(option, "--part"))}})
-            other = json.dumps(wanted[harness]).replace(f"--harness {harness}", "--harness x").replace(
-                f'"--harness", "{harness}"', '"--harness", "x"')
-            states[harness, "none: another harness"] = git_hook(harness, json.loads(other))
-        states["claude", "none: disabled"] = git_hook("claude", {**wanted["claude"], "disableAllHooks": True})
-        wrong = {key: state for key, state in states.items() if state != re.split(r"\W", key[1])[0]}
-        # Codex runs its command as plain text, so a project folder with a space is refused before this check.
-        expect("git_hook_states", set(wrong) <= {("codex", "on in a folder named like the flag")}, f"wrong: {wrong}")
-        guard, kept = scripts / "git_guard.py", (scripts / "git_guard.py").read_bytes()
-        problems = []
-        for raw in (b"", b"def refusal(:", None):
-            guard.unlink() if raw is None else guard.write_bytes(raw)
-            problems.append(git_scripts_problem(scripts))
-            install("claude", root, True, True, quiet, git_changes=raw is None)   # also with the blocks off
-            problems.append(rows()["claude git blocks"][0])
-        guard.write_bytes(kept)
-        install("claude", root, True, True, quiet)
-        expect("git_scripts", all(problems) and problems[1::2] == ["FAIL"] * 3 and git_scripts_problem(scripts) is None,
-               f"an empty, broken or missing git_guard.py fails, with the blocks on or off ({problems[::2]})")
-        expect("install_no_leftovers", not list(root.rglob("*.writing")), "no partly written file is left behind")
-        # A failed step is warned about whether the call ran or a guard denied it.
-        (root / "work" / "hooks").mkdir(parents=True, exist_ok=True)
-        # Stamped after the install, as check() compares it with the hook file's own time, which is finer than a
-        # millisecond: a run in the install's millisecond would otherwise count as before it.
-        after = datetime.fromtimestamp(claude_file.stat().st_mtime + 1).astimezone().isoformat(timespec="milliseconds")
-        (root / "work" / "hooks" / "runs.log").write_text("".join(json.dumps(
-            {"at": after, "harness": "claude", "event": "PreToolUse", "result": result}) + "\n" for result in (
-            "sent, let through after delivery: OSError", "deny, step failed: gate: ZeroDivisionError")), encoding="utf-8")
-        steps = [r for r in check(root) if r[1] == "claude hook steps failed"]
-        expect("failed_steps_counted_for_denied_calls", steps and steps[0][2].startswith("2 since install; last: gate: "
-               "ZeroDivisionError"), f"a failed step is counted whether the call ran or was denied ({steps})")
-
-        from unittest.mock import patch
-        after = datetime.fromtimestamp(codex_file.stat().st_mtime + 1).astimezone().isoformat()
-        (root / "work" / "hooks" / "runs.log").write_text("".join(
-            json.dumps(dict(r, harness="codex", at=after)) + "\n" for r in runs), encoding="utf-8")
-        with patch.dict(check.__globals__, codex_clients=lambda *_: sessions):
-            cli = check(root, ["codex-cli"])
-            both = check(root, list(CLIENT_NAMES))
-        expect("scoped_errors", not any(r[1] == "codex hook errors" for r in cli)
-               and any(r[1] == "codex hook errors" for r in both)
-               and any(r[:2] == ("WARN", "codex-vscode session") for r in both),
-               "an incomplete or failing extension does not veto a complete CLI session")
-
-        config = temporary / "pyvenv.cfg"
-        config.touch()
-        reset = max(claude_file.stat().st_mtime, codex_file.stat().st_mtime) + 5
-        os.utime(config, (reset, reset))
-        def write_turns(stamp):
-            (root / "work" / "hooks" / "runs.log").write_text("".join(json.dumps(
-                {"at": datetime.fromtimestamp(stamp).astimezone().isoformat(), "harness": harness, "event": event,
-                 "session": "one", "result": "ok"}) + "\n" for harness in HOOK_FILES for event in EVERY_TURN),
-                encoding="utf-8")
-        with patch.object(sys, "prefix", str(temporary)), patch.dict(check.__globals__, codex_clients=lambda *_: sessions):
-            for offset, passed in ((-1, False), (1, True)):
-                write_turns(reset + offset)
-                observed = {row[1]: row[0] for row in check(root, ["claude", "codex-cli"])}
-                for key in ("claude hooks fired", "codex-cli session"):
-                    expect(f"venv_window_{offset}_{key}", key in observed and (observed[key] == "PASS") == passed,
-                           "only events after venv recreation can certify readiness")
-
-        report_path = temporary / "report.txt"
-        with contextlib.redirect_stdout(io.StringIO()):
-            first = run_with_report(report_path, lambda: (print("PASS  sample  one"), 1)[1])
-            again = run_with_report(report_path, lambda: 0)
-        saved = report_path.read_bytes()
-        expect("report_file", first == 1 and again == 2 and saved.startswith(b"command: ")
-               and b"\nexit: 1\n\nPASS  sample  one\n" in saved and b"\r" not in saved,
-               f"--report saves the output after the command line, interpreter and exit status, with LF, and refuses an "
-               f"existing file (exit {first}, then {again})")
-    finally:
-        if os.path.commonpath((os.path.normcase(work), os.path.normcase(temporary))) == os.path.normcase(work):
-            shutil.rmtree(temporary)
-    for name, ok, detail in results:
-        print(f"{'PASSED' if ok else 'FAILED':<8} {name}: {detail}")
-    failed = sum(not ok for _, ok, _ in results)
-    print(f"SUMMARY passed={len(results) - failed} failed={failed} skipped=0 not-run=0")
-    return 1 if failed else 0
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--clients", nargs="+", choices=["claude", *CLIENT_NAMES],
@@ -896,8 +675,6 @@ def main() -> int:
                         "file that lets agents run Git and gh commands that change something")
     parser.add_argument("--report", type=Path, help="also save the output to this new file, headed by the command "
                         "line, the interpreter and the exit status")
-    parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--work", type=Path, help="approved folder for --self-test fixtures")
     args = parser.parse_args()
     if args.report is not None and args.print_expected:
         parser.error("--report does not combine with --print-expected, whose output is the hook file itself")
@@ -929,10 +706,6 @@ def run_with_report(report_file, body) -> int:
 
 
 def run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    if args.self_test:
-        if args.work is None:
-            parser.error("--self-test needs --work, an approved folder for its sample files")
-        return run_self_test(args.work)
     if args.project_root is None:
         parser.error("--project-root is required")
     root = args.project_root.resolve()

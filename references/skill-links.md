@@ -25,7 +25,7 @@ python scripts/install/link_skills.py --skill <name> --apply
 python scripts/install/link_skills.py --project-root <project folder> --skill <name> --apply
 python scripts/install/link_skills.py --project-root <project folder> --harness codex --exclude <name>
 python scripts/install/link_skills.py --skills-root <central folder> --into <skills folder> --apply
-python scripts/install/link_skills.py --self-test --work <fixture folder>
+python scripts/tests/test_link_skills.py
 ```
 
 - Without `--skills-root` it takes the central folder from `DEVSKILLS`, and refuses when that is not set. Without `--skill` it links every skill there; `--exclude` leaves one out and can be repeated.

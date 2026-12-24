@@ -70,7 +70,7 @@ No document reaches 100 lines or passes 48,000 characters, frontmatter and route
 
 [Hand edits and the lint](features-hand-edits.md) gives the rules for editing a feature document directly, the hashes and counts that record a hand edit, the frontmatter fields, and `custom_lint_features.py`, which checks them.
 
-Each script has `--self-test --work <approved folder>`, which builds its samples in a temporary folder there.
+The skill tests them with `scripts/tests/test_features.py` and `test_custom_lint_features.py`.
 
 ## Related studies
 

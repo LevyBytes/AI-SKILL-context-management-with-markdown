@@ -39,7 +39,7 @@ Only `suspect_ordinal_or_hash_name` and `unrendered_component_or_literal` can be
 
 The checkers in `scripts/reference_lints/drafting/` are copied byte for byte from the skill-drafting skill. `SOURCES.json` records each copy's SHA-256 and the skill-drafting file it came from, and also the skill-drafting files that these pages and `references_core.py` were adapted from. `references_core.py --drift` reports a copy that changed here; adding `--skill-drafting <skill-drafting root>` also reports each upstream file whose SHA-256 changed. Copy a changed checker again and record its new SHA-256; review an adapted page against its changed source before recording the new value.
 
-`references_core.py --self-test --work <folder>` runs offline samples for every lint, the waivers, outside links, the command line, refused links and the drift check.
+`scripts/tests/test_references_core.py` runs offline samples for every lint, the waivers, outside links, the command line, refused links and the drift check.
 
 ## What they cannot prove
 

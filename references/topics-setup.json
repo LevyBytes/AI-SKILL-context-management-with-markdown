@@ -60,7 +60,7 @@
       "topic": "Validation",
       "file": "references/validation.md",
       "summary": "Open when preparing the setup manifest, running the validator's checks, reading its results or building its sample projects.",
-      "keywords": ["setup manifest", "strict JSON", "tomllib", "broken sample projects", "validation status", "--self-test", "project_name_prefix"]
+      "keywords": ["setup manifest", "strict JSON", "tomllib", "broken sample projects", "validation status", "project_name_prefix"]
     },
     {
       "topic": "Test machines",

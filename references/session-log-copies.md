@@ -22,7 +22,7 @@ The decision record and the checkpoints cite session log lines, and Claude Code 
 
 - `--project-root <context root> --dest <copies folder>` finds the active session. In Claude Code, `CLAUDE_CODE_SESSION_ID` names it; otherwise it is the newest Codex rollout whose working folder is in the project and that does not belong to a subagent. The copies folder must be inside the project root.
 - `--log <log>` copies a named log instead, `--hours` changes the wait from 4 hours, and `--claude-root` and `--codex-root` replace the default log folders, which follow `CLAUDE_CONFIG_DIR` and `CODEX_HOME`.
-- It exits with status 1 when it reports a problem. `--self-test --work <folder>` runs its checks on sample logs.
+- It exits with status 1 when it reports a problem. `scripts/tests/test_session_log_copy.py` runs its checks on sample logs.
 
 `scripts/owner-decisions.py check --copies <copies folder>` reads a cited log from its copies when the log is no longer on disk or its cited line no longer holds the message. It tries the copy of the same name, then each copy started after a format change, and accepts whichever holds the message.
 

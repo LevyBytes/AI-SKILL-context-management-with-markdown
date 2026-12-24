@@ -81,7 +81,7 @@ Put the pending items and questions that matter most first: a list keeps its fir
 
 [Several sessions](several-sessions.md#the-task-list) explains how calls from both harnesses that arrive at the same moment are kept apart, when a session counts as active, and how the owner hands a task to another session.
 
-`python context/scripts/tasks.py --self-test --work <empty folder>` runs every call, twenty-four adds at the same time and a migration. `check_hooks.py` checks the task list the same way the `check` call does.
+The skill's `scripts/tests/test_tasks.py` runs every call, twenty-four adds at the same time and a migration. `check_hooks.py` checks the task list the same way the `check` call does.
 
 ## Related studies
 

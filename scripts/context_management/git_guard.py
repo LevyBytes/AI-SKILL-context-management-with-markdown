@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
 """Tell whether a shell command runs a Git or gh command that could change something.
 
-Usage:
-  python git_guard.py --self-test --work <folder>
-
 context_hooks.py calls refusal() before every shell command of an agent. A git command passes only when tasks.py's
 read-only list holds its subcommand, and a gh command only when it does nothing but show something; everything else is
 refused, so a command nobody thought of is refused too.
@@ -13,19 +10,16 @@ variables set first, wrappers such as xargs and sudo, and text handed to another
 behind a wrapper. A program or an option in a variable, such as $g, ${g}t or $options, is followed when the line sets the
 variable, by an assignment or a loop, and becomes the arguments that the shell makes of it: Bash splits $o at its spaces
 and keeps "$o" whole, and PowerShell hands on a string whole and a list item by item. Every value that the line gives a
-variable is checked. A program that a substitution works out, such as $(command -v git), is refused. A variable that makes
+variable is checked, after what Bash does to it, as in ${o,,} or ${o%/*}. A program that a substitution works out, such as $(command -v git), is refused. A variable that makes
 Git or gh run another program, such as GIT_PAGER, is refused when Git or gh gets it. Text that only mentions git, in
 quotes, a comment or another program's argument, is not a command and passes. What a script, an alias or inline code does
 when it runs is not on the command line, so this cannot see it; the project's written rule covers it.
 
 It reads text only: it starts no process, writes nothing and runs no Git.
 """
-import argparse
 import itertools
-import random
 import re
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -59,12 +53,18 @@ TEXT_PROGRAMS = {"grep", "egrep", "fgrep", "rg", "ls", "echo", "printf", "cat", 
 # words, BARE and QUOTED before a variable outside and inside double quotes, and BREAK where one word becomes two arguments. A
 # list is its items with BREAK before each, or BREAK alone.
 JOIN, BARE, QUOTED, BREAK = "\1", "\2", "\3", "\4"
-MARKS = re.compile("[\1-\4]")
+CHANGED = "\5"   # in a variable's index, before what Bash does to its value, as in ${o,,}, or before ? and the names in one not followed
+MARKS = re.compile("[\1-\5]")
 # A variable on the line, as $a, ${a}, Bash's ${a[0]} and ${a:-b} or PowerShell's @a, and the same in Reader's words, where it has a
 # mark, its name in braces and a Bash list's index.
 NAMED = {"sh": re.compile(r"\$(?:(?P<a>[A-Za-z_]\w*|\d)|\{(?P<b>\w+(?:\[[^\]$`(]*\])?)\}|"
                           r"\{(?P<c>\w+):?[-=+](?P<other>[^{}$`()'\"\\]*)\})"),
          "ps": re.compile(r"\$(?:(?P<a>(?:\w+:)?\w+)|\{(?P<b>(?:\w+:)?\w+)\})|@(?P<c>\w+)")}
+# What Bash's ${name...} can do to a value here: change its case, cut a pattern from an end, replace one, or take a part of it.
+PLAIN = r"[^\[\]$`'\"\\{}()?*%s]*"   # in a pattern, which is followed as plain text with one star at most
+CHANGE = re.compile(r",,?|\^\^?|(?:##?|%%?)" + PLAIN % "" + r"\*?" + PLAIN % "" + r"|//?(?=[^/#%])" + PLAIN % "/" + r"\*?" + PLAIN % "/"
+                    + r"(?:/" + PLAIN % "" + r")?|:\s*-?\d{1,9}(?::\d{1,9})?")
+MAX_CHANGED = 2000   # the characters of a value that is changed
 VARIABLE = re.compile(rf"([{BARE}{QUOTED}])[$@]\{{(?:\w+:)?(\w+)(\[[^\]]*\])?\}}")
 ASSIGNMENT = re.compile(r"[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=")
 DECLARES = {"export", "declare", "typeset", "local", "readonly", "set"}
@@ -76,7 +76,7 @@ PS_ITEM = r"""(?:'(?:[^']|'')*'|"(?:[^"`]|`.|"")*"|\$(?:\{[^}]*\}|(?:\w+:)?\w+)|
 PS_ITEMS = re.compile(rf"[\s,]*(?:{PS_ITEM}(?=[\s,]|$)[\s,]*)*", re.S)
 ANSI = re.compile(r"((?:[^'\\]|\\.)*)'?", re.S)   # the text of Bash's $'a\tb'
 BRACES = re.compile(r"([^\s{}()'\"`$\\;|&<>]*,[^\s{}()'\"`$\\;|&<>]*)\}")   # Bash's {a,b}, after its first bracket
-GLUED = re.compile(r"\w\$|\$\w+\$|\$\{[\w:]+\}[\w$]")   # a variable that is a part of a word, as in ${g}t
+GLUED = re.compile(r"\w\$|\$\w+\$|\$\{[\w:]+\}[\w$]|\$\{[^}]*[^\w:}]")   # a variable that is a part of a word or changed, as in ${g}t
 UNSET = re.compile(r"\$(?:\{[^}]*\}|(?:\w+:)?\w+|[@*])")   # a program that is a variable the line does not set
 COMPUTED = re.compile(r"\$\(.*\)(?:\.\w+)*", re.S)   # how Reader keeps a substitution, its spaces turned into NUL
 # A program word whose value the line does not show, but which names git: $(command -v git), unlike $(git rev-parse HEAD),
@@ -85,7 +85,7 @@ COMPUTED_GIT = re.compile(r"\$\((?!(?:[^\0]*[/\\])?(?:git|gh)(?:\.exe)?\b).*(?<!
                           re.S | re.I)
 GIT_NAME = re.compile(r"\$\{?(?:env:)?(?:git|gh)(?:_?(?:bin|cmd|exe|path))?\}?", re.I)
 UNREADABLE = "the program it runs is worked out when the line runs, and it can be git or gh"
-UNFOLLOWED = "its variables have too many values to be followed"
+UNFOLLOWED = "its variables have too many values, or are changed in a way that cannot be followed"
 # The variables that name a program for Git or gh to run, or settings and protocols that can.
 RUNS_PROGRAM = re.compile(r"GIT_(?:PAGER|EDITOR|SEQUENCE_EDITOR|EXTERNAL_DIFF|SSH|SSH_COMMAND|ASKPASS|PROXY_COMMAND|EXEC_PATH|"
                           r"ALLOW_PROTOCOL|CONFIG\w*)|GH_(?:PAGER|EDITOR|BROWSER|PATH)|PAGER", re.I)
@@ -101,6 +101,7 @@ MAX_DEPTH = 5
 MAX_FORMS = 5000   # the steps that text with variables is followed for; long text takes more than one at a time
 MAX_STEPS = 50000   # the same for all the text of one command line
 _steps = [0]   # taken for the line that refusal is judging
+_unread = [False]   # whether forms met a change that it does not follow
 
 
 class Reader:
@@ -114,6 +115,8 @@ class Reader:
         """The variable that starts at the character just read, marked and with its name in braces, so that what follows it
         stays apart; that character when none starts there or when PowerShell hands it on as it is written."""
         part = NAMED["ps" if self.ps else "sh"].match(self.text, self.at - 1)
+        if not part and mark and not self.ps and self.text[self.at:self.at + 1] == "{":
+            return self.changed(mark)
         if not part or not mark:
             return self.text[self.at - 1]
         self.at = part.end()
@@ -121,6 +124,42 @@ class Reader:
         if part["c"] and not self.ps:   # ${a:-b} is b or what the line does not show, as if the line set both
             self.found += [([f"{name}={part['other']}"], ""), ([f"{name}=${{{name}}}"], "")]
         return f"{mark}{part[0][0]}{{{name}}}"
+
+    def changed(self, mark):
+        """Bash's ${...} that is more than a name, from its bracket on: ${o,,}, ${#a[@]} or ${a:-"$b"}."""
+        start, depth, quote = self.at + 1, 0, ""
+        while self.at < len(self.text):
+            c = self.text[self.at]
+            self.at += 2 if c == "\\" else 1
+            if c in "'\"" and quote in ("", c):
+                quote = "" if quote else c
+            elif not quote:
+                depth += (c == "{") - (c == "}")
+                if not depth:
+                    break
+        body = self.text[start:self.at - 1]
+        sign, name, index, rest = re.match(r"([!#]?)(\w*)(\[[^\]$`(]*\])?(.*)", body, re.S).groups()
+        if sign == "#" and name and not rest:
+            return "0"   # a length
+        if name and not sign and (other := re.match(r":?([-=+])(.*)", rest, re.S)):   # a variable of its own, with either value
+            whole = mark == BARE and re.fullmatch(r"\"[^\"]*\"|'[^']*'", other[2])   # a quoted value is not split, as an item of a list
+            both, item = f"{name}_or_{self.at}", BREAK if whole or index in ("[@]", "[*]") else ""
+            text = other[2] if re.search(r"['\"\\]", other[2]) else f'"{other[2]}"'
+            reader = Reader(f"{both}={text}", "sh")
+            reader.read()
+            if reader.at == len(reader.text) and reader.found and len(reader.found[-1][0]) == 1 and (
+                    whole or mark == QUOTED or text[:1] == "\"" == text[-1:] or not re.search(r"\s", text)):
+                value = reader.found.pop()[0][0].partition("=")[2]
+                self.found += [*reader.found, ([f"{both}={item}{mark}${{{name}{index or ''}}}"], ""), ([f"{both}={item}{value}"], "")]
+                self.found += [([f"{name}={value}"], "")] * (other[1] == "=")
+                mark, index = (QUOTED, "[@]") if whole else (mark, index if item else "")
+                return f"{mark}${{{both}{index}}}"
+        elif "$(" in body or "`" in body:
+            self.nested(body)
+        if name and not sign and CHANGE.fullmatch(rest):
+            return f"{mark}${{{name}[{(index or '[]')[1:-1]}{CHANGED}{rest}]}}"
+        found = " ".join(re.findall(r"[A-Za-z_]\w*", body)) or "0"
+        return f"{mark}${{{found.split()[0]}[{CHANGED}?{found}]}}"
 
     def inside(self, start):
         """A substitution's text from start, as one word of the command around it: $(which git) without its spaces."""
@@ -239,7 +278,8 @@ class Reader:
                 start = self.at
                 self.nested(self.until("`"))
                 word = (word or "") + self.inside(start)
-            elif (c == "$" or c == "@" and self.ps and word is None) and NAMED["ps" if self.ps else "sh"].match(text, here):
+            elif (c == "$" or c == "@" and self.ps and word is None) and (
+                    NAMED["ps" if self.ps else "sh"].match(text, here) or after == "{" and not self.ps):
                 # PowerShell hands on -X$o as it is written, unlike --x=$o.
                 word = (word or "") + self.variable("" if self.ps and re.fullmatch(r"-[A-Za-z_?][^:]*", word or "") else BARE)
             elif c == "$" and after == "{" or c == "{" and self.ps:
@@ -402,12 +442,65 @@ def variable_reason(name, value):
     return f"the variable {name} can make Git or gh run another program"
 
 
+def change(items, how, whole):
+    """The items of a variable after Bash's ${name...} has changed each, or, with whole, has taken a part of the list."""
+    kind = how[0]
+    if kind in ",^":
+        case = str.lower if kind == "," else str.upper
+        return [case(item) if len(how) > 1 else case(item[:1]) + item[1:] for item in items]
+    if kind == ":":
+        first, _, count = how[1:].partition(":")
+
+        def cut(value):
+            begin = int(first) if int(first) >= 0 else len(value) + int(first)
+            return value[begin:begin + int(count) if count else None] if begin >= 0 else value[:0]
+        return cut(items) if whole else [cut(item) for item in items]
+    twice = how[1:2] == kind
+    pattern, _, new = how[1 + twice:].partition("/") if kind == "/" else (how[1 + twice:], "", "")
+    head, star, tail = pattern.partition("*")
+
+    def found(item, begin, last):
+        """Where the pattern stands in the item from begin on: its start and end, the longest when last is true."""
+        at = item.find(head, begin)
+        if at < 0 or not star:
+            return at, at + len(head)
+        stop = (item.rfind if last else item.find)(tail, at + len(head))
+        return (at, stop + len(tail)) if stop >= 0 else (-1, 0)
+
+    def without(item):
+        if kind == "%":   # the same from the end
+            stop = len(item) - len(tail if star else head)
+            if stop < 0 or not item.endswith(tail if star else head):
+                return item
+            at = stop if not star else item.find(head, 0, stop) if twice else item.rfind(head, 0, stop)
+            return item[:at] if at >= 0 else item
+        at, stop = found(item, 0, twice)
+        return item[stop:] if at == 0 else item
+
+    def replaced(item):
+        made, begin = "", 0
+        while True:
+            at, stop = found(item, begin, True)
+            if at < 0 or stop == at:
+                return made + item[begin:]
+            made, begin = made + item[begin:at] + new, stop
+            if not twice or star and begin == len(item):
+                return made + item[begin:]
+    return [replaced(item) if kind == "/" else without(item) for item in items]
+
+
 def forms(text, names, shell):
     """Text once for each choice among the values that the same line gives its variables, each variable once, and None after them
     when there are too many to follow. Where a value separates words, BREAK stands."""
     def put(part):   # value in the place of a variable: Bash splits it unless it is quoted, PowerShell hands on a list's items
         mark, _, index = part.groups()
+        index, _, how = (index or "")[1:-1].partition(CHANGED)
+        index = index and f"[{index}]"
         many, items = value.startswith(BREAK), value.removeprefix(BREAK).split(BREAK)
+        if how:
+            if not many or not index:
+                items = items[:1]
+            items = change(items, how, many and index in ("[@]", "[*]")) or [""]
         number = re.fullmatch(r"\[(-?\d{1,9})\]", index or "[0]")
         if shell == "sh" and number:   # $a is the first item of a Bash list
             at = int(number[1])
@@ -428,13 +521,27 @@ def forms(text, names, shell):
             return
         text, done = waiting.pop()
         _steps[0] += 1 + len(text) // 500
+        if CHANGED + "?" in text and any(name.lower() in names for part in VARIABLE.finditer(text)
+                                         if CHANGED + "?" in (part[3] or "") for name in re.findall(r"\w+", part[3])):
+            _unread[0] = True
+            yield None
+            return
         # The one set last goes first, since its value can hold the others.
         name = max((name for part in VARIABLE.finditer(text) if (name := part[2].lower()) in order and name not in done),
                    key=order.get, default=None)
         if name is None:
             yield text.replace(BARE, "").replace(QUOTED, "")
             continue
-        for value in names[name]:
+        values = names[name]
+        if any(CHANGED in (part[3] or "") for part in VARIABLE.finditer(text) if part[2].lower() == name) and any(
+                BARE in value or QUOTED in value or len(value) > MAX_CHANGED for value in values):   # only a whole value can be changed
+            others = {other: values for other, values in names.items() if other != name}
+            values = list(dict.fromkeys(form for value in values for form in forms(value.replace(BARE, QUOTED), others, shell)))
+            if any(value is None or len(value) > MAX_CHANGED for value in values):
+                _unread[0] = True
+                yield None
+                return
+        for value in values:
             waiting.append((VARIABLE.sub(lambda part: put(part) if part[2].lower() == name else part[0], text), done | {name}))
 
 
@@ -524,7 +631,11 @@ def command_reason(words, shell, depth, names, ran):
         return None
     if not re.search(f"[${BREAK}]", words[0]) and program(words[0]) not in RUNNERS:
         return None
+    _unread[0] = False
     for argv in expanded(words, names, shell):
+        if argv is None and _unread[0] and program(words[0]) not in GUARDED and not any(
+                MENTIONS.search(text) for text in (*words, *(value for values in names.values() for value in values))):
+            return None   # it is no git or gh, such as a line of JavaScript with ${...} that the command writes to a file
         if reason := UNFOLLOWED if argv is None else argv_reason(argv, shell, depth, names, ran):
             return reason
     return None
@@ -582,229 +693,18 @@ def text_reason(text, shell, depth=0, names=None, ran=None):
 
 def refusal(command, shells):
     """Why a command line could change something through git or gh, read as each of the shells named, "sh" for Bash and
-    "ps" for PowerShell; None when it only reads or runs neither. A line that sets variables the way only one of them does is read
-    as that one."""
+    "ps" for PowerShell; None when it only reads or runs neither. A variable that the line sets the way only the other shell does is
+    not set in this one: the line is refused when it could change something without it and also with a word in its place, since
+    git -C $a status -sb only fails without it."""
     command, _steps[0] = MARKS.sub("", command), 0
     try:
-        if len(shells) > 1:
-            setting = [shell for shell in shells if any(pairs or loop for pairs, _, loop in (
-                assigned(words, raw, shell) for words, raw in commands_in(command, shell)))]
-            shells = setting if len(setting) == 1 else shells
-        return next((reason for shell in shells if (reason := text_reason(command, shell))), None)
+        sets = {shell: {name.lower() for words, raw in commands_in(command, shell) for pairs, _, loop in [assigned(words, raw, shell)]
+                        for name in [*(pair[0] for pair in pairs), *(loop or ())[:1]]} for shell in shells} if len(shells) > 1 else {}
+        for shell in shells:
+            other = set().union(*sets.values()) - sets.get(shell, set())
+            reasons = [text_reason(command, shell, names=dict.fromkeys(other, [value])) for value in (("", "${unset}") if other else ("",))]
+            if all(reasons):
+                return reasons[0]
+        return None
     except RecursionError:
         return "the line nests its brackets too deep to be read"
-
-
-# Self-test ----------------------------------------------------------------------------------
-
-MANY = "".join(f"a{n}=1; a{n}=2; " for n in range(60))   # more values than can be followed, and a word of them all
-ALL_OF_THEM = "".join(f"$a{n}" for n in range(60))
-REFUSED = {
-    "both": [
-        "git commit -m x", "git push", "git add -A", "git reset --hard", "git switch -c new", "git checkout main",
-        "git merge x", "git rebase main", "git stash", "git tag v1", "git clone https://example.com/a.git",
-        "git fetch", "git pull", "git apply a.patch", "git branch", "git remote -v", "git config user.name x",
-        "git -C ../other commit -m x", "git -c alias.x=!sh x", "git --exec-path=. status", "git diff --output=a.txt",
-        "git status && git push", "git status; git push", "git status || git push", "git log | git apply",
-        "git status\ngit push", "cd a && git commit -m \"git status\"", "GIT push", "git.exe push", "(git push)",
-        "echo \"$(git push)\"", "git log 2>&1; git push", "git 2>err.txt push", "sudo git push",
-        "bash -c \"cd a && git push\"", "sh -lc 'git push'", "powershell -NoProfile -Command git push",
-        "pwsh -c \"git add .\"", "cmd /c git push", "cmd /c \"git push\"", "wsl git push", "git $verb",
-        "git \"$verb\" now", "timeout 5 git push", "Start-Process git -ArgumentList push",
-        "gh pr create --draft", "gh pr edit 4 --body x", "gh pr merge 4", "gh pr checkout 4", "gh pr comment 4 -b x",
-        "gh issue create", "gh repo clone a/b", "gh repo delete a/b", "gh release create v1", "gh run rerun 1",
-        "gh workflow run a.yml", "gh auth login", "gh auth token", "gh secret set A", "gh co 4", "gh browse",
-        "gh pr -R a/b merge 4", "gh api -X POST repos/a/b/pulls", "gh api repos/a/b/pulls -f title=x",
-        "gh api --method=DELETE repos/a/b", "gh api -iXPATCH repos/a/b", "gh api graphql -F query=x",
-        "gh api repos/a/b --input body.json", "gh pr view 4; gh pr close 4", "gh api repos/a/b -f --method=GET",
-        "gh api repos/a/b -F -XGET", "gh api -H --method=GET repos/a/b -if a=b", "gh api a -f x=y -- --method GET",
-        "sudo bash -c \"git push\"", "timeout 5 pwsh -c \"git add .\"", "Start-Process pwsh -ArgumentList '-c','git push'",
-        "cmd /c g^it push", "g\"it\" push", "git grep -O x", "git grep -nOless x", "command -p git push",
-        "git grep --open-files x", "git ls-remote --upload-pa=x .", "git ls-remote --exec=x .", "git log -p --ext-diff",
-        "git show --textconv HEAD:a"],
-    "sh": [
-        "GIT_DIR=a git push", "X=$(git rev-parse HEAD) git push", "git -C $(pwd) commit -m x",
-        "if git diff --quiet; then git push; fi", "for f in a b; do git add $f; done", "! git push",
-        "{ git push; }", "f() { git push; }; f", "ls | xargs git add", "ls | xargs -I {} git add {}",
-        "find . -name a -exec git add {} \\;", "`git push`", "echo `git push`", "cat <(git push)", "\\git push",
-        "/usr/bin/git push", "git \\\n  push", "env A=1 git push", "nohup git push &", "eval 'git push'", "'gi't push",
-        "\"C:\\Program Files\\Git\\cmd\\git.exe\" push", "time git push", "time -p git push", "coproc git push",
-        "case $x in a) git push;; esac", "echo ${x:-$(git push)}", "trap 'git push' EXIT",
-        # A shell behind a wrapper, and text a wrapper hands on.
-        "env A=1 sh -c 'cd x && git push'", "ls | xargs -I {} sh -c 'git add {}'", "find . -exec sh -c 'git add {}' \\;",
-        "sudo -u me env A=1 nice bash -lc 'git push'", "env -S 'git push'", "env --split-string='git push'",
-        "watch 'git pull'", "parallel 'git add {}' ::: a b", "timeout $t bash -c 'git push'",
-        "eval \"eval \\\"eval \\\\\\\"eval 'eval git\\ push'\\\\\\\"\\\"\"",
-        # A name in pieces, in a variable or worked out by a substitution.
-        "g\\it push", "g\\\nit push", "g=git; $g push", "g=git; \"${g}\" push", "g='git push'; $g origin",
-        "a=git; b=$a; $b push", "g=/usr/bin/git && sudo $g push", "for g in ls git; do $g push; done",
-        "g=gi; ${g}t push", "g=gi; h=t; $g$h push", "a=g; b=${a}i; \"${b}\"t push", "t=t; gi$t push", "g=gi; sudo ${g}t push",
-        "for g in x gi; do ${g}t push; done", "p=/usr/bin; $p/git push", "g=gi; bash -c \"${g}t push\"",
-        "export g=git; $g push", "g=$(which git); $g push", "b=bash; $b -c 'git push'", "g=git; bash -c \"$g push\"",
-        "$(command -v git) push", "\"$(which git)\" commit", "`which git` push", "sudo $(which git) push", "$(which git) status",
-        "$GIT push # git", "$RUN git push", "\"$dir\"/git push", "$(git --exec-path)/git push", "g=$GIT; $g push",
-        f"{MANY} {ALL_OF_THEM} push", f"{MANY} sudo {ALL_OF_THEM} push",
-        # Options in a variable.
-        "o='-X POST'; gh api $o repos/a/b/issues", "o=-X; m=POST; gh api $o $m repos/a/b", "o='-f a=b'; gh api repos/a/b $o",
-        "for m in GET POST; do gh api -X $m repos/a/b; done", "gh api $OPTIONS repos/a/b", "gh api -$o POST a",
-        "gh api --$o POST a", "gh api -i${o} POST a", "gh api ${a}$b repos/a/b", "o=(-X POST); gh api \"${o[@]}\" a",
-        "o=$(cat options); gh api $o repos/a/b", "gh api $(cat options) repos/a/b", "o=--output=a; git diff $o",
-        "o='-p --output=a'; git diff $o", "o=-O; git grep $o x", "s=push; git $s", "o='-X POST'; sudo gh api $o repos/a/b",
-        "o='-X POST'; bash -c \"gh api $o repos/a/b\"", "a=merge; gh pr $a 4", f"{MANY} git log {ALL_OF_THEM}",
-        # The words that the shell makes of a variable, a list or a loop.
-        "o='log --output=a'; git $o", "o=--output=a; git show $o:b", "o=-XPOST; bash -c \"gh api a \\\"$o\\\"\"",
-        "o=(--output=a); git diff \"${o[@]}\"", "o=(-XPOST b); gh api \"$o\" a", "o=(-q -f); gh api a \"${o[1]}\" x=y",
-        "c=(git); c+=(push); \"${c[@]}\"", "o=(-i a); o+=f; gh api \"${o[@]}\" b=c",
-        "o=(a -X); o+=(POST); gh api ${o[@]}", "o=--out; o+=put=a; git log $o",
-        "a='x y'; b=$a; b+=(--output=a); git log \"${b[1]}\"", "for f in git --output=a; do git log $f; done",
-        "l='a --output=b'; for f in $l; do git log \"$f\"; done",
-        "${GIT:-git} push", "git log ${o:---output=a}", "gh api ${o:-a}", "git \"${c-push}\"", "gh api {-X,POST} a",
-        "gh api $'-X' POST a", "gh api $\"-X\" POST a", "bash -c $'cd x\\ngit push'",
-        # Words that are put together and read again.
-        "eval gh api 'a -X POST'", "eval 'cd x && git' push", "ssh h gh api 'a -X POST'", "watch -n 5 gh api 'a -X POST'",
-        "o='a -X POST'; eval gh api \"$o\"", "c=\"bash -c 'git push'\"; eval $c", "bash -c \"$(echo git push)\"",
-        # Variables that name a program for Git or gh to run.
-        "GIT_PAGER='git push' git log", "PAGER='sh x' git log", "export GIT_SSH_COMMAND='sh x'; git ls-remote o",
-        "env GIT_EXTERNAL_DIFF=x git diff", "PAGER=less git log", "PAGER='sh x' bash -c 'git log'", "export PAGER=x; ls; git log",
-        "PAGER=x sudo git log", "GIT_CONFIG_COUNT=1 git status", "GH_PAGER='sh x' gh pr view 4"],
-    "ps": [
-        "& git push", "& \"C:\\Program Files\\Git\\cmd\\git.exe\" push", "& \"$env:DEVTOOLS\\Git\\cmd\\git.exe\" push",
-        "$x = git push", "$x=git push", "$null = git add .", "[void](git add .)", "if ($a) { git push }",
-        "a | % { git add $_ }", "git `\n  push", "Invoke-Expression \"git push\"", "iex 'git push'",
-        "git status; if ($?) { git push }", "git commit -m @'\nwords\n'@", "\"$(git push)\"",
-        "git log @'\na\n'@; git push", "<# note #> git push", "g`it push", "$g = 'git'; & $g push", "$g='git'; & $g push",
-        "& (Get-Command git) push", "$g = (Get-Command git).Source; & $g push", "& $env:GIT push # git", "a && & 'git' push",
-        "$g = 'C:\\Program Files\\Git\\cmd\\git.exe'; & $g push", "$env:GIT_PAGER = 'git push'; git log",
-        "$env:GIT_SSH='x'; git ls-remote o", "$g='gi'; & \"${g}t\" push", "$d='C:\\Git'; & \"$d\\git.exe\" push",
-        "cmd /c \"set GIT_PAGER=x&& git log\"", "$o = '-X','POST'; gh api $o repos/a/b", "$m='POST'; gh api -X $m repos/a/b",
-        "$o = '-X','POST'; gh api @o repos/a/b", "$o = @('-X','POST'); gh api @o repos/a/b", "gh api $env:OPTIONS repos/a/b",
-        "$o = '--stat','--output=a'; git diff @o", "$o = @('--output=a'); git diff $o", "git log ('--output=a')",
-        "$o = @('a'); $o += '-X', 'POST'; gh api $o", "$o = [string[]]('-X','POST'); gh api $o a", "gh api \"a\"-X POST",
-        "foreach ($m in 'GET','POST') { gh api -X $m a }", "foreach ($f in 'a','--output=b') { git log $f }",
-        "$g = Get-Command git; & $g push", "$c = 'git ' + 'push'; iex $c", "$o = 'a -X POST'.Split(' '); gh api $o",
-        "$o = Get-Content o.txt; gh api $o a", "Start-Process gh 'api','a -X POST'", "iex \"cd x`ngit push\"",
-        "bash -c \"cd x`ngit push\"", "git diff a, '--output', 'b'", "$o = '--output=a'; git diff @\"\n$o\n\"@",
-        # PowerShell hands on -X$m as it is written, and Windows PowerShell leaves an empty argument out.
-        "$m = 'GET'; gh api -X$m a", "$e = ''; git -C \"$e\" status push"],
-}
-PASSED = {
-    "both": [
-        "git", "git --version", "git status", "git status --short", "git log --oneline -5", "git diff HEAD~1 -- a.py",
-        "git -C ../other status", "git -C \"../a b\" log -1", "git --no-pager log", "git show HEAD:a.py",
-        "git rev-parse --show-toplevel", "git ls-files | wc -l", "git status 2>&1", "git log > log.txt",
-        "git log --grep \"git push\"", "git grep commit", "cd \"$(git rev-parse --show-toplevel)\" && ls",
-        "git status && git log -1; git diff", "echo \"git push\"", "echo 'run git commit -m x'", "grep -rn \"git add\" .",
-        "rg git src", "ls .git", "cd git", "cat git/commit.txt", "which git", "# git push", "ls # then git push",
-        "python git_push.py", "python tools/git.py push", "mkdir gh", "digit push", "bash check.sh git",
-        "gh", "gh --version", "gh pr list", "gh pr view 4 --json title", "gh pr diff 4", "gh pr checks 4",
-        "gh pr status", "gh -R a/b pr view 4", "gh pr -R a/b view 4", "gh issue list", "gh run view 1 --log",
-        "gh run watch 1", "gh repo view a/b", "gh search prs x", "gh auth status", "gh release list",
-        "gh api repos/a/b/pulls/4", "gh api repos/a/b/pulls --paginate --jq .[].title",
-        "gh api -X GET search/issues -f q=x", "gh api -f q=x --method GET search/issues", "gh api a -q .[] -i -H X:y", "",
-        "sudo bash -c \"git status\"", "git ls-remote --heads origin",
-        "git log --text -p", "git grep -e Only x", "git grep -n x", "git diff --exit-code", "git diff --no-ext-diff"],
-    "sh": [
-        "X=1 git status", "for f in a b; do git log -1 -- $f; done", "if git diff --quiet; then echo same; fi",
-        "ls | xargs git log -1 --", "ls | xargs grep git src", "find . -name git -type d", "git log --format='%h; git push'",
-        "sudo ls /usr/bin/git", "git diff <(echo a) b", "printf 'git push\\n' > note.txt", "timeout 5 git status",
-        "a='git push'; echo \"$a\"", "echo \"say \\\"git push\\\"\"", "g=git; $g status",
-        "PY=/d/git/python; $PY x.py push; git status", "\"$PY\" x.py push; git status", "GIT_PAGER=cat git log",
-        "PAGER= git log", "GIT_ROOT=$(git rev-parse --show-toplevel); ls \"$GIT_ROOT\"", "GIT_DIR=a git status",
-        "timeout 60 python lint.py $(git ls-files) --fix", "sha=$(git rev-parse HEAD); git show $sha", ". ./git/activate x",
-        "PAGER=less man git", "PAGER=less man git; git log", "export PAGER=less; man git", "PAGER=x echo $(git log)",
-        "g=gi; ${g}t status", "g=di; ${g}git push", "f=a; ls ${f}.txt; git status", "(git status)",
-        "$(git rev-parse --show-toplevel)/bin/check push", "env A='git push' ls -l", f"{MANY} ls {ALL_OF_THEM}; git status",
-        "m=GET; gh api -X $m search/issues -f q=x", "R=repos/a/b; gh api \"$R/pulls\" --jq '.[0]'", "u=repos/a/b; gh api $u",
-        "gh api \"$R/pulls\"", "q='.[] | -1'; gh api a --jq \"$q\"", "for n in 4 5; do gh pr view $n --json title; done",
-        "s=status; git $s", "p='D:/My Files/x'; git -C \"$p\" status", "f='a b.py'; git diff -- \"$f\"", "git show $sha",
-        "o='--stat -p'; git diff $o", "for f in a -b c; do git log -1 -- $f; done",
-        "gh api repos/a/b --jq=$q", "gh api repos/a/b -q$q", "gh api $a/$b/pulls",
-        # The words that the shell makes of a variable or a list.
-        "o='-X GET'; gh api $o repos/a/b", "o='-X GET'; sudo gh api $o a", "o='-X GET'; bash -c \"gh api $o a\"",
-        "o='-X GET'; eval gh api $o a", "o='log --oneline'; git $o", "o='--repo a/b'; gh pr $o view 4", "o=; git $o status",
-        "m='fix: --output=a'; git log --grep \"$m\"", "q='.a -X .b'; gh api a --jq \"$q\"", "o=-i; p=$o; gh api $o$p a",
-        "o=(); o+=(-X GET); gh api \"${o[@]}\" a", "o=(log --output=a); git \"$o\"", "c=(git push); echo \"${c[@]}\"",
-        "c=(git log -1); \"${c[@]}\"", "a='log --output=b'; o=($a); git \"$o\"", "a=x; a+=(); git log \"${a[@]}\"",
-        "a=(x log); b=(status \"${a[@]}\"); git \"${b[2]}\"",
-        "a=1; sudo git log --grep a=--output=b $a", "command -v git gh",
-        "git diff ${b:-main}", "gh pr view \"${n:-4}\"", "git diff a{,.old}", "\"C:\\Git\\git.exe\" status",
-        "eval echo git push"],
-    "ps": [
-        "& git status", "& \"C:\\Program Files\\Git\\cmd\\git.exe\" status", "$x = git status --short",
-        "if (git status --short) { 'dirty' }", "git show 'HEAD@{1}'", "git show stash@{0}", "(git status).Length",
-        "$a = 'git push'", "Write-Output @'\ngit push\n'@", "git status 2>$null", "git log *> log.txt",
-        "Get-Command git", "Get-ChildItem C:\\repo\\git -Filter push", "'it''s; git push'", "<# git push #> ls",
-        "Select-String \"git `\"push\" a.md", "$g = 'git'; & $g status", "$g = 'git push'; $g.Length",
-        "(git log).Count -gt 5", "$py = 'C:\\git\\python.exe'; & $py x.py push", "& $py x.py push; git status",
-        "$env:GIT_PAGER = 'cat'; git log", "$n = (git status).Length; $n -eq 0", "git status && git log -1",
-        "$r = 'repos/a/b'; gh api \"$r/pulls\"", "$p = 'D:\\My Files\\x'; git -C $p status", "$o = '--stat','-p'; git diff @o",
-        "$o = '-X','GET'; gh api $o a", "$o = \"-X\", \"GET\"; gh api @o a", "$a = @('log', '--oneline'); git @a",
-        "$a = @(\n  'api'\n  'a'\n  '-XGET'\n); gh @a", "$o = [string[]]('-X','GET'); gh api $o a",
-        "$q = '.a -X .b'; gh api a --jq $q", "$q = '.a','-X','.b'; gh api a --jq=$q",
-        "$q = '.a','-X','.b'; gh api a --jq \"$q\"", "$p = Join-Path a b; git -C $p status", "$admin -eq 1; git status",
-        "$o = '-q'; $o += '.a','-X'; gh api $o POST", "gh api '-X', 'GET' a", "$f = @(git ls-files); git log -- $f",
-        "foreach ($n in 4, 5) { gh pr view $n --json title,body }"],
-}
-
-
-def self_test(work: Path) -> int:
-    work.mkdir(parents=True, exist_ok=True)
-    results = []
-
-    def expect(name, wrong):
-        results.append((name, not wrong))
-        print(f"{'PASSED' if not wrong else 'FAILED'}   {name}" + (f": {wrong[:8]}" if wrong else ""))
-
-    def cases(table):
-        return [(shell, text) for group, texts in table.items() for text in texts
-                for shell in (("sh", "ps") if group == "both" else (group,))]
-    expect("refused", [case for case in cases(REFUSED) if refusal(case[1], (case[0],)) is None])
-    expect("passed", [(*case, reason) for case in cases(PASSED) if (reason := refusal(case[1], (case[0],)))])
-    expect("either_shell", [text for text in ("`git push`", "& git push", "a=1; git push", "a=1; $g = 'git'; & $g push")
-                            if not refusal(text, ("sh", "ps"))])
-    expect("shell_that_sets", [text for text in ("o='-X GET'; gh api $o a", "$o = '-X','GET'; gh api $o a")
-                               if refusal(text, ("sh", "ps"))])
-    # No text an agent can send may raise an error or never end.
-    draw, broken = random.Random(7), []
-    parts = ["git", "gh", "push", "status", " ", "\n", "'", '"', "`", "\\", "$", "(", ")", "{", "}", "<", ">", "&", "|",
-             ";", "#", "@", "@'", "'@", "$(", "${", "2", "=", "bash -c ", "\r\n", "\0", "\u00e9", "$a", "a=", "for ",
-             " in ", "sudo ", "env ", "find ", " -exec ", "^", ",", "$env:", "$a = ", "+=", "a=(", "@(", "[@]}", "[9]}", "{a,",
-             "$'", "eval ", "foreach (", "@a", "`n", "\\n", "\2", "\4"]
-    for _ in range(20000):
-        text = "".join(draw.choice(parts) for _ in range(draw.randint(1, 14)))
-        try:
-            refusal(text, ("sh", "ps"))
-        except Exception as error:
-            broken.append((text, f"{type(error).__name__}: {error}"))
-    expect("no_text_raises", broken)
-    # Long lines made to be slow are still judged soon, and one nested past what can be read is refused.
-    started, slow = time.monotonic(), []
-    chain = "".join(f"a{n}=$a{n + 1};" for n in range(2000))
-    for text in ("find git -exec " * 3000 + "x", "sudo bash " * 3000 + "git", "a=sudo;" + " $a" * 3000 + " git x",
-                 chain + " $a0 git x", chain + " $a0" * 3000 + " git x", "a=b;a=$a$a;a=c;" * 60 + "$a$a git x",
-                 "if " * 5000 + "git", f"{MANY} {ALL_OF_THEM} git x", chain + " git log" + " $a0" * 3000,
-                 chain + " git log " + " ".join(f"$a0{n}x$a{n}" for n in range(2000)),
-                 "for f in " + "a.py " * 3000 + "; do git log -1 -- $f; done", "git log " + "{a,b}" * 3000,
-                 "a=(" + "x " * 3000 + "); git log ${a[@]}", "a=();" + "a+=(x);" * 3000 + "git log \"${a[@]}\"",
-                 chain + "; ".join(f"git log $a{n}" for n in range(1900, 2000)),
-                 "".join(f"a{n}=1; a{n}=2; " for n in range(11)) + f"git log {''.join(f'$a{n}' for n in range(11))}; " * 400,
-                 "$a = " + "'a'," * 3000 + "'a'; git log $a"):
-        refusal(text, ("sh", "ps"))
-        slow.append(round(time.monotonic() - started, 1))
-    expect("slow_lines", slow[::-1] if slow[-1] > 8 else [])   # each took under a second when this was written
-    expect("nested_too_deep", [] if refusal("$(" * 5000 + "git push", ("sh",)) else ["passed"])
-    failed = sum(not passed for _, passed in results)
-    print(f"SUMMARY passed={len(results) - failed} failed={failed}")
-    return 1 if failed else 0
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0], epilog="context_hooks.py calls this module; "
-                                     "alone it runs only its self-test.")
-    parser.add_argument("--self-test", action="store_true", required=True)
-    parser.add_argument("--work", type=Path, required=True, help="an approved folder for the self-test")
-    return self_test(parser.parse_args().work)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

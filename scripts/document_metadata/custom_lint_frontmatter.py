@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from frontmatter import check, document_path, self_test
+from frontmatter import check, document_path
 
 
 TOOL_MAP = {
@@ -25,13 +25,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-root", type=Path, help="the context root that holds the documents")
     parser.add_argument("document", type=Path, nargs="*", help="Markdown paths relative to the context root")
-    parser.add_argument("--self-test", action="store_true", help="run the frontmatter and lint command tests")
-    parser.add_argument("--work", type=Path, help="an approved folder for the self-test's sample files")
     args = parser.parse_args(argv)
-    if args.self_test:
-        if args.work is None:
-            parser.error("--self-test requires --work")
-        return self_test(args.work)
     if args.project_root is None or not args.document:
         parser.error("give --project-root and at least one document path")
     failed = 0

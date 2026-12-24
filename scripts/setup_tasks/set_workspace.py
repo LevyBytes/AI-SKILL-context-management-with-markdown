@@ -35,39 +35,9 @@ def build(root: Path, args: argparse.Namespace) -> Any:
     return plan
 
 
-def self_test(folder: Path, expect: P.Expect) -> None:
-    root = folder / "New"
-    root.mkdir()
-    P.check_task(expect, build, root, parse_args([]), {P.DEFAULT_WORKSPACE})
-    data = P.read_json(root / P.DEFAULT_WORKSPACE)
-    expect("workspace_created", data == {
-        "folders": [{"name": "New", "path": ".."}],
-        "settings": {"window.title": "New${separator}${dirty}${activeEditorShort}${separator}${appName}",
-                     "terminal.integrated.cwd": "${workspaceFolder:New}", "files.eol": "\n"}},
-           "a new workspace lists the project and sets the title, terminal folder and LF")
-    root = folder / "prefix" / "Mine_New"
-    root.mkdir(parents=True)
-    status, _ = P.attempt(build, root, parse_args(["--name-prefix", "Mine_"]))
-    data = P.read_json(root / P.DEFAULT_WORKSPACE)
-    wrong, _ = P.attempt(build, root, parse_args(["--name-prefix", "Other_"]))
-    expect("prefix_left_out", status == 0 and data["settings"]["window.title"].startswith("New${separator}")
-           and data["folders"][0]["name"] == "Mine_New" and wrong == 2,
-           "the title leaves the owner's prefix out, the folder keeps it, and a prefix the folder lacks is refused")
-    root = P.sample_project(folder / "existing", {"window.title": "Mine"})
-    status, _ = P.attempt(build, root, parse_args([]))
-    settings = P.read_json(root / P.DEFAULT_WORKSPACE)["settings"]
-    expect("existing_kept", status == 0 and settings["window.title"] == "Mine" and settings["editor.rulers"] == [120]
-           and settings["files.eol"] == "\n", "values the workspace already has stay as they are")
-    (root / "second.code-workspace").write_text("{}\n", encoding="utf-8")
-    several, _ = P.attempt(build, root, parse_args([]))
-    outside, _ = P.attempt(build, root, parse_args(["--workspace", "../other.code-workspace"]))
-    expect("workspace_choice", several == 2 and outside == 2 and not (root.parent / "other.code-workspace").exists(),
-           "several workspace files need --workspace, and one outside the project is refused")
-
-
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     return P.parser(__doc__, workspace=True, prefix=True).parse_args(argv)
 
 
 if __name__ == "__main__":
-    raise SystemExit(P.main(parse_args(None), build, self_test))
+    raise SystemExit(P.main(parse_args(None), build))

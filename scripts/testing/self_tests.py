@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Run the self-tests of a codebase's scripts: all of them, or only those that new and modified files can affect.
+"""Run a codebase's tests: all of them, or only those that new and modified files can affect.
 
-A script with a --self-test option is a test; each runs as `<script> --self-test --work <its own empty folder>`, one at
-a time, hidden. Folders named in the root's .gitignore, and .git, secrets, node_modules and __pycache__, are skipped.
+A test is a file test_<name>.py in a folder named tests that runs on its own, or a script with a --self-test option, which
+runs as `<script> --self-test --work <its own empty folder>`. They run one at a time, hidden, and write only in the folder
+that the environment's temp variable names, TMPDIR, TEMP or TMP; without one, no test runs and a warning says so. Folders
+named in the root's .gitignore, and .git, secrets, node_modules and __pycache__, are skipped.
 --changed asks Git for every new, modified, renamed or deleted file under the root (staged, unstaged and untracked);
 --files names them instead, without Git. A test then runs when it changed or depends on a changed file, directly or
 through other files: a Python import, or a string in the code naming the file, such as "tool_map.py" or
@@ -18,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -33,11 +36,32 @@ HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 ALWAYS_SKIPPED = {".git", "secrets", "node_modules", "__pycache__", ".venv", "venv"}
 CODE = {".py", ".ps1", ".psm1", ".mjs", ".js", ".cjs", ".ts", ".sh", ".cmd"}
 TIMEOUT = 900
+TEMP_VARIABLES = ("TMPDIR", "TEMP", "TMP")   # in the order Python's tempfile reads them
 NAMED = re.compile(r"""["']([^"'\s]+\.[A-Za-z0-9]+)["']""")
 
 
 class Refused(Exception):
     pass
+
+
+class NoTempFolder(Refused):
+    pass
+
+
+def temp_folder(root: Path) -> Path:
+    """The folder that the environment names for temporary files, for the tests of the codebase at root."""
+    given = next((name for name in TEMP_VARIABLES if os.environ.get(name)), None)
+    if given is None:
+        raise NoTempFolder(f"no test ran: set {', '.join(TEMP_VARIABLES[:-1])} or {TEMP_VARIABLES[-1]} to the folder for "
+                           "temporary files, which the tests write in")
+    folder = Path(os.path.realpath(os.environ[given]))
+    if not folder.is_dir():
+        raise NoTempFolder(f"no test ran: {given} names {folder}, which is not a folder")
+    skill = next((place for place in (folder, *folder.parents) if (place / "SKILL.md").is_file()), None)
+    if skill is not None or folder == Path(os.path.realpath(root)):
+        raise NoTempFolder(f"no test ran: {given} names {folder}, inside the {'skill' if skill else 'codebase'}; tests "
+                           "write nothing there")
+    return folder
 
 
 # Which files the codebase holds, and which of its scripts are tests.
@@ -63,8 +87,16 @@ def files_of(root: Path, skipped: set[str]) -> list[str]:
     return found
 
 
+def is_test_file(path: str) -> bool:
+    return Path(path).name.startswith("test_") and Path(path).parent.name == "tests"
+
+
 def is_test(root: Path, path: str) -> bool:
-    return path.endswith(".py") and '"--self-test"' in (root / path).read_text(encoding="utf-8", errors="replace")
+    """A test file that runs its tests when started, or a script with a --self-test option."""
+    if not path.endswith(".py"):
+        return False
+    text = (root / path).read_text(encoding="utf-8", errors="replace")
+    return bool(re.search(r"^if __name__ == ", text, re.M)) if is_test_file(path) else '"--self-test"' in text
 
 
 # What each code file depends on: Python imports, and strings in code that name another file.
@@ -196,39 +228,39 @@ def changed_by_git(root: Path, git_run=None) -> set[str]:
 # Running the tests.
 
 def run_tests(root: Path, tests: list[str], work: Path, out=print) -> int:
+    """Run each test, and keep the output of one that fails in the work folder."""
     failed = 0
     for number, test in enumerate(tests, 1):
-        folder = work / f"{number:03d}_{Path(test).stem}"
-        folder.mkdir(parents=True)
+        name = f"{number:03d}_{Path(test).stem}"
+        command = [sys.executable, "-X", "utf8", "-I", "-B", str(root / test)]
+        if not is_test_file(test):
+            command += ["--self-test", "--work", str(work / name)]
         started = time.monotonic()
         try:
-            done = subprocess.run([sys.executable, "-X", "utf8", "-I", "-B", str(root / test), "--self-test", "--work",
-                                   str(folder / "work")], capture_output=True, text=True, encoding="utf-8",
-                                  errors="replace", timeout=TIMEOUT, creationflags=HIDDEN, cwd=root)
+            done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  timeout=TIMEOUT, creationflags=HIDDEN, cwd=root)
             code, output = done.returncode, done.stdout + done.stderr
         except subprocess.TimeoutExpired as error:
             code, output = "timeout", f"stopped after {TIMEOUT} seconds\n{error.stdout or ''}"
-        (folder / "output.txt").write_text(str(output), encoding="utf-8", newline="\n")
         seconds = time.monotonic() - started
         if code == 0:
             out(f"PASSED   {test}: {seconds:.0f} s")
         else:
             failed += 1
+            report = work / f"{name}.txt"
+            report.write_text(str(output), encoding="utf-8", newline="\n")
             last = [line for line in str(output).splitlines() if line.strip()][-1:] or ["no output"]
-            out(f"FAILED   {test}: exit {code} after {seconds:.0f} s; {last[0][:160]}; see {folder / 'output.txt'}")
+            out(f"FAILED   {test}: exit {code} after {seconds:.0f} s; {last[0][:160]}; see {report}")
     out(f"SUMMARY  tests={len(tests)} passed={len(tests) - failed} failed={failed}")
     return 1 if failed else 0
 
 
-def run(root: Path, work: Path, changed: set[str] | None, exclude: list[str], out=print) -> int:
-    root, work = Path(os.path.abspath(root)), Path(os.path.abspath(work))
+def run(root: Path, changed: set[str] | None, exclude: list[str], out=print) -> int:
+    root = Path(os.path.abspath(root))
     if not root.is_dir():
         raise Refused(f"{root} is not a folder")
-    if work.exists() and any(work.iterdir()):
-        raise Refused(f"{work} is not empty; give a new folder for the test output")
-    if work == root or root in work.parents and work.relative_to(root).parts[0] not in skipped_folders(root, exclude):
-        raise Refused(f"{work} is inside the codebase; give a folder outside it or in an ignored one")
-    files = files_of(root, skipped_folders(root, exclude))
+    temp = temp_folder(root)
+    files = [p for p in files_of(root, skipped_folders(root, exclude)) if temp not in Path(os.path.realpath(root / p)).parents]
     if changed is None:
         tests = [p for p in files if is_test(root, p)]
     else:
@@ -240,108 +272,21 @@ def run(root: Path, work: Path, changed: set[str] | None, exclude: list[str], ou
         if not tests:
             out("SUMMARY  tests=0; no test depends on the changed files")
             return 0
-    work.mkdir(parents=True, exist_ok=True)
-    return run_tests(root, tests, work, out)
-
-
-# Self-test over a sample codebase. Git is replaced by sample status output, so no Git runs.
-
-def run_self_test(work: Path) -> int:
-    work = Path(os.path.abspath(work))
-    if work.exists() and any(work.iterdir()):
-        print(f"FAILED   self_test_work: {work} is not empty")
-        return 2
-    base = work / "codebase"
-    sample = {
-        "lib/helpers.py": "VALUE = 1\n",
-        "lib/__init__.py": "",
-        # Tests run with -I, which leaves a script's folder off sys.path, so the sample adds it as real scripts do.
-        "uses_helpers.py": 'import sys\nfrom pathlib import Path\nsys.path.insert(0, str(Path(__file__).parent))\n'
-                           'from lib.helpers import VALUE\n'
-                           'sys.exit(0 if "--self-test" in sys.argv and VALUE == 1 else 1)\n',
-        "reads_data.py": 'import sys\nDATA = "data.json"\nsys.exit(0 if "--self-test" in sys.argv else 1)\n',
-        "data.json": "{}\n",
-        "fails.py": 'import sys\nsys.exit(3 if "--self-test" in sys.argv else 0)\n',
-        "loads_tool.py": '"""Mentions README.md only here."""\nimport sys\nTOOL = "uses_helpers.py"\n'
-                         'sys.exit(0 if "--self-test" in sys.argv else 1)\n',
-        "README.md": "# Sample\n",
-        "ignored/hidden.py": 'import sys\nsys.exit(0 if "--self-test" in sys.argv else 1)\n',
-        "secrets/key.py": 'import sys\nsys.exit(0 if "--self-test" in sys.argv else 1)\n',
-        ".gitignore": "ignored/\n*.log\n",
-    }
-    for path, text in sample.items():
-        (base / path).parent.mkdir(parents=True, exist_ok=True)
-        (base / path).write_text(text, encoding="utf-8", newline="\n")
-    results: list[tuple[str, bool, str]] = []
-
-    def expect(name: str, ok: bool, detail: str) -> None:
-        results.append((name, ok, detail))
-
-    files = files_of(base, skipped_folders(base, []))
-    tests = [p for p in files if is_test(base, p)]
-    expect("finds_tests", tests == ["fails.py", "loads_tool.py", "reads_data.py", "uses_helpers.py"],
-           f"scripts with --self-test, without ignored/ (from .gitignore) or secrets/: {tests}")
-    cases = [({"lib/helpers.py"}, ["loads_tool.py", "uses_helpers.py"], [], "an imported module runs its importer, "
-              "and a script that names the importer"),
-             ({"data.json"}, ["reads_data.py"], [], "a data file runs the script whose code names it"),
-             ({"README.md"}, [], ["README.md"], "a file named only in a docstring runs nothing"),
-             ({"fails.py", "new/notes.md"}, ["fails.py"], ["new/notes.md"], "a changed test runs itself")]
-    for changed, want, uncovered, detail in cases:
-        got = select(base, files, changed)
-        expect(f"select_{sorted(changed)[0].replace('/', '_').replace('.', '_')}", got == (want, uncovered),
-               f"{detail}: {got}")
-    status = (b" M sub/lib/helpers.py\0?? sub/new.py\0R  sub/renamed.py\0sub/old.py\0 D sub/gone.py\0"
-              b"M  other/outside.py\0")
-    parsed = changed_from_status(status, "sub/")
-    expect("git_status", parsed == {"lib/helpers.py", "new.py", "renamed.py", "old.py", "gone.py"},
-           f"modified, new, renamed (both paths) and deleted files under the root's prefix: {sorted(parsed)}")
-    saved = globals()["find_git"]
-    globals()["find_git"] = lambda: "git"
-    try:
-        fake = {("rev-parse", "--show-prefix"): b"\n", ("status", "--porcelain=v1", "-z", "--untracked-files=all"):
-                b" M data.json\0"}
-        lines: list[str] = []
-        code = run(base, work / "changed", changed_by_git(base, lambda args: fake[tuple(args)]), [], lines.append)
-        expect("changed_runs_one", code == 0 and any(l.startswith("PASSED   reads_data.py") for l in lines)
-               and sum(l.startswith(("PASSED", "FAILED")) for l in lines) == 1, f"--changed with Git replaced: {lines}")
-        globals()["find_git"] = lambda: None
-        try:
-            changed_by_git(base)
-            expect("no_git_refused", False, "no refusal without Git")
-        except Refused as error:
-            expect("no_git_refused", "--files" in str(error), str(error))
-    finally:
-        globals()["find_git"] = saved
-    lines = []
-    code = run(base, work / "all", None, [], lines.append)
-    expect("full_run", code == 1 and any(l.startswith("FAILED   fails.py: exit 3") for l in lines)
-           and lines[-1] == "SUMMARY  tests=4 passed=3 failed=1", f"every test, one failing: {lines[-1]}")
-    lines = []
-    code = run(base, work / "none", {"README.md"}, [], lines.append)
-    expect("nothing_to_run", code == 0 and lines[-1].startswith("SUMMARY  tests=0"), f"{lines}")
-    try:
-        run(base, base / "inside", None, [], print)
-        expect("work_inside_refused", False, "a work folder inside the codebase was accepted")
-    except Refused as error:
-        expect("work_inside_refused", True, str(error))
-    failed = 0
-    for name, ok, detail in results:
-        failed += not ok
-        print(f"{'PASSED' if ok else 'FAILED':8} {name}: {detail}")
-    print(f"SUMMARY passed={len(results) - failed} failed={failed}")
-    return 1 if failed else 0
+    work = Path(tempfile.mkdtemp(prefix="tests-", dir=temp))
+    failed = run_tests(root, tests, work, out)
+    if not failed:   # what a failed test left stays, to be looked at
+        shutil.rmtree(work, ignore_errors=True)
+    return failed
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--root", type=Path, help="the codebase's folder")
-    parser.add_argument("--work", type=Path, help="a new empty folder for each test's output, outside the codebase")
+    parser.add_argument("--root", type=Path, required=True, help="the codebase's folder")
     choice = parser.add_mutually_exclusive_group()
     choice.add_argument("--changed", action="store_true", help="run only tests that new and modified files affect, "
                         "as Git reports them")
     choice.add_argument("--files", nargs="+", help="run only tests these files affect, paths relative to --root")
     parser.add_argument("--exclude", nargs="*", default=[], help="more folder names to skip")
-    parser.add_argument("--self-test", action="store_true", help="run this script's own checks on a sample codebase")
     return parser.parse_args(argv)
 
 
@@ -350,18 +295,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAILED   python_version: Python 3.12+ required; running {sys.version.split()[0]}")
         return 2
     args = parse_args(argv)
-    if args.self_test:
-        if args.work is None:
-            print("FAILED   self_test_work: --self-test needs --work, an approved folder for its sample files")
-            return 2
-        return run_self_test(args.work)
-    if args.root is None or args.work is None:
-        print("FAILED   arguments: give --root and --work, or --self-test --work <folder>")
-        return 2
     try:
         changed = changed_by_git(args.root) if args.changed else (
             {p.replace("\\", "/").removeprefix("./") for p in args.files} if args.files else None)
-        return run(args.root, args.work, changed, args.exclude)
+        return run(args.root, changed, args.exclude)
+    except NoTempFolder as error:
+        print(f"WARNING  {error}")
+        return 2
     except Refused as error:
         print(f"FAILED   {error}")
         return 2

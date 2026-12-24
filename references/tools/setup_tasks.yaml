@@ -6,7 +6,6 @@ tools:
     purpose: "Add a project's missing context documents: its routers, brief, checkpoints and records, with the scripts they use."
     commands:
       run: "python scripts/setup_tasks/add_context.py [--project-root <project-root>] [--workspace <workspace>] [--name-prefix <name-prefix>] [--apply] [--harness {claude|codex|gemini}]... [--separate]"
-      self_test: "python scripts/setup_tasks/add_context.py --self-test --work <work>"
     tags: [implementation]
     lint: none
     usage: references/setup-tasks.md
@@ -15,7 +14,6 @@ tools:
     purpose: "Add one folder to a project: to its VS Code workspace and to the folders Claude Code and Codex may write to."
     commands:
       run: "python scripts/setup_tasks/add_folder.py [--project-root <project-root>] [--workspace <workspace>] [--apply] [--folder <folder>] [--name <name>] [--harness {claude|codex}]... [--workspace-only]"
-      self_test: "python scripts/setup_tasks/add_folder.py --self-test --work <work>"
     tags: [implementation]
     lint: none
     usage: references/setup-tasks.md
@@ -24,7 +22,6 @@ tools:
     purpose: "Write the Windows launcher that opens a project's workspace with the project's own Claude temp folder."
     commands:
       run: "python scripts/setup_tasks/make_launcher.py [--project-root <project-root>] [--workspace <workspace>] [--name-prefix <name-prefix>] [--apply] [--temp-folder <temp-folder>] [--code-exe <code-exe>]"
-      self_test: "python scripts/setup_tasks/make_launcher.py --self-test --work <work>"
     tags: [implementation]
     lint: none
     usage: references/setup-tasks.md
@@ -33,7 +30,6 @@ tools:
     purpose: "Keep a project's agents from running Git and gh commands that change something."
     commands:
       run: "python scripts/setup_tasks/set_git_blocks.py [--project-root <project-root>] [--apply] [--harness {claude|codex}]..."
-      self_test: "python scripts/setup_tasks/set_git_blocks.py --self-test --work <work>"
     tags: [implementation]
     lint: none
     usage: references/setup-tasks.md
@@ -42,7 +38,6 @@ tools:
     purpose: "Give Claude Code and Codex temp folders of their own inside a project."
     commands:
       run: "python scripts/setup_tasks/set_temp_folders.py [--project-root <project-root>] [--apply] [--harness {claude|codex}]... [--folder <folder>]"
-      self_test: "python scripts/setup_tasks/set_temp_folders.py --self-test --work <work>"
     tags: [implementation]
     lint: none
     usage: references/setup-tasks.md
@@ -51,7 +46,6 @@ tools:
     purpose: "Give a VS Code workspace a Windows terminal that opens in the project folder with the project's Python venv active."
     commands:
       run: "python scripts/setup_tasks/set_terminal.py [--project-root <project-root>] [--workspace <workspace>] [--apply] [--venv <venv>] [--no-venv] [--plain] [--profile-name <profile-name>] [--architecture {amd64|x86}]"
-      self_test: "python scripts/setup_tasks/set_terminal.py --self-test --work <work>"
     tags: [implementation]
     lint: none
     usage: references/setup-tasks.md
@@ -60,7 +54,6 @@ tools:
     purpose: "Point a VS Code workspace at a project's Python venv, making the venv first when asked."
     commands:
       run: "python scripts/setup_tasks/set_venv.py [--project-root <project-root>] [--workspace <workspace>] [--apply] [--venv <venv>] [--create]"
-      self_test: "python scripts/setup_tasks/set_venv.py --self-test --work <work>"
     tags: [implementation]
     lint: none
     usage: references/setup-tasks.md
@@ -69,7 +62,6 @@ tools:
     purpose: "Create a project's VS Code workspace file, or add its missing title, terminal folder and LF setting."
     commands:
       run: "python scripts/setup_tasks/set_workspace.py [--project-root <project-root>] [--workspace <workspace>] [--name-prefix <name-prefix>] [--apply]"
-      self_test: "python scripts/setup_tasks/set_workspace.py --self-test --work <work>"
     tags: [implementation]
     lint: none
     usage: references/setup-tasks.md
