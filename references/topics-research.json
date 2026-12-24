@@ -35,7 +35,7 @@
     {
       "topic": "Text from video",
       "file": "references/text-from-video.md",
-      "summary": "Open when reading the text shown in a video, such as a recorded console, terminal or log window, burned-in captions or an on-screen counter, into a log with the time each line first appeared: checking that ffmpeg and Tesseract are present, choosing the area, the frame step and where the results go, reading the log and the report, or running the script's test.",
+      "summary": "Open when reading the text shown in a video, such as a recorded console, terminal or log window, burned-in captions or an on-screen counter, into a log with the time each line first appeared: checking that ffmpeg and Tesseract are present, choosing the area, the frame step and where the results go, reading the log and the report, or running the script's self-test.",
       "keywords": ["read_text_from_video.py", "screen recording", "console output", "terminal recording", "burned-in captions", "on-screen counter", "OCR", "video frames", "ffmpeg", "Tesseract", "numpy", "--region", "--frame-step", "--check", "text_from_video.log", "first seen", "confidence", "self-test"]
     }
   ]

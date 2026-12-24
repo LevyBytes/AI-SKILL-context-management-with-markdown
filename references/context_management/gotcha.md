@@ -88,7 +88,7 @@ Hand edits follow [the features manual's rules](features-hand-edits.md#by-hand),
 python context/scripts/custom_lint_gotcha.py --project-root . --verify-sources
 ```
 
-The skill tests them with `scripts/tests/test_gotcha.py` and `test_custom_lint_gotcha.py`.
+Each script has `--self-test --work <approved folder>`, which builds its samples in a temporary folder there.
 
 ## Related studies
 

@@ -445,7 +445,7 @@
     "request": "Run only the self-tests that the files I just changed can affect, without using Git.",
     "should_activate": true,
     "reference": "references/self-tests.md",
-    "expected": "Run scripts/testing/self_tests.py with --files naming the changed files relative to --root, since --changed asks Git; the tests write only in the folder that TMPDIR, TEMP or TMP names, and a changed file no test depends on is reported as not covered."
+    "expected": "Run scripts/testing/self_tests.py with --files naming the changed files relative to --root, since --changed asks Git; each test runs as its script with --self-test and its own empty --work folder, and a changed file no test depends on is reported as not covered."
   },
   {
     "id": "validate-project-setup",

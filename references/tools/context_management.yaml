@@ -6,6 +6,7 @@ tools:
     purpose: "Route other repositories' agent files from a project's routers, and expand one into the routers when asked."
     commands:
       run: "python scripts/context_management/agents_files.py [--project-root <project-root>] [--input <input>] [--schema]"
+      self_test: "python scripts/context_management/agents_files.py --self-test --work <work>"
     tags: [implementation, runtime]
     lint: none
     usage: references/context_management/agents-files.md
@@ -14,6 +15,7 @@ tools:
     purpose: "Check that this project's Claude Code and Codex hooks are installed as they should be, and that they fire."
     commands:
       run: "python scripts/context_management/check_hooks.py [--clients {claude|codex-cli|codex-vscode}...] [--project-root <project-root>] [--planned-python <planned-python>] [--print-expected {claude|codex}] [--install {claude|codex}] [--replace] [--apply] [--allow-git-changes] [--report <report>]"
+      self_test: "python scripts/context_management/check_hooks.py --self-test --work <work>"
     tags: [implementation]
     lint: none
     usage: references/context_management/hooks.md
@@ -22,6 +24,7 @@ tools:
     purpose: "Keep a harness's checkpoint as dated single entries inside a character budget, one JSON call at a time."
     commands:
       run: "python scripts/context_management/checkpoint.py [--project-root <project-root>] [--input <input>] [--schema]"
+      self_test: "python scripts/context_management/checkpoint.py --self-test --work <work>"
     tags: [implementation, runtime]
     lint: none
     usage: references/context_management/checkpoint.md
@@ -30,6 +33,7 @@ tools:
     purpose: "Answer Claude Code and Codex hook events from the project's records."
     commands:
       run: "python scripts/context_management/context_hooks.py [--harness {claude|codex}] [--project-root <project-root>] [--part {state|state2|checkpoint|rules|rules2}] [--allow-git-changes]"
+      self_test: "python scripts/context_management/context_hooks.py --self-test --work <work>"
     tags: [runtime]
     lint: none
     usage: references/context_management/hooks.md
@@ -38,14 +42,24 @@ tools:
     purpose: "Check that the file paths, functions and commands named in a project's agent instruction files still exist."
     commands:
       run: "python scripts/context_management/freshness.py [--project-root <project-root>]"
+      self_test: "python scripts/context_management/freshness.py --self-test --work <work>"
     tags: [implementation, runtime]
     lint: none
     usage: references/context_management/freshness.md
+  - name: git_guard
+    path: scripts/context_management/git_guard.py
+    purpose: "Tell whether a shell command runs a Git or gh command that could change something."
+    commands:
+      self_test: "python scripts/context_management/git_guard.py --self-test --work <work>"
+    tags: [runtime]
+    lint: none
+    usage: references/context_management/tool-call-refusals.md
   - name: tasks
     path: scripts/context_management/tasks.py
     purpose: "Keep a project's task list, context/TASKS.json, one JSON call at a time."
     commands:
       run: "python scripts/context_management/tasks.py [--project-root <project-root>] [--input <input>] [--schema]"
+      self_test: "python scripts/context_management/tasks.py --self-test --work <work>"
     tags: [implementation, runtime]
     lint: none
     usage: references/context_management/tasks.md

@@ -59,4 +59,4 @@ python scripts/testing/wslctl.py pull <path in home> --to <new host folder> --fo
 python scripts/testing/wslctl.py stop --folder <folder>
 ```
 
-Their tests, `scripts/tests/test_wsbctl.py` and `test_wslctl.py`, use stand-ins for `wsb` and `wsl.exe` and run on any system.
+Each has `--self-test --work <new folder>`, which uses stand-ins for `wsb` and `wsl.exe` and runs on any system.

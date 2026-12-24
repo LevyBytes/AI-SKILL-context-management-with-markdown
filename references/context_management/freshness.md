@@ -26,6 +26,7 @@ What it can get wrong: a path that another workspace folder happens to hold coun
 
 ```sh
 python context/scripts/freshness.py --project-root .
+python context/scripts/freshness.py --self-test --work <empty folder>
 ```
 
 It prints one `STALE` line per name and per out-of-date expanded copy, with the file and line, then a `SUMMARY` line with the files read, the names checked, not checked and stale, and the expanded copies out of date. It exits with 0 when nothing is stale, 1 when a name or an expanded copy is stale and 2 when it refuses the input.

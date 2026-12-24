@@ -42,7 +42,7 @@ The updater takes the time from the saved file's modification time, and a refres
 
 Both setup manifest templates set `context.document_frontmatter` to `true`, so the setup validator checks every declared Markdown document that shapes the project and the Document Type of each known kind. An existing project can turn the check on once its documents have headers. The standalone lint checks the fields of the documents named to it and exits with status 1 when it finds a problem. Both check the format of the time. A checkout can give a file a new modification time, so refresh the field whenever the document is edited.
 
-`scripts/tests/test_frontmatter.py` checks the 1023 and 1024 character limits, that the body and the file time are kept, that a refresh can be repeated and that `--all` refreshes only documents with a full header and never one behind a link; `test_custom_lint_frontmatter.py` checks that the lint only reads.
+`frontmatter.py --self-test --work <empty folder>`, run with the project's interpreter, checks the 1023 and 1024 character limits, that the body and the file time are kept, that a refresh can be repeated, that `--all` refreshes only documents with a full header and never one behind a link, and that the lint only reads.
 
 ## Related studies
 

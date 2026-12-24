@@ -7,10 +7,15 @@ features.py refuses any call it cannot carry out correctly, so its own writes pa
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
+import io
+import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
@@ -204,13 +209,233 @@ def lint(home: Path, docs: Path, verify_sources: bool = False, out: Callable[[st
     return 1 if problems else 0
 
 
+# Self-test: a tree written by the tool lints clean, and each hand edit below is reported under its code.
+
+def fixture(base: Path) -> tuple[Path, Path, Callable[..., dict[str, Any]]]:
+    home = base / "hub" / "Example_HUB"
+    docs = home / "context"
+    docs.mkdir(parents=True)
+    (home / ".git").mkdir()
+    project = base / "repos" / "inventory-tracking-with-sqlite"
+    (project / ".git").mkdir(parents=True)
+    log = base / "session.jsonl"
+    stamp = "2026-11-28T12:00:00.000Z"
+    records = [{"type": "user", "timestamp": stamp, "message": {"role": "user", "content": f"Rule {n} applies."}}
+               for n in range(200)]
+    log.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8", newline="\n")
+    day = tool.dt.datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone().date().isoformat()
+
+    def add(path: str, n: int, topic: str, subtopic: list[str]) -> dict[str, Any]:
+        return tool.run({"action": "add", "path": path, "status": "planned", "priority": "medium", "date": day,
+                         "source": {"log": log.as_posix(), "line": n + 1, "words": f"Rule {n} applies."},
+                         "topic": topic, "subtopic": subtopic, "tests": [], "text": f"Entry {n} works."}, home, docs)
+
+    for call in ({"action": "create", "path": "."}, {"action": "create", "path": str(project)}):
+        reply = tool.run(call, home, docs)
+        if not reply["ok"]:
+            raise AssertionError(reply)
+    for n in range(140):
+        reply = add(str(project) if n % 5 else ".", n, ["alpha", "beta"][n % 2], ["one", "two"][:1 + n % 2])
+        if not reply["ok"]:
+            raise AssertionError(reply)
+    return home, docs, add
+
+
+def run_lint(home: Path, docs: Path, verify: bool = False) -> tuple[int, list[str]]:
+    lines: list[str] = []
+    status = lint(home, docs, verify, lines.append)
+    return status, lines
+
+
+def edit(path: Path, old: str, new: str, count: int = 1) -> None:
+    text = path.read_text(encoding="utf-8")
+    if old not in text:
+        raise AssertionError(f"{path.name}: {old!r} not found")
+    path.write_bytes(text.replace(old, new, count).encode("utf-8"))
+
+
+def typed(path: Path, kind: str | None = None) -> None:
+    """Write a hand-made file holding only a Document Type, this tool's unless another is given."""
+    path.write_bytes(f"---\n{tool.TYPE_FIELD}: {json.dumps(kind or tool.DOCUMENT_TYPE)}\n---\n\n# Notes\n".encode("utf-8"))
+
+
+def self_test(work: Path) -> int:
+    work.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="lint-features-", dir=work) as folder:
+        base = Path(os.path.realpath(folder))
+        home, docs, _ = fixture(base)
+        status, lines = run_lint(home, docs)
+        if status != 0 or len(lines) != 1:
+            raise AssertionError("a tree written by the tool must lint clean:\n" + "\n".join(lines))
+        status, lines = run_lint(home, docs, verify=True)
+        if status != 0:
+            raise AssertionError("sources written by the tool must verify:\n" + "\n".join(lines))
+        # A log rewritten since it was cited verifies from the project's copies folder, wherever the manifest puts it.
+        live = base / "session.jsonl"
+        kept = live.read_bytes()
+        custom = home / "logs" / "copies"
+        custom.mkdir(parents=True)
+        (custom / live.name).write_bytes(kept)
+        live.write_bytes(b'{"type": "summary"}\n' + kept)   # every cited line moves down one
+        try:
+            lines = []
+            moved_status = lint(home, docs, True, lines.append)
+            copied_status = lint(home, docs, True, lines.append, log_copies=custom)
+            if moved_status != 1 or copied_status != 0:
+                raise AssertionError(f"--log-copies must verify a rewritten log's citations ({moved_status}, "
+                                     f"{copied_status}):\n" + "\n".join(lines[-5:]))
+        finally:
+            live.write_bytes(kept)
+        # A folder with the home document's name is reported, and the other documents are still checked.
+        home_doc = docs / tool.doc_name("", [])
+        aside = base / "home-document-aside"
+        home_doc.rename(aside)
+        home_doc.mkdir()
+        try:
+            lines = []
+            status = lint(home, docs, False, lines.append)
+        finally:
+            home_doc.rmdir()
+            aside.rename(home_doc)
+        if status != 1 or not any(line.startswith(f"FAILED   text: ") and home_doc.name in line for line in lines) \
+                or not lines[-1].startswith("SUMMARY"):
+            raise AssertionError("a home document that cannot be read must be reported:\n" + "\n".join(lines[-5:]))
+        clean = base / "clean"
+        shutil.copytree(docs, clean)
+        project_doc = f"Inventory_Tracking_Sqlite_{tool.KIND}.md"
+        alpha, beta = f"Inventory_Tracking_Sqlite_{tool.KIND}_alpha.md", f"Inventory_Tracking_Sqlite_{tool.KIND}_beta.md"
+        if not (docs / alpha).is_file() or not (docs / beta).is_file():
+            raise AssertionError("the fixture must break out by topic: " + ", ".join(p.name for p in docs.glob("*.md")))
+
+        def first_entry(name: str) -> str:
+            return next(line for line in (docs / name).read_text(encoding="utf-8").splitlines()
+                        if line.startswith(tool.ENTRY_HEAD))
+
+        def meta_edit(name: str, change: Callable[[dict[str, Any]], None]) -> None:
+            line = first_entry(name)
+            meta, text = tool.parse_entry(line, "")
+            change(meta)
+            edit(docs / name, line, tool.entry_line(meta, text))
+
+        def copy_entry(source: str, target: str) -> None:
+            text = (docs / target).read_text(encoding="utf-8")
+            (docs / target).write_bytes((text + first_entry(source) + "\n").encode("utf-8"))
+
+        cases: list[tuple[str, Callable[[], None], bool]] = [
+            ("name", lambda: typed(docs / f"{tool.KIND}_Bad-name.md"), False),
+            ("name", lambda: typed(docs / "notes.md"), False),
+            ("lines", lambda: (docs / alpha).write_bytes(((docs / alpha).read_text(encoding="utf-8")
+                                                          + "\n" * 100).encode("utf-8")), False),
+            ("chars", lambda: (docs / alpha).write_bytes(((docs / alpha).read_text(encoding="utf-8")
+                                                          + "x" * (tool.MAX_CHARS + 1) + "\n")
+                                                         .encode("utf-8")), False),
+            ("text", lambda: edit(docs / alpha, " works.", " works " + tool.EM_DASH + " well."), False),
+            ("frontmatter", lambda: edit(docs / alpha, 'topic: "alpha"', 'topic: "notes"'), False),
+            ("frontmatter", lambda: edit(docs / alpha, 'project: "inventory tracking sqlite"', 'project: "ledger"'), False),
+            ("frontmatter", lambda: edit(docs / project_doc, "---\n", '---\ntopic: "alpha"\n'), False),
+            ("frontmatter", lambda: edit(docs / project_doc, "path: ", "where: "), False),
+            ("frontmatter", lambda: edit(docs / project_doc, 'path: "', 'path: "\\u0000'), False),
+            ("frontmatter", lambda: edit(docs / tool.doc_name("", []), 'path: "."', 'path: "elsewhere"'), False),
+            ("entry", lambda: edit(docs / alpha, "\"status\": \"planned\"", "\"status\": \"maybe\""), False),
+            ("entry", lambda: edit(docs / alpha, tool.ENTRY_HEAD + "{", tool.ENTRY_HEAD + "{,"), False),
+            ("entry", lambda: edit(docs / project_doc, "## Topics", tool.ENTRY_HEAD + "{} --> stray\n\n## Topics"), False),
+            ("entry_path", lambda: meta_edit(alpha, lambda meta: meta.update(path="elsewhere")), False),
+            ("placement", lambda: copy_entry(beta, alpha), False),
+            ("subtopic", lambda: meta_edit(alpha, lambda meta: meta.update(subtopic=[])), False),
+            ("duplicate_id", lambda: meta_edit(beta, lambda meta: meta.update(
+                id=tool.parse_entry(first_entry(alpha), "")[0]["id"])), False),
+            ("route", lambda: (docs / f"Inventory_Tracking_Sqlite_{tool.KIND}_gamma.md").write_bytes(
+                (docs / alpha).read_text(encoding="utf-8").replace("alpha", "gamma").encode("utf-8")), False),
+            ("route", lambda: edit(docs / project_doc, f"({alpha})", f"(Inventory_Tracking_Sqlite_{tool.KIND}_delta.md)"),
+             False),
+            ("route_trigger", lambda: edit(docs / project_doc, f"({alpha}): Open when", f"({alpha}): Open whenever"), False),
+            ("source", lambda: meta_edit(alpha, lambda meta: meta["source"].update(line=999)), True),
+            ("edited", lambda: edit(docs / alpha, " works.", " works well."), False),
+            ("count", lambda: edit(docs / alpha, first_entry(alpha) + "\n", ""), False),
+            ("unrecorded", lambda: edit(docs / alpha, first_entry(alpha), first_entry(alpha) + "\n- Added by hand."), False),
+        ]
+        for code, change, verify in cases:
+            shutil.rmtree(docs)
+            shutil.copytree(clean, docs)
+            change()
+            status, lines = run_lint(home, docs, verify)
+            if status != 1 or not any(line.startswith(f"FAILED   {code}: ") for line in lines):
+                raise AssertionError(f"{code} not reported:\n" + "\n".join(lines))
+        # The size is the file's own: a document of exactly the limit without a final newline fits, and one more
+        # character does not.
+        for extra, reported in ((0, False), (1, True)):
+            shutil.rmtree(docs)
+            shutil.copytree(clean, docs)
+            text = (docs / alpha).read_text(encoding="utf-8")
+            (docs / alpha).write_bytes((text + "x" * (tool.MAX_CHARS + extra - len(text))).encode("utf-8"))
+            status, lines = run_lint(home, docs)
+            if any(line.startswith("FAILED   chars: ") for line in lines) != reported:
+                raise AssertionError(f"a document of {tool.MAX_CHARS + extra} characters without a final newline:\n"
+                                     + "\n".join(lines))
+        shutil.rmtree(docs)
+        shutil.copytree(clean, docs)
+        typed(docs / f"Notes_{tool.KIND}_other.md", "other")
+        status, lines = run_lint(home, docs)
+        if status != 0:
+            raise AssertionError("a document of another Document Type must be left to its own lint:\n" + "\n".join(lines))
+        shutil.rmtree(docs)
+        shutil.copytree(clean, docs)
+        main_doc = docs / tool.doc_name("", [])
+        main_doc.write_text(main_doc.read_text(encoding="utf-8").replace(
+            f'Document Type: "{tool.DOCUMENT_TYPE}"', 'Document Type: "other"', 1), encoding="utf-8", newline="\n")
+        status, lines = run_lint(home, docs)
+        if status != 1 or not any("Document Type" in line for line in lines):
+            raise AssertionError("the home document with a wrong Document Type must be reported:\n" + "\n".join(lines))
+        shutil.rmtree(docs)
+        shutil.copytree(clean, docs)
+        edit(docs / alpha, " works.", " works well.")
+        tool.run({"action": "frontmatter"}, home, docs)
+        status, lines = run_lint(home, docs, verify=True)
+        if status != 0 or '"manual edit"' not in (docs / alpha).read_text(encoding="utf-8"):
+            raise AssertionError("a hand edit the tool recorded must lint clean:\n" + "\n".join(lines))
+        shutil.rmtree(docs)
+        shutil.copytree(clean, docs)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            status = main(["--project-root", str(home)])
+        if status != 0 or not output.getvalue().startswith("SUMMARY  documents="):
+            raise AssertionError(output.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            status = main(["--project-root", str(base / "missing")])
+        if status != 2:
+            raise AssertionError("a missing docs folder must be refused")
+        # A project reached through a link is saved by its real folder's name, read as written: a $ in it is no variable.
+        dollar_real = base / "real$nosuchvariable"
+        (dollar_real / ".git").mkdir(parents=True)
+        dollar_link = base / "dollar-link"
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(dollar_real), str(dollar_link))
+        else:
+            dollar_link.symlink_to(dollar_real, target_is_directory=True)
+        created = tool.run({"action": "create", "path": str(dollar_link)}, home, docs)
+        if not created.get("ok") or not created["path"].endswith("real$nosuchvariable"):
+            raise AssertionError(f"a project reached through a link must be created: {created}")
+        status, lines = run_lint(home, docs)
+        if status != 0:
+            raise AssertionError("a saved path holding $ must lint clean:\n" + "\n".join(lines))
+    print(f"PASS clean tree, {len(cases)} hand edits reported, command line")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--project-root", type=Path, help="the home project's folder")
     parser.add_argument("--docs", default="context", help="the documents' folder, relative to the project root")
     parser.add_argument("--verify-sources", action="store_true", help="also check every source against its session log, or its copy in work/codex_sessions once the log was rewritten")
     parser.add_argument("--log-copies", type=Path, help="the session log copies folder, relative to the project root, when the manifest's context.session_log_copies is not work/codex_sessions")
+    parser.add_argument("--self-test", action="store_true", help="run the self-test on sample projects")
+    parser.add_argument("--work", type=Path, help="an approved folder for the self-test's sample files")
     args = parser.parse_args(argv)
+    if args.self_test:
+        if args.work is None:
+            parser.error("--self-test needs --work")
+        return self_test(args.work)
     if args.project_root is None:
         parser.error("--project-root is required")
     home = Path(os.path.realpath(args.project_root))

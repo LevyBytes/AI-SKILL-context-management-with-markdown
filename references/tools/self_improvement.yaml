@@ -6,6 +6,7 @@ tools:
     purpose: "Save the English transcripts YouTube serves for one video, as JSON with timestamps, for research."
     commands:
       run: "python scripts/self_improvement/research/YouTube_transcript/yt_transcript.py [<video>] [--list] [--out-dir <out-dir>] [--name <name>] [--channel-name <channel-name>] [--print]"
+      self_test: "python scripts/self_improvement/research/YouTube_transcript/yt_transcript.py --self-test --work <work>"
     tags: [design]
     lint: none
     usage: references/self-improvement-research.md
@@ -17,6 +18,7 @@ tools:
       test: "python scripts/self_improvement/research/studies/api_keys.py test [--keys <keys>] [--platform {core|openalex|semanticscholar|s2}] [--name <name>]"
       list: "python scripts/self_improvement/research/studies/api_keys.py list [--keys <keys>]"
       remove: "python scripts/self_improvement/research/studies/api_keys.py remove [--keys <keys>] [--platform {core|openalex|semanticscholar|s2}] [--name <name>] [--confirm-removal]"
+      self_test: "python scripts/self_improvement/research/studies/api_keys.py --self-test --work <work>"
     tags: [design]
     lint: none
     usage: references/research-api-keys.md
@@ -25,6 +27,7 @@ tools:
     purpose: "Save one study, opinion or documentation page into the research store, with its records and summary."
     commands:
       run: "python scripts/self_improvement/research/studies/study_fetch.py [<study>] [--out-dir <out-dir>] [--field <field>] [--kind {documentation|opinion|study}] [--name <name>] [--title <title>] [--page <page>] [--page-address {declared|served}] [--add-file <add-file>]... [--add-file-as <name> <path>]... [--downloaded-from <address>] [--confirmed <who-and-why>] [--copy-version {published|accepted manuscript|preprint|unknown}] [--no-document] [--links <links>] [--keys <keys>] [--check-keys] [--without-body] [--plan]"
+      self_test: "python scripts/self_improvement/research/studies/study_fetch.py --self-test --work <work>"
     tags: [design]
     lint: none
     usage: references/research-store.md
@@ -48,6 +51,7 @@ tools:
       close: "python scripts/self_improvement/research/studies/study_queue.py close --queue <queue> --work <number> --state <state> --why <why>"
       status: "python scripts/self_improvement/research/studies/study_queue.py status --queue <queue>"
       report: "python scripts/self_improvement/research/studies/study_queue.py report --queue <queue>"
+      self_test: "python scripts/self_improvement/research/studies/study_queue.py --self-test --work <work>"
     tags: [design]
     lint: none
     usage: references/study-queue.md
@@ -56,6 +60,7 @@ tools:
     purpose: "Read the text shown in one area of a video, frame by frame, into one log with the time each line was first seen."
     commands:
       run: "python scripts/self_improvement/research/video_text/read_text_from_video.py [<video>...] [--region <x,y,width,height>]... [--region-resolution <size>] [--frame-step <n>] [--from <seconds>] [--to <seconds>] [--start <time>]... [--output <folder>] [--force] [--language <code>] [--text {auto|light|dark}] [--layout {block|sparse|column|line}] [--scale <n>] [--min-confidence <0-100>] [--min-frames <n>] [--ffmpeg <file>] [--ffprobe <file>] [--tesseract <file>] [--tessdata <folder>] [--software-decode] [--check] [--json] [--quiet]"
+      self_test: "python scripts/self_improvement/research/video_text/read_text_from_video.py --self-test --work <work>"
     tags: [design]
     lint: none
     usage: references/text-from-video.md

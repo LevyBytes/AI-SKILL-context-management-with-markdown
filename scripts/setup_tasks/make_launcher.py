@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,49 @@ def build(root: Path, args: argparse.Namespace) -> Any:
     return plan
 
 
+def self_test(folder: Path, expect: P.Expect) -> None:
+    root = P.sample_project(folder / "first")
+    launcher = "open_Sample_vscode.cmd"
+    P.check_task(expect, build, root, parse_args([]), {launcher})
+    text = (root / launcher).read_text(encoding="utf-8")
+    expect("launcher_written", r"%~dp0_workspace\project.code-workspace" in text and r"%~dp0work\temp" in text
+           and not P.V.TEMPLATE_PLACEHOLDER.search(text), "the launcher names the workspace and the temp folder")
+    status, _ = P.attempt(build, root, parse_args(["--code-exe", r"C:\VS Code\Code.exe"]))
+    expect("launcher_kept", status == 2 and (root / launcher).read_text(encoding="utf-8") == text,
+           "a launcher that differs is never overwritten")
+    (root / launcher).unlink()
+    made, _ = P.attempt(build, root, parse_args(["--code-exe", r"C:\VS Code\Code.exe"]))
+    again, lines = P.attempt(build, root, parse_args([]))
+    expect("code_exe_kept", made == 0 and again == 0 and any(line.startswith("KEEP") for line in lines),
+           "a launcher that names its Code.exe matches again without --code-exe")
+    # A folder may have a % in its name, which CMD would read as the start of a variable.
+    marked = P.sample_project(folder / "marked")
+    odd = marked / "_workspace" / "notes%TEMP%.code-workspace"
+    (marked / P.DEFAULT_WORKSPACE).rename(odd)
+    status, _ = P.attempt(build, marked, parse_args(["--temp-folder", "work/50%OFF%"]))
+    text = (marked / launcher).read_text(encoding="utf-8")
+    shown = ""
+    if os.name == "nt":   # what CMD itself makes of the two lines, without starting VS Code
+        lines = [line for line in text.splitlines() if line.startswith(('set "WS=', 'set "CLAUDE_CODE_TMPDIR='))]
+        probe = marked / "probe.cmd"
+        probe.write_bytes("\n".join(["@echo off", *lines, 'echo "%WS%" "%CLAUDE_CODE_TMPDIR%"', ""]).encode("utf-8"))
+        shown = subprocess.run([os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", str(probe)], capture_output=True, text=True,
+                               creationflags=subprocess.CREATE_NO_WINDOW).stdout
+    expect("percent_kept", status == 0 and r"_workspace\notes%%TEMP%%.code-workspace" in text and r"work\50%%OFF%%" in text
+           and (os.name != "nt" or f'"{odd}" "{marked / "work" / "50%OFF%"}"' in shown),
+           f"a % in the workspace's or the temp folder's name reaches VS Code as it is {shown.strip()}")
+    prefixed = root.rename(root.with_name("Mine_Sample"))
+    (prefixed / launcher).unlink()
+    status, _ = P.attempt(build, prefixed, parse_args(["--name-prefix", "Mine_"]))
+    wrong, _ = P.attempt(build, prefixed, parse_args(["--name-prefix", "Other_"]))
+    expect("prefix_left_out", status == 0 and wrong == 2 and [path.name for path in prefixed.glob("*.cmd")] == [launcher],
+           "the launcher's name leaves the owner's prefix out, and a prefix the folder lacks is refused")
+    root = prefixed.rename(root)
+    (root / P.DEFAULT_WORKSPACE).unlink()
+    status, _ = P.attempt(build, root, parse_args([]))
+    expect("workspace_required", status == 2, "a project without a workspace file is refused")
+
+
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = P.parser(__doc__, workspace=True, prefix=True)
     parser.add_argument("--temp-folder", default=P.TEMP_FOLDERS["claude"], help="Claude Code's temp folder in the project")
@@ -54,4 +98,4 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 
 if __name__ == "__main__":
-    raise SystemExit(P.main(parse_args(None), build))
+    raise SystemExit(P.main(parse_args(None), build, self_test))

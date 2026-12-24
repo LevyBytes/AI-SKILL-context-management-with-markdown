@@ -71,4 +71,4 @@ The [hooks](hooks.md) send the entries, and `verify` finds them, from the debrie
 python context/scripts/custom_lint_debrief.py --project-root . --verify-sources
 ```
 
-The skill tests them with `scripts/tests/test_debrief.py` and `test_custom_lint_debrief.py`.
+Each script has `--self-test --work <approved folder>`, which builds its samples in a temporary folder there.

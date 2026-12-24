@@ -3,6 +3,7 @@
 
 Usage:
   copy_tools.py --project-root <folder with CLAUDE.md or AGENTS.md> [--docs context] [--apply]   plan, or write the copies
+  copy_tools.py --self-test --work <folder>
 
 A project tool is a script whose TOOL_MAP says "project": True, one that works on the project's own files; this script,
 which runs from the skill, is the one exception. Each project tool is copied unchanged to <docs>/scripts/, and the
@@ -25,6 +26,10 @@ import argparse
 import ast
 import os
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 TOOL_MAP = {
@@ -186,18 +191,120 @@ def run(root: Path, docs: str, write: bool, out=print) -> int:
     return 0
 
 
+def self_test(work: Path) -> int:
+    work.mkdir(parents=True, exist_ok=True)
+    results: list[tuple[str, bool, str]] = []
+
+    def expect(code: str, condition: bool, detail: str) -> None:
+        results.append((code, condition, detail))
+
+    temporary = Path(tempfile.mkdtemp(prefix="copy-tools-", dir=work))
+    try:
+        base = SKILL / "scripts"
+        marked = sorted(path.relative_to(base).as_posix() for path in base.rglob("*.py")
+                        if not SKIPPED_FOLDERS.intersection(path.relative_to(base).parts)
+                        and (tool_map(path) or {}).get("project") is True)
+        wanted = {"context_management/features.py", "owner-decisions.py", "recycle.py", "session-log-copy.py",
+                  "tool_map.py", "document_metadata/frontmatter.py", "context_management/tasks.py"}
+        expect("copy_project_tools", list(SCRIPTS) == [name for name in marked if name != SELF]
+               and wanted <= set(SCRIPTS) and SELF not in SCRIPTS and "initialize-project.py" not in SCRIPTS,
+               f"every script whose TOOL_MAP marks it a project tool is copied, except this one ({len(SCRIPTS)} scripts, "
+               f"{len(MANUALS)} manuals)")
+        usages = {str((tool_map(base / name) or {}).get("usage", "")).removeprefix("references/") for name in SCRIPTS}
+        expect("copy_manuals", set(MANUALS) == usages | set(EXTRA_MANUALS),
+               "each project tool's usage manual is copied, with rule-metadata.md, codex-compaction-prompt.md, "
+               "tool-call-refusals.md, several-sessions.md and features-hand-edits.md")
+        root = temporary / "Project"
+        root.mkdir()
+        (root / "CLAUDE.md").write_text("# Router\n", encoding="utf-8", newline="\n")
+        quiet: list[str] = []
+        status = run(root, "context", True, quiet.append)
+        made = copies()
+        same = all((root / "context" / name).read_bytes() == data for name, data in made.items())
+        scripts = all((root / "context" / "scripts" / Path(name).name).read_bytes() == (base / name).read_bytes()
+                      for name in SCRIPTS)
+        expect("copy_create", status == 0 and same and scripts and len(made) == len(SCRIPTS) + len(MANUALS)
+               and quiet[0].startswith("CREATE   context/"),
+               f"the context folder is made, every script copied byte for byte and every manual copied (exit {status}, "
+               f"{len(made)} files)")
+        broken = []
+        for name in MANUALS:
+            copy = root / "context" / "manuals" / Path(name).name
+            text = copy.read_text(encoding="utf-8")
+            for match in LINK.finditer(text):
+                target = match.group(2).partition("#")[0]
+                if target and not re.match(r"^[a-z][a-z0-9+.-]*:", target, re.I) and not (copy.parent / target).exists():
+                    broken.append(f"{copy.name}: {match.group(2)}")
+        features = (root / "context" / "manuals" / "features.md").read_text(encoding="utf-8")
+        expect("copy_links", not broken and "](../scripts/features.py)" in features and "../../scripts" not in features,
+               f"every relative link in a copied manual reaches a copy (broken {broken[:3]})")
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        silent = []
+        for name in SCRIPTS:
+            copy = root / "context" / "scripts" / Path(name).name
+            answer = subprocess.run([sys.executable, "-X", "utf8", "-I", "-B", str(copy), "--help"], capture_output=True,
+                                    text=True, env=env, creationflags=flags, cwd=root, timeout=120)
+            if answer.returncode != 0:
+                silent.append(f"{copy.name}: exit {answer.returncode}")
+        expect("copy_runs", not silent, f"every copied script answers --help from the copy folder (failed {silent[:3]})")
+        lines: list[str] = []
+        status = run(root, "context", False, lines.append)
+        expect("copy_keep", status == 0 and all(line.startswith(("KEEP", "PLAN")) for line in lines),
+               "a second plan keeps every copy and writes nothing")
+        script = root / "context" / "scripts" / "features.py"
+        script.write_bytes(b"# a different copy\n")
+        lines = []
+        status = run(root, "context", False, lines.append)
+        planned = script.read_bytes() == b"# a different copy\n"
+        status_apply = run(root, "context", True, lines.append)
+        expect("copy_update", status == 0 and status_apply == 0 and planned and script.read_bytes() == made["scripts/features.py"]
+               and any(line.startswith("UPDATE") and "scripts/features.py" in line for line in lines),
+               "a copy that differs from the skill is planned as an update, left alone by the plan and copied again on --apply")
+        written = sorted(path.relative_to(root / "context").as_posix() for path in (root / "context").rglob("*") if path.is_file())
+        expect("copy_only_copies", written == sorted(made), f"the script writes the copies and no other file ({len(written)} files)")
+        bare = temporary / "NoRouter"
+        bare.mkdir()
+        lines = []
+        refused = run(bare, "context", True, lines.append)
+        codex = temporary / "CodexOnly"
+        codex.mkdir()
+        (codex / "AGENTS.md").write_text("# Router\n", encoding="utf-8", newline="\n")
+        accepted = run(codex, "context", False, [].append)
+        expect("copy_router_folder", refused == 2 and not (bare / "context").exists() and accepted == 0
+               and not (codex / "context").exists(),
+               "a folder without CLAUDE.md or AGENTS.md is refused with nothing written; one with only AGENTS.md is planned")
+        outside = run(root, "../elsewhere", True, [].append)
+        expect("copy_docs_inside", outside == 2 and not (temporary / "elsewhere").exists(),
+               "a context folder outside the project is refused")
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
+    for code, condition, detail in results:
+        print(f"{'PASSED' if condition else 'FAILED':8} {code}: {detail}")
+    failed = sum(1 for _, condition, _ in results if not condition)
+    print(f"SUMMARY passed={len(results) - failed} failed={failed}")
+    return 1 if failed else 0
+
+
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--project-root", type=Path, help="the project's folder, the one that holds its CLAUDE.md or AGENTS.md")
     parser.add_argument("--docs", default="context", help="the project's context folder, relative to the project root")
     parser.add_argument("--apply", action="store_true", help="write the copies; without it, only print the plan")
+    parser.add_argument("--self-test", action="store_true", help="run the self-test on sample projects")
+    parser.add_argument("--work", type=Path, help="an approved folder for the self-test's sample files")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.self_test:
+        if args.work is None:
+            print("FAILED   self_test_work: --self-test needs --work, an approved folder for its sample files")
+            return 2
+        return self_test(args.work)
     if args.project_root is None:
-        print("REFUSED  --project-root is required")
+        print("REFUSED  --project-root is required unless --self-test is used")
         return 2
     root = Path(os.path.abspath(args.project_root))
     if not root.is_dir():

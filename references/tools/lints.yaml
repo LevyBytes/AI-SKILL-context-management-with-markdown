@@ -6,6 +6,7 @@ tools:
     purpose: "Lint recycled files: every task folder's recycle list still matches what it holds, and no project text still names a recycled path."
     commands:
       run: "python scripts/lints/custom_lint_recycle.py [--root <root>] [--work-root <work-root>] [--also-root <also-root>]... [--exclude <exclude>]..."
+      self_test: "python scripts/lints/custom_lint_recycle.py --self-test --work <work>"
     tags: [implementation]
     lint: none
     usage: references/recycling.md
@@ -14,6 +15,7 @@ tools:
     purpose: "Lint a tool map: it must match the tools in its folder, and every tool with an entry point must declare TOOL_MAP."
     commands:
       run: "python scripts/lints/custom_lint_tools.py [--root <root>] [--scripts <scripts>]... [--map <map>]"
+      self_test: "python scripts/lints/custom_lint_tools.py --self-test --work <work>"
     tags: [implementation]
     lint: none
     usage: references/tool-map.md

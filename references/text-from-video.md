@@ -1,6 +1,6 @@
 # Text from video
 
-Open when reading the text shown in a video, such as a recorded console, terminal or log window, burned-in captions or an on-screen counter, into a log with the time each line first appeared: checking that ffmpeg and Tesseract are present, choosing the area, the frame step and where the results go, reading the log and the report, or running the script's test.
+Open when reading the text shown in a video, such as a recorded console, terminal or log window, burned-in captions or an on-screen counter, into a log with the time each line first appeared: checking that ffmpeg and Tesseract are present, choosing the area, the frame step and where the results go, reading the log and the report, or running the script's self-test.
 
 ## When to use it
 
@@ -78,9 +78,9 @@ Exit status: 0 done, 1 the reading failed, 2 the command line is wrong, 3 a requ
 
 The report and the result file record absolute paths: each video, the output folder and the programs found, which can hold a user name. Remove them, or share only the log, before publishing a sample.
 
-## Tests
+## Self-test
 
-`scripts/tests/test_read_text_from_video.py` runs the script's checks and removes its samples afterward. With no outside program it checks the command line, area scaling, frame times from the video's packets, rounding, telling light from dark text, preparing the picture Tesseract reads, turning Tesseract's word table into lines, following lines from frame to frame and the report of a missing requirement.
+`--self-test --work <empty folder>` runs the script's checks under that folder and removes its samples afterward. With no outside program it checks the command line, area scaling, frame times from the video's packets, rounding, telling light from dark text, preparing the picture Tesseract reads, turning Tesseract's word table into lines, following lines from frame to frame and the report of a missing requirement.
 
 With ffmpeg 7 or newer and its `drawtext` filter, the system's Georgia, Arial, Times New Roman, Verdana and Segoe UI or their DejaVu or Liberation stand-ins, and Tesseract with English, it also makes a video of five lines in proportional typefaces, dark on light, and the same video negated, and reads them. The 5 lines must come in order with exact first frames and text within the script's own 20% likeness, at every frame and at one in 15. It also checks `--check` and the refusal of a folder that holds results. Without those programs or typefaces, the video cases are reported as skipped.
 

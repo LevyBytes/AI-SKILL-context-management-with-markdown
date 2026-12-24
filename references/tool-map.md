@@ -15,7 +15,7 @@ A model choosing a tool needs its commands, the kind of work it serves, the lint
 Each entry has `name`, `path`, `purpose`, `commands`, `tags`, `lint` and `usage`.
 
 - `purpose` is the first line of the script's docstring.
-- `commands` comes from the script's own argparse parser: one command per subcommand, or `run` when it has none, and `self_test` when it has `--self-test`. Placeholders are the parser's names in angle brackets, one for each value an option takes; an optional part is in brackets, and `...` marks a part that can repeat. An option that the script's entry point sets itself, such as a lint wrapper's `--lint`, is left out.
+- `commands` comes from the script's own argparse parser: one command per subcommand, or `run` when it has none, and `self_test` when it has `--self-test`. A module that other scripts import, whose parser requires `--self-test`, has only `self_test`. Placeholders are the parser's names in angle brackets, one for each value an option takes; an optional part is in brackets, and `...` marks a part that can repeat. An option that the script's entry point sets itself, such as a lint wrapper's `--lint`, is left out.
 - `tags`, `lint` and `usage` come from the script's `TOOL_MAP`. `tags` uses the rule metadata values `design`, `implementation` and `runtime`, in that order, as [rule metadata](rule-metadata.md) explains. `lint` names the `custom_lint_<subject>` lint that checks the tool's result, or `none`. `usage` links the reference that explains the tool, instead of putting prose in the map.
 
 `TOOL_MAP` also holds `skill`, the skill the tool comes from, and `project`, whether the tool works on the project's own files, such as its decision record or feature documents. A project's own tools declare `TOOL_MAP` too, so a project's map is built the same way.
@@ -26,8 +26,7 @@ Each entry has `name`, `path`, `purpose`, `commands`, `tags`, `lint` and `usage`
 
 - `tool_map.py write --root <root> --scripts <tool folder> [--scripts <tool folder>]... --out <map>` maps every script under each tool folder that declares `TOOL_MAP`. The first folder's tools are split as above; each further folder's tools go in one map of their own, `<map folder>/<map name>/<folder path with _ for />.yaml`, which the main map lists under `maps:`. It reads a script's parser by running its entry point with argparse's `parse_args` caught, so the script stops before it does any work. It writes nothing when a script fails, such as one with an entry point and no `TOOL_MAP`.
 - `custom_lint_tools.py --root <root> [--scripts <folder>]... [--map <map>]` builds the map in memory again from the same folders and fails when the file differs, when a script with an entry point has no `TOOL_MAP`, or when a field is wrong. In a skill it uses `scripts/` and `references/tools.yaml` by default, and also requires each `usage` reference to exist.
-- Neither lists a `tests` folder, whose files are no tools, or a script that declares `TOOL_MAP` but has no entry point, such as `git_guard.py`, which other tools import.
-- Their tests are `scripts/tests/test_tool_map.py` and `test_custom_lint_tools.py`.
+- Each has `--self-test --work <folder>`.
 
 After changing a tool's arguments, docstring or `TOOL_MAP`, run `write` again; the lint fails until the map matches.
 

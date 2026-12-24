@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,51 @@ def build(root: Path, args: argparse.Namespace) -> Any:
     return plan
 
 
+def self_test(folder: Path, expect: P.Expect) -> None:
+    extra = folder / "extra"
+    extra.mkdir()
+    root = P.sample_project(folder / "first")
+    args = parse_args(["--folder", str(extra), "--name", "Extra", "--harness", "claude", "--harness", "codex"])
+    P.check_task(expect, build, root, args, {P.DEFAULT_WORKSPACE, *P.SETTINGS_FILES.values()})
+    data = P.read_json(root / P.DEFAULT_WORKSPACE)
+    claude = P.read_json(root / P.SETTINGS_FILES["claude"])
+    codex = tomllib.loads((root / P.SETTINGS_FILES["codex"]).read_text(encoding="utf-8"))
+    expect("folder_added", [entry["name"] for entry in data["folders"]] == ["Sample", "Extra"]
+           and claude == {"permissions": {"additionalDirectories": [str(extra)]}}
+           and codex == {"sandbox_workspace_write": {"writable_roots": [str(extra)]}},
+           "the folder is in the workspace and both agents' settings, which gain nothing else")
+
+    # Two folders under one label, neither with a name of its own: the one already listed only gains the agent's access.
+    root = P.sample_project(folder / "twice")
+    for name in ("first", "second"):
+        (root / name / "lib").mkdir(parents=True)
+    listed = P.read_json(root / P.DEFAULT_WORKSPACE)
+    listed["folders"] += [{"path": "../first/lib"}, {"path": "../second/lib"}]
+    (root / P.DEFAULT_WORKSPACE).write_bytes(P.I.json_bytes(listed))
+    status, lines = P.attempt(build, root, parse_args(["--folder", "first/lib", "--harness", "claude"]))
+    expect("same_label_twice", status == 0 and P.read_json(root / P.DEFAULT_WORKSPACE) == listed and P.read_json(
+        root / P.SETTINGS_FILES["claude"])["permissions"]["additionalDirectories"] == [str(root / "first" / "lib")],
+        f"a listed folder is found by its path, also when another one has its label ({lines[-1:]})")
+
+    root = P.sample_project(folder / "claude")
+    settings = root / P.SETTINGS_FILES["claude"]
+    settings.parent.mkdir()
+    settings.write_bytes(P.I.json_bytes({"model": "kept", "permissions": {"additionalDirectories": ["elsewhere"]}}))
+    status, _ = P.attempt(build, root, parse_args(["--folder", str(extra)]))
+    expect("harness_found", status == 0 and not (root / ".codex").exists() and P.read_json(settings) == {
+        "model": "kept", "permissions": {"additionalDirectories": ["elsewhere", str(extra)]}},
+        "without --harness only the settings the project has are changed, and what they hold stays")
+
+    root = P.sample_project(folder / "refused")
+    before = P.files(root)
+    missing, _ = P.attempt(build, root, parse_args(["--folder", str(folder / "absent")]))
+    no_harness, _ = P.attempt(build, root, parse_args(["--folder", str(extra)]))
+    unchanged = P.files(root) == before
+    only, _ = P.attempt(build, root, parse_args(["--folder", str(extra), "--workspace-only"]))
+    expect("refusals", missing == 2 and no_harness == 2 and unchanged and only == 0,
+           "a missing folder and a project with no agent settings are refused; --workspace-only needs no settings")
+
+
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = P.parser(__doc__, workspace=True)
     parser.add_argument("--folder", help="the existing folder to add, absolute or relative to the project folder")
@@ -55,4 +101,4 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 
 if __name__ == "__main__":
-    raise SystemExit(P.main(parse_args(None), build))
+    raise SystemExit(P.main(parse_args(None), build, self_test))

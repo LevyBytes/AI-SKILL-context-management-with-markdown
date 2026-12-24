@@ -6,6 +6,7 @@ tools:
     purpose: "Lint blocker documents for what hand edits can break and blockers.py never writes: names, the line limit, frontmatter, entry metadata and placement, related files, ids and routes."
     commands:
       run: "python scripts/context_management/custom_lint_blockers.py [--project-root <project-root>] [--docs <docs>] [--verify-sources] [--log-copies <log-copies>]"
+      self_test: "python scripts/context_management/custom_lint_blockers.py --self-test --work <work>"
     tags: [implementation]
     lint: none
     usage: references/context_management/blockers.md
@@ -14,6 +15,7 @@ tools:
     purpose: "Lint debrief documents for what hand edits can break and debrief.py never writes: names, the line limit, frontmatter, entry metadata and placement, the files each entry is about, ids and routes."
     commands:
       run: "python scripts/context_management/custom_lint_debrief.py [--project-root <project-root>] [--docs <docs>] [--verify-sources] [--log-copies <log-copies>]"
+      self_test: "python scripts/context_management/custom_lint_debrief.py --self-test --work <work>"
     tags: [implementation]
     lint: none
     usage: references/context_management/debrief.md
@@ -22,6 +24,7 @@ tools:
     purpose: "Lint definition documents for what hand edits can break and definitions.py never writes: names, the line limit, frontmatter, entry metadata and placement, ids, terms and routes."
     commands:
       run: "python scripts/context_management/custom_lint_definitions.py [--project-root <project-root>] [--docs <docs>] [--verify-sources] [--log-copies <log-copies>]"
+      self_test: "python scripts/context_management/custom_lint_definitions.py --self-test --work <work>"
     tags: [implementation]
     lint: none
     usage: references/context_management/definitions.md
@@ -30,6 +33,7 @@ tools:
     purpose: "Lint feature documents for what hand edits can break and features.py never writes: names, the line limit, frontmatter, entry metadata and placement, ids and routes."
     commands:
       run: "python scripts/context_management/custom_lint_features.py [--project-root <project-root>] [--docs <docs>] [--verify-sources] [--log-copies <log-copies>]"
+      self_test: "python scripts/context_management/custom_lint_features.py --self-test --work <work>"
     tags: [implementation]
     lint: none
     usage: references/context_management/features.md
@@ -38,6 +42,7 @@ tools:
     purpose: "Lint gotcha documents for what hand edits can break and gotcha.py never writes: names, the line limit, frontmatter, entry metadata and failure modes, placement, related files, ids and routes."
     commands:
       run: "python scripts/context_management/custom_lint_gotcha.py [--project-root <project-root>] [--docs <docs>] [--verify-sources] [--log-copies <log-copies>]"
+      self_test: "python scripts/context_management/custom_lint_gotcha.py --self-test --work <work>"
     tags: [implementation]
     lint: none
     usage: references/context_management/gotcha.md
@@ -46,6 +51,7 @@ tools:
     purpose: "Lint universal rule documents for what hand edits can break and universal.py never writes: names, the line limit, frontmatter, entry metadata and placement, ids and routes."
     commands:
       run: "python scripts/context_management/custom_lint_universal.py [--project-root <project-root>] [--docs <docs>] [--verify-sources] [--log-copies <log-copies>]"
+      self_test: "python scripts/context_management/custom_lint_universal.py --self-test --work <work>"
     tags: [implementation]
     lint: none
     usage: references/context_management/universal.md
@@ -54,6 +60,7 @@ tools:
     purpose: "Lint vulnerability documents for what hand edits can break and vulnerabilities.py never writes: names, the line limit, frontmatter, entry metadata and placement, related files, ids and routes."
     commands:
       run: "python scripts/context_management/custom_lint_vulnerabilities.py [--project-root <project-root>] [--docs <docs>] [--verify-sources] [--log-copies <log-copies>]"
+      self_test: "python scripts/context_management/custom_lint_vulnerabilities.py --self-test --work <work>"
     tags: [implementation]
     lint: none
     usage: references/context_management/vulnerabilities.md
