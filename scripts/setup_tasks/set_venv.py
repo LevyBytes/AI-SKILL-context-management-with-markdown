@@ -53,6 +53,15 @@ def self_test(folder: Path, expect: P.Expect) -> None:
     status, _ = P.attempt(build, root, parse_args(["--venv", str(other)]))
     expect("switch_refused", status == 2 and P.files(root) == before, "another venv in the workspace is a conflict")
 
+    outcomes = []   # VS Code also takes the venv's folder, or the folder its interpreter is in
+    for number, named in enumerate((str(venv), str(Path(V.venv_interpreter(str(venv))).parent), str(other), "python")):
+        shown = P.sample_project(folder / f"folder-{number}", {"python.defaultInterpreterPath": named})
+        held = P.files(shown)
+        status, _ = P.attempt(build, shown, parse_args(["--venv", str(venv)]))
+        outcomes.append((status, P.files(shown) == held))
+    expect("folder_form", outcomes == [(0, True), (0, True), (2, True), (2, True)],
+           f"a workspace that names the venv by its folder keeps that, and another venv's folder or a bare python is a conflict {outcomes}")
+
     # On Linux both venvs' python can be a link to one base Python; they are still two venvs.
     real, base = os.path.realpath, str(folder / "base" / "python")
     ours = {os.path.normcase(V.venv_interpreter(str(path))) for path in (venv, other)}

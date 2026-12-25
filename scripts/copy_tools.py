@@ -160,9 +160,15 @@ def plan(root: Path, docs: str) -> tuple[dict[Path, bytes], list[tuple[str, str]
 def apply(writes: dict[Path, bytes]) -> None:
     for path, data in writes.items():
         path.parent.mkdir(parents=True, exist_ok=True)
-        staged = path.with_name(path.name + ".copying")
-        staged.write_bytes(data)
-        os.replace(staged, path)
+        # A new name each time, so that nothing already there, such as a link that leads outside the project, is written to.
+        staged = path.with_name(f"{path.name}.{os.urandom(4).hex()}.copying")
+        try:
+            with open(staged, "xb") as handle:
+                handle.write(data)
+            os.replace(staged, path)
+        except OSError:
+            staged.unlink(missing_ok=True)
+            raise
 
 
 def run(root: Path, docs: str, write: bool, out=print) -> int:
@@ -254,6 +260,10 @@ def self_test(work: Path) -> int:
                "a second plan keeps every copy and writes nothing")
         script = root / "context" / "scripts" / "features.py"
         script.write_bytes(b"# a different copy\n")
+        # What stands under a temporary name can be a link; a hard link shows it without Windows rights.
+        mine, planted = temporary / "mine.txt", script.with_name(script.name + ".copying")
+        mine.write_bytes(b"mine")
+        os.link(mine, planted)
         lines = []
         status = run(root, "context", False, lines.append)
         planned = script.read_bytes() == b"# a different copy\n"
@@ -261,6 +271,9 @@ def self_test(work: Path) -> int:
         expect("copy_update", status == 0 and status_apply == 0 and planned and script.read_bytes() == made["scripts/features.py"]
                and any(line.startswith("UPDATE") and "scripts/features.py" in line for line in lines),
                "a copy that differs from the skill is planned as an update, left alone by the plan and copied again on --apply")
+        expect("copy_never_through_a_link", mine.read_bytes() == b"mine" and planted.read_bytes() == b"mine",
+               "a file that stands under a temporary name is never written to")
+        planted.unlink()
         written = sorted(path.relative_to(root / "context").as_posix() for path in (root / "context").rglob("*") if path.is_file())
         expect("copy_only_copies", written == sorted(made), f"the script writes the copies and no other file ({len(written)} files)")
         bare = temporary / "NoRouter"

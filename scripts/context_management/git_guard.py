@@ -53,6 +53,21 @@ TEXT_WRAPPERS = {"watch", "parallel", "env"}   # these also take a whole command
 # These join their arguments and read the text again, as eval does, so that a space inside an argument separates words too.
 REREADERS = {"ssh", "wsl", "powershell", "pwsh", "watch", "parallel", "start", "start-process", "saps"}
 RUNNERS = GUARDED | WRAPPERS | SHELLS.keys()
+STARTS = {"start", "start-process", "saps"}
+# The options of a wrapper or shell that stand alone, as letters and as long names. Any other can take the next word as its value,
+# as in env -u echo git push, where echo is no program.
+SHELL_LETTERS = "abcefhiklmnprstuvxBCEHPT"
+ALONE = {"sudo": "ABbEeHiKklNnPSsVv", "doas": "Lns", "env": "0iv", "time": "apqvV", "timeout": "fpv", "nice": "0123456789", "ionice": "t",
+         "xargs": "0eiloprtx", "watch": "bcCdegprtwx", "command": "pvV", "exec": "cl", "setsid": "cfw", "parallel": "0kmqtuvxX",
+         "ssh": "46AaCfGgKkMNnqsTtVvXxYy", "wsl": "e", **dict.fromkeys(("bash", "sh", "zsh", "dash", "ksh"), SHELL_LETTERS)}
+LONG_ALONE = frozenset(
+    "-- --askpass --background --bell --login --non-interactive --no-update --preserve-env --preserve-groups --remove-timestamp "
+    "--reset-timestamp --set-home --shell --stdin --validate --debug --ignore-environment --null --portability --append --quiet --verbose "
+    "--foreground --preserve-status --eof --exit --interactive --max-lines --no-run-if-empty --open-tty --replace --show-limits --beep "
+    "--chgexit --color --differences --errexit --exec --no-color --no-rerun --no-title --no-wrap --precise --ctty --fork --wait --bar --bg "
+    "--dry-run --eta --fg --keep-order --line-buffer --lb --link --pipe --progress --quote --shuf --tty --ungroup --will-cite "
+    "--xargs --system".split())
+PS_ALONE = re.compile(r"-(?:c|com\w*|no\w*|sta|mta|i|int\w*|l|login|f|file)", re.I)   # PowerShell's own
 # Programs that take git as text: behind one of these, a wrapper's git is an argument and not a command.
 TEXT_PROGRAMS = {"grep", "egrep", "fgrep", "rg", "ls", "echo", "printf", "cat", "which", "where", "sed", "awk", "man",
                  "test"}
@@ -75,10 +90,13 @@ MAX_CHANGED = 2000   # the characters of a value that is changed
 VARIABLE = re.compile(rf"([{BARE}{QUOTED}])[$@]\{{(?:\w+:)?(\w+)(\[[^\]]*\])?\}}")
 ASSIGNMENT = re.compile(r"[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=")
 DECLARES = {"export", "declare", "typeset", "local", "readonly", "set"}
-CAST = r"(?:\[[\w.\[\]]+\]\s*)*"   # PowerShell's [string[]]
+# PowerShell's [string[]], several in a row or none. Each group ends at a space or where no other one starts, so that a line can
+# be read in one way only and a long row of them takes no time.
+CAST = r"(?:\[[\w.\[\]]+\](?:\s+|(?!\[)))*"
+ATTRIBUTES = r"(?:\[(?:[\w.\[\]]|\([^()]*\))+\](?:\s+|(?!\[)))*"   # the same with [ValidateSet('a')], which can stand before a variable
 PS_ASSIGNMENT = re.compile(CAST + BARE + r"\$\{[\w:]+\}\+?=(?=.)")
 # What a PowerShell command sets, $a = 'x', $a += 'x' or, in foreach, $a in 'x', 'y': its name, how, and the values' text.
-PS_SETS = re.compile(rf"\s*{CAST}\$(?:\{{(?:\w+:)?(\w+)\}}|(?:\w+:)?(\w+)\b)\s*(\+?=(?!=)|in\b)\s*{CAST}(.*)", re.S | re.I)
+PS_SETS = re.compile(rf"\s*{ATTRIBUTES}\$(?:\{{(?:\w+:)?(\w+)\}}|(?:\w+:)?(\w+)\b)\s*(\+?=(?!=)|in\b)\s*{CAST}(.*)", re.S | re.I)
 PS_ITEM = r"""(?:'(?:[^']|'')*'|"(?:[^"`]|`.|"")*"|\$(?:\{[^}]*\}|(?:\w+:)?\w+)|\d+)"""
 PS_ITEMS = re.compile(rf"[\s,]*(?:{PS_ITEM}(?=[\s,]|$)[\s,]*)*", re.S)
 ANSI = re.compile(r"((?:[^'\\]|\\.)*)'?", re.S)   # the text of Bash's $'a\tb'
@@ -243,7 +261,7 @@ class Reader:
             end_word()
             target = False
             if words:
-                sets = self.ps and re.match(CAST + BARE + r"\$", words[0])
+                sets = self.ps and PS_SETS.match(text, begin, here)
                 own.append((words, text[begin:here] if sets else ""))
                 self.found.append(own[-1])
             words, begin = [], self.at
@@ -364,6 +382,16 @@ def listed(text):
 def program(word):
     """The program a word names, without its folder and Windows extension."""
     return re.sub(r"\.(?:exe|cmd|bat)$", "", re.split(r"[/\\]", word.strip())[-1].lower())
+
+
+def takes_next(name, word):
+    """Whether a word before another one is an option of a wrapper or shell that can take that one as its value."""
+    if word.startswith("--"):
+        return "=" not in word and word not in LONG_ALONE
+    if name in ("powershell", "pwsh"):
+        return word.startswith("-") and not PS_ALONE.fullmatch(word)
+    # Of a group such as -0n, the first letter that takes a value has the rest of the word, or the next word, as its value.
+    return word.startswith("-") and len(word[1:].lstrip(ALONE.get(name, ""))) == 1
 
 
 def git_reason(argv):
@@ -607,7 +635,7 @@ def argv_reason(words, shell, depth, names, ran):
         return None
     if name == "eval":
         return text_reason(" ".join(words[1:]), shell, depth + 1, names, ran)
-    if name in ("start", "start-process", "saps"):   # -ArgumentList 'a','b' is one word here
+    if name in STARTS:   # -ArgumentList 'a','b' is one word here
         words = [part for word in words for part in word.split(",") if part]
     elif name == "cmd":
         words = [word.replace("^", "") for word in words]   # cmd's escape character
@@ -624,15 +652,27 @@ def argv_reason(words, shell, depth, names, ran):
                 return UNREADABLE
             if re.search(r"\s", word) and (reason := text_reason(word, inner, depth + 1, names, ran)):
                 return reason
+    host = name == "ssh"
     for n, word in enumerate(words[1:-1], 1):
-        if program(word) in TEXT_PROGRAMS:
+        value = name in STARTS or takes_next(name, words[n - 1])   # start "echo" git push names a window
+        if host and not value and not word.startswith("-"):   # ssh's first word that is no option names a machine, also one named test
+            host = False
+            continue
+        if name in ("env", "sudo") and ASSIGNMENT.match(word):   # env A=/bin/echo git push
+            continue
+        if program(word) in TEXT_PROGRAMS and not value:
             break
-        if name in REREADERS and program((word.split() or [""])[0]) in GUARDED | SHELLS.keys():
-            return text_reason(" ".join(words[n:]), inner, depth + 1, names, ran)
-        if program(word) in GUARDED or name in WRAPPERS and program(word) in SHELLS:
-            return argv_reason(words[n:], shell, depth, names, ran)
         if name in WRAPPERS and (GIT_NAME.fullmatch(word) or COMPUTED_GIT.fullmatch(word)):
             return UNREADABLE
+        again = name in REREADERS and program((word.split() or [""])[0]) in RUNNERS
+        if again or program(word) in RUNNERS:
+            _steps[0] += 1 + len(words) // 4 if value else 0   # what follows a value is read twice
+            if _steps[0] > MAX_STEPS:
+                return UNFOLLOWED
+            reason = (text_reason(" ".join(words[n:]), inner, depth + 1, names, ran) if again
+                      else argv_reason(words[n:], shell, depth, names, ran))
+            if reason or not value:   # when it is a value after all, the program comes later
+                return reason
     return None
 
 
@@ -648,6 +688,8 @@ def command_reason(words, shell, depth, names, ran):
             called = True
         elif shell == "sh" and "{" in words[1:3]:   # a function: f() { or function f {
             del words[:words.index("{") + 1]
+        elif shell == "ps" and len(words) > 1 and re.fullmatch(r"\[.*\]", words[0], re.S):   # a type, before a space and what it converts
+            words.pop(0)
         elif shell == "ps" and len(words) > 1 and words[1] in ("=", "+="):
             del words[:2]
         elif shell == "ps" and PS_ASSIGNMENT.match(words[0]):
@@ -765,7 +807,7 @@ REFUSED = {
         "cmd /c g^it push", "g\"it\" push", "git grep -O x", "git grep -nOless x", "command -p git push",
         "git grep --open-files x", "git ls-remote --upload-pa=x .", "git ls-remote --exec=x .", "git log -p --ext-diff",
         "git show --textconv HEAD:a", "git cat-file --filters --path=a HEAD:a", "git cat-file --filt --path=a HEAD:a",
-        "git cat-file --filter HEAD:a", "git grep -e x --textconv", "git grep -f -e --textconv", "git grep -nOe --textconv"],
+        "git cat-file --filter HEAD:a", "git cat-file --text --path=a HEAD:a", "git grep -e x --textconv", "git grep -f -e --textconv", "git grep -nOe --textconv"],
     "sh": [
         # What $'...' writes in codes is decoded, as in Bash, also when nothing else on the line names git.
         "g=$'\\x67it'; $g push # git", "g=$'\\x67it'; $g push", "$'\\147\\x69\\u0074' push", "g$'\\x69't push", "$'\\x{67}it' push",
@@ -792,6 +834,13 @@ REFUSED = {
         "sudo -u me env A=1 nice bash -lc 'git push'", "env -S 'git push'", "env --split-string='git push'",
         "watch 'git pull'", "parallel 'git add {}' ::: a b", "timeout $t bash -c 'git push'",
         "eval \"eval \\\"eval \\\\\\\"eval 'eval git\\ push'\\\\\\\"\\\"\"",
+        # The word after an option can be its value and not the program, also behind a second wrapper.
+        "env -u echo git push", "env -iu echo git push", "env --unset echo git push", "env -C ls git push", "env X=/bin/echo git push",
+        "sudo -u test git push", "sudo -nu test git push", "sudo --user test git push", "sudo --group test git push", "sudo -n env -u echo git push", "timeout -s echo 5 git push",
+        "xargs -I echo git push", "xargs -0n echo git push", "exec -a echo git push", "nice -n echo git push", "stdbuf -o echo git push",
+        "command env -u echo git push", "find . -exec env -u echo git push \\;", "sudo -u bash git push", "sudo -u ssh git push",
+        "sudo --newer bash -c 'git push'", "wsl -d echo git push", "wsl env -u echo git push", "ssh test git push",
+        "ssh -l echo host git push", "ssh host env -u echo git push", "cmd /c start \"echo\" git push", "cmd /c start \"find\" git push", "env -u find git push",
         # A name in pieces, in a variable or worked out by a substitution.
         "g\\it push", "g\\\nit push", "g=git; $g push", "g=git; \"${g}\" push", "g='git push'; $g origin",
         "a=git; b=$a; $b push", "g=/usr/bin/git && sudo $g push", "for g in ls git; do $g push; done",
@@ -844,7 +893,10 @@ REFUSED = {
         # PowerShell hands on -X$m as it is written, and Windows PowerShell leaves an empty argument out.
         "$m = 'GET'; gh api -X$m a", "$e = ''; git -C \"$e\" status push",
         # PowerShell 7 writes a letter as a code too.
-        "$g = \"`u{67}it\"; & $g push", "g`u{69}t push", "git \"pus`u{0068}\""],
+        "$g = \"`u{67}it\"; & $g push", "g`u{69}t push", "git \"pus`u{0068}\"",
+        "[string[]]$g = 'git'; & $g push", "[string] [object]$g = 'git'; & $g push", "[a[b[c[d]]]]$g = [string][object]'git'; & $g push",
+        "[ValidateSet('git')][string]$g = 'git'; & $g push", "[string] [object]$x = git push", "[ValidateNotNull()] [string]$x = git push",
+        "powershell -ConfigurationName echo git push", "Start-Process -WorkingDirectory echo git push"],
 }
 PASSED = {
     "both": [
@@ -868,7 +920,11 @@ PASSED = {
         "f=a/b.py; git log -- ${f%.py} ${f##*/} \"${f^^}\" ${#f}", "git log ${BASE@Q}", "o=x--output=a; git diff ${o%%-*}",
         "f=a; ${f('b')} c", "r=a; f=a/b; timeout 5 x ${f#\"$r\"}; git status", "git log ${r:-\"HEAD\"}", "q=; gh api a ${q:-\"-i\"} --method GET", "git log ${q:-\"%h --output=a\"}", "v=V1; git show ${v,,}", "x=1; echo ${x@Q}; git status", "a=(--output=a x); git diff ${a[@]:1}",
         "X=1 git status", "for f in a b; do git log -1 -- $f; done", "if git diff --quiet; then echo same; fi",
-        "ls | xargs git log -1 --", "ls | xargs grep git src", "find . -name git -type d", "git log --format='%h; git push'",
+        "ls | xargs git log -1 --", "ls | xargs -0 grep git src", "ls | xargs -0r grep git src", "ls | xargs -n 1 grep git src",
+        "ls | xargs -I {} echo git push {}", "env -i echo git push", "env -u X echo git push", "env X=/usr/bin/git ls a b",
+        "sudo -u me ls /usr/bin/git x", "sudo -- echo git push", "sudo find . -name git -type d", "nice -5 grep git file",
+        "timeout --foreground 5 grep git file", "stdbuf -oL grep git file", "ssh test ls git x", "ssh -p 22 git ls x", "wsl ls git x",
+        "cmd /c echo git push", "ls | xargs grep git src", "find . -name git -type d", "git log --format='%h; git push'",
         "sudo ls /usr/bin/git", "git diff <(echo a) b", "printf 'git push\\n' > note.txt", "timeout 5 git status",
         "a='git push'; echo \"$a\"", "echo \"say \\\"git push\\\"\"", "g=git; $g status",
         "PY=/d/git/python; $PY x.py push; git status", "\"$PY\" x.py push; git status", "GIT_PAGER=cat git log",
@@ -907,7 +963,8 @@ PASSED = {
         "$q = '.a -X .b'; gh api a --jq $q", "$q = '.a','-X','.b'; gh api a --jq=$q",
         "$q = '.a','-X','.b'; gh api a --jq \"$q\"", "$p = Join-Path a b; git -C $p status", "$admin -eq 1; git status",
         "$o = '-q'; $o += '.a','-X'; gh api $o POST", "gh api '-X', 'GET' a", "$f = @(git ls-files); git log -- $f",
-        "foreach ($n in 4, 5) { gh pr view $n --json title,body }"],
+        "foreach ($n in 4, 5) { gh pr view $n --json title,body }", "[int] $n = 5; git status", "[string]$o = '--stat'; git diff $o",
+        "powershell -NoProfile -Command echo git push"],
 }
 
 
@@ -958,7 +1015,10 @@ def self_test(work: Path) -> int:
                  "".join(f"a{n}=1; a{n}=2; " for n in range(11)) + f"git log {''.join(f'$a{n}' for n in range(11))}; " * 400,
                  "".join(f"a{n}=${{a{n + 1}#x}};" for n in range(2000)) + "git log $a0 ${a1,,}", "git log " + "${" * 3000,
                  "a=x;" + "a=${a:-$a};" * 300 + "git log ${a//x/xx}", "a=" + "x" * 9000 + "; git log ${a##*y} ${a//*x*x*y/}",
-                 "$a = " + "'a'," * 3000 + "'a'; git log $a"):
+                 "$a = " + "'a'," * 3000 + "'a'; git log $a", "[a]" * 3000 + "x; git log", "$a = " + "[a]" * 3000 + "'x'; git log",
+                 "[a] " * 3000 + "$a = 1; git log", "[a(" * 3000 + "; git log", "[a(b)]" * 3000 + "x; git log", "[a" * 3000 + "]" * 3000 + "; git log",
+                 "sudo " + "-u sudo " * 24 + "git x", "sudo " + "-u ssh " * 24 + "x x", "sudo -u " * 400 + "git x",
+                 "sudo " + "-u sudo " * 24 + "ls git"):
         refusal(text, ("sh", "ps"))
         slow.append(round(time.monotonic() - started, 1))
     expect("slow_lines", slow[::-1] if slow[-1] > 8 else [])   # each took under a second when this was written

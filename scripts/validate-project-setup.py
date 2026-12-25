@@ -287,6 +287,19 @@ def interpreter_path(path: str | Path) -> str:
     return os.path.normcase(os.path.normpath(os.path.join(os.path.realpath(folder), name)))
 
 
+def named_interpreter(value: str) -> str:
+    """The interpreter that python.defaultInterpreterPath names. VS Code takes a folder there too: for a venv's folder, or a
+    folder with an interpreter in it, this is that interpreter. Any other value, such as python, is returned as it is."""
+    if os.path.isabs(value) and os.path.isdir(value):
+        interpreter = venv_interpreter(value)
+        beside = os.path.join(value, os.path.basename(interpreter))
+        if os.path.isfile(os.path.join(value, "pyvenv.cfg")):
+            return interpreter
+        if os.path.isfile(beside):
+            return beside
+    return value
+
+
 def canonical_list(values: Iterable[Any]) -> list[str]:
     return [canonical(str(value)) for value in values]
 
@@ -1468,7 +1481,7 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
             else:
                 python_value = str(settings.get("python.defaultInterpreterPath", ""))
                 try:
-                    python_resolved = expand_workspace_value(python_value, workspace_folders)
+                    python_resolved = named_interpreter(expand_workspace_value(python_value, workspace_folders))
                     compare(
                         report,
                         "python_path_resolved",

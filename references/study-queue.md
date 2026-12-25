@@ -17,6 +17,7 @@ The owner approves the MCP entry before it is added. These arguments keep the br
 - `--user-data-dir=<folder>`: a profile of this work's own. Two sessions cannot share one: the second start fails with "The browser is already running".
 - `--no-usage-statistics` and `--no-performance-crux`, with the environment variable `CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS` set: nothing goes to Google or npm on its own.
 - `--workspace=<work folder>`: where the tools may write files.
+- `--blockedUrlPattern=<pattern>`: only while a service is stopped for long, as [Stop at a refusal](#stop-at-a-refusal) explains.
 
 When the window first opens, the owner sets two things in it. In `chrome://settings/downloads`, the download folder is the task's work folder. In `chrome://settings/content/pdfDocuments`, "Download PDFs" is chosen, so that a PDF is saved instead of shown. The profile keeps both.
 
@@ -29,7 +30,7 @@ Every command is `python scripts/self_improvement/research/studies/study_queue.p
 | Put works in, searching the store first | `add --out-dir "$RESEARCH" --id <ID>`, `--links <links.json>`, or `--citation <text> --title <title> --author <name> --year <year>` |
 | Read the metadata and the known copies | `start --work <n>`; for a citation, `--id <ID> --why <why>` once a search found its ID |
 | Before each page the browser opens | `request --work <n> --address <URL> --query <exact search text>` |
-| After it | `outcome --work <n> --request <n> --result answered`, `downloaded`, `nothing` or `refused`, with `--note <what it showed>`, and `--at <URL>` when the window ended at another site |
+| After it | `outcome --work <n> --request <n> --result answered`, `downloaded`, `nothing` or `refused`, with `--note <what it showed>`, and `--at <URL>` when the window ended at another site; `--result unopened` when the browser never opened the page |
 | Record the result taken | `choose --work <n> --address <URL> --why <why>` |
 | Check and save the download | `offer --work <n> --file <file> --from <URL>`, with `--copy-version <version>` when the first page states it |
 | Save a web page that is the work itself | save the page the browser shows, then `page --work <n> --file <saved page> --field <main subject>/<sub topic> --kind opinion` |
@@ -43,7 +44,7 @@ Every command is `python scripts/self_improvement/research/studies/study_queue.p
 
 `page` without `--file` fetches the address itself, once, when the browser has not asked for it. It keeps what it fetched beside the queue as `<queue>.work-<n>.<digest>.page.html` and reads that when it runs again, after the owner's answer or a stop. A fetch that failed or was stopped is made again by running `page` again.
 
-Try the free addresses `start` lists before searching. An arXiv full text, a repository's file and an author's own page are all opened this way. A paywalled publisher's page is never requested; with no legitimate free copy the outcome is "no free copy", which the script accepts only after a recorded search, an outcome for every known free address and an answer from every platform asked.
+Try the free addresses `start` lists before searching. An arXiv full text, a repository's file and an author's own page are all opened this way. A paywalled publisher's page is never requested; with no legitimate free copy the outcome is "no free copy", which the script accepts only after a search that was answered, an outcome for every known free address and an answer from every platform asked. A search that met a CAPTCHA was not answered. A platform that gave no answer still owes it after a later `start`, until that platform is asked again and answers; OpenAIRE and CORE are asked only by `start --more`.
 
 `request` waits out the service's interval, writes the address down, and prints `GO` with the request's number before the browser opens the page. `outcome` takes that number, so a late answer never ends another request, and no work can be closed while one of its requests has no outcome. The interval is a random 25 to 50 seconds until the owner sets one with `interval --service <service> --seconds <shortest> <longest> --words <the owner's words>`.
 
@@ -70,7 +71,9 @@ A platform API that refuses is stopped the same way, and nothing is retried. So 
 
 Every project on the store shares the stops and the intervals, so allowing a service or setting its interval counts for all of them.
 
-Three things the script cannot do. It cannot tell who speaks: it takes the words it is given as the owner's, and the store's record names the queue they came from, so give only words the owner said. A stop in a queue file from an earlier version reaches the store only when a command next opens that file, so run `status` on each such queue before starting another. And a page the browser was already allowed to open when another queue met a refusal cannot be called back.
+The script checks an address before the browser opens it, but it cannot see where the page then sends the window. So `request` names the services that are stopped: follow no link to one. When a redirect ends at one all the same, use nothing of the page and record the outcome with `--at`; the script then says so, and `report` counts it. The browser itself can refuse a stopped service, also after a redirect. When a stop will last, ask the owner to add `--blockedUrlPattern=https://<service>/*` and `--blockedUrlPattern=https://*.<service>/*` to the MCP entry, once for each host the service has, and to take them out when the service is allowed again.
+
+Two more things the script cannot do. It cannot tell who speaks: it takes the words it is given as the owner's, and the store's record names the queue they came from, so give only words the owner said. And a page the browser was already allowed to open when another queue met a refusal cannot be called back.
 
 ## Check that a file is the study
 
@@ -82,12 +85,12 @@ Three things the script cannot do. It cannot tell who speaks: it takes the words
 
 `page` compares a web page with the citation in the same way, by whichever of title, authors and year the citation gives. Without a title, a difference is a doubt and never a refusal.
 
-The queue names the file that the store took as the study. When another project saved a copy of the work first, that copy stays the study, and yours is kept beside it.
+The queue names the file that the store took as the study. When another project saved a copy of the work first, that copy stays the study, and yours is kept beside it. A file offered with `--kind opinion` or `--kind documentation` is checked and kept as that work's document in the same way.
 
 A preprint or manuscript can be up to three years older than the published record without a doubt. The same check covers a copy the study script finds itself and a file given to it with `--add-file`. On 2026-12-23 it matched 603 of 625 study copies in one store with their own records, called the other 22 doubtful and none another work, and matched no copy with another work's record, neither in 625 pairs from the same field nor in 669 pairs that shared an author or a title. A match is still not a reading: open what was saved.
 
 ## Go on after a stop
 
-The queue file is replaced as a whole after every step, so a stop loses nothing. Run `next` first. It names a request that was sent but has no outcome: look at the browser window, without loading the page again, and record what it shows. A save that was under way counts only when the store holds that very file, from the same address, with a summary and a record written since, as the study or beside a copy that another project saved first; otherwise `next` asks for it again. A new work's folder appears in the store whole or not at all. In a folder that is already there the record is written last, so a stopped save leaves the old record in force until the save is made again.
+The queue file is replaced as a whole after every step, so a stop loses nothing. Run `next` first. It names a request that has no outcome: look at the browser window, without loading the page again, and record what it shows. When the stop came before the page was opened, `chrome://history` and `chrome://downloads` show nothing after the time that `next` gives: record `--result unopened`, and the page can be requested again. After a redirect they show another address than the one requested, so anything later than that time means that the request went out. A save that was under way counts only when the store holds that very file, from the same address, with a summary and a record written since, as the study or beside a copy that another project saved first; otherwise `next` asks for it again, and offering the file again keeps it, also when another project's copy has become the study meanwhile. A new work's folder appears in the store whole or not at all. In a folder that is already there the record is written last, so a stopped save leaves the old record in force until the save is made again.
 
 `report` counts the outcomes and lists, for each work, the owner's interventions and the minutes, with the time spent waiting for the owner apart, then every refusal and failure.

@@ -128,7 +128,7 @@ Notes for agents driving this script
     name its full-text PDF, is tried after that source's own PDFs; an address is never fetched twice the same way, and
     each candidate gets 30 seconds. A PDF is a file that starts with %PDF-. An HTML page is refused when it is not an
     HTML page (JATS XML is not), when its title is a bot check's, when it is empty, without readable text, or when it
-    has fewer than STUDY_MIN_WORDS words of readable text, too few to be a study's full text, such as a repository's
+    has fewer than STUDY_MIN_WORDS words of readable text, too few to be a full text, such as a repository's
     or publisher's landing page, whose own PDF is then tried as above; the same holds for an HTML file the folder
     already has. The first candidate that is neither refused nor another work is saved as <id>.html or <id>.pdf
     with its address. A paywalled publisher's page is never requested: a location OpenAlex marks closed, often a doi.org
@@ -140,7 +140,9 @@ Notes for agents driving this script
     each turned out to be, so a later run can try again. When a platform's lookup failed, or a candidate's site refused
     for now (HTTP 429 or 503, or any refusal by arXiv), the search is incomplete: "document_search" names those
     sources in "unanswered" and the run says a later one is worth trying. A record last saved before the script wrote
-    "unanswered" shows such a refusal only in its results. Web pages and --no-document skip this.
+    "unanswered" shows such a refusal only in its results. Web pages and --no-document skip this. For an opinion or
+    documentation with a scholarly ID, no copy is searched for: a file that --add-file brings becomes its "document" in
+    the same way and after the same check.
   - Links: --links <file> saves every work a JSON object names, from each work's scholarly ID to the addresses found
     for it elsewhere, such as by a search engine or in a session's earlier fetches, each an address or {"url": ...,
     "found_by": ...}; a found_by of Bing gives the label "Bing link". The links supplement the platforms and never
@@ -185,8 +187,9 @@ Notes for agents driving this script
     missing, driven by Playwright for Python in this interpreter; install Playwright there, with the owner's yes, or
     save the arXiv work from a browser and add it with --add-file.
   - "refused an earlier request" or "until the owner allows it": a service answered HTTP 429, 403 or 503, so the script
-    sends it nothing more, at any of its hosts or through a redirect, and retries nothing. The store keeps the refusal in
-    .study_services.json, so later runs and every queue on the store keep to it as well. Tell the owner, wait hours, not
+    sends it nothing more, at any of its hosts or through a redirect, and retries nothing. The store, which is made for this
+    when there is none yet, keeps the refusal in .study_services.json, so later runs and every queue on the store keep to
+    it as well. Tell the owner, wait hours, not
     minutes, before one new request, and never fetch the same works from another address of the service to get around the
     refusal. Once the owner says that requests may go on, study_queue.py allow records the owner's words for the refusal
     whose ID the message gives. An arXiv refusal that lasts goes to arXiv through its contact page
@@ -920,8 +923,8 @@ _last_arxiv = [0.0]  # when the last request to any arXiv address ended
 _stopped = {}  # each service that refused a request, and why no later request goes to it in this process
 _on_refusal = [None]  # called with (service, HTTP code) at a refusal, so a caller such as the queue can keep it
 _arxiv_cache = {}  # prefetched API answers by arXiv ID, for this process
-# The store whose SERVICES_FILE this process keeps to, whether its requests are paced by it, and a store that this run's first
-# save makes.
+# The store whose SERVICES_FILE this process keeps to, whether its requests are paced by it, and a store that is not there yet
+# when this run begins.
 _store = [None, True, None]
 _unkept = []  # each (service, HTTP code) refused before that store was there to keep it
 _last_core = [0.0, "api.core.ac.uk"]  # when an API was last asked, and its name in SERVICES_FILE
@@ -1161,7 +1164,7 @@ def turn_ended(root: Path, name: str, shortest: float, longest: Optional[float] 
 def use_store(root: Optional[Path], paced: bool = True, later: Optional[Path] = None) -> None:
     """Keep this process's requests to a store's record of its services, or, with None, to this process alone. A plan,
     which writes nothing, is not paced by it but still sends nothing to a service that refused. later names a store that is not
-    there yet: main keeps the refusals of a run in it once a save has made it."""
+    there yet: main keeps the refusals of a run in it at the end, also when no save has made it."""
     _store[:] = [root, paced, later]
 
 
@@ -2730,8 +2733,9 @@ def mark_work_done(root: Path, refused: bool = False, retry_after: float = 0.0,
     next saves. After a refusal the factor doubles, up to PAUSE_FACTOR_MAX, the refused factor becomes the wall, the
     re-test time is set, doubled first when the refusal came below a remembered wall, and a Retry-After becomes the
     earliest next start. After a clean save the factor is divided by PAUSE_SPEED_UP, held at the wall times
-    PAUSE_WALL_MARGIN until the re-test time, and once it is below the wall after that time the wall is forgotten. A
-    tree folder given as the store, which the save refuses, gets nothing."""
+    PAUSE_WALL_MARGIN until the re-test time, and once it is at or below the wall after that time the wall is forgotten. At
+    PAUSE_FACTOR_MAX a refused factor is its own wall, so there the time alone tells a re-test. A tree folder given as the
+    store, which the save refuses, gets nothing."""
     root = Path(root)
     if not root.is_dir() or root.name.lower() in TREES.values():
         return
@@ -2748,7 +2752,7 @@ def mark_work_done(root: Path, refused: bool = False, retry_after: float = 0.0,
         retest_at = now + retest_after
         if retry_after > 0:  # the service named the least time before it wants to be asked again
             not_before = max(not_before, now + min(retry_after, PAUSE_WAIT_MAX))
-    elif retesting:  # the re-test passed: the refused pace is forgotten
+    elif retesting and (retest_at is None or now >= retest_at):  # the re-test passed: the refused pace is forgotten
         wall, retest_after, retest_at = None, PAUSE_RETEST_FIRST, None
         factor = max(1.0, factor / PAUSE_SPEED_UP)
     else:
@@ -3000,7 +3004,7 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
         renames = [(old, new) for old, new in (("{0}.page.html".format(old_id), "{0}.page.html".format(folder_id)),
                                                ("SUMMARY_{0}.md".format(old_id), "SUMMARY_{0}.md".format(folder_id)))
                    if (current_dir / old).is_file()]
-    if new_kind == "study" and want_document and not web:
+    if want_document and not web and (new_kind == "study" or locals_read):   # for another kind, only a file that is given
         available = {}
         if existing is not None:
             for entry in record.get("files", []):
@@ -3050,6 +3054,8 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
                     renames.append((held, canonical))
                 held = canonical
             record["document"] = held
+        elif new_kind != "study":
+            pass   # no copy is looked for, and what was added stays beside the record
         elif plan:  # a plan reads the records but fetches no copy: it lists the addresses a run tries first
             html_urls, pdf_urls = document_sources(record["ids"], arxiv_meta, openalex)
             tried += [{"source": label, "url": url, "result": unrequested(url) or "not fetched in a plan"}
@@ -3058,17 +3064,25 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
         else:
             found, searched = find_document(record["ids"], arxiv_meta, openalex, links, record, found_check)
             tried += searched
-            name = found and "{0}.{1}".format(folder_id, found[0])
-            if name and (name in available or name in reserved or os.path.lexists(current_dir / name)):
-                name = "{0}.study-copy.{1}".format(folder_id, found[0])
-            record["document"] = name or ""
+            record["document"] = ""
             if found:
+                # The first name that no file has, on a disk that takes A.pdf for a.pdf too, unless it is this very copy, left
+                # there by a stopped save.
+                taken, tail, number = {n.lower() for n in (*available, *reserved)}, "", 1
+                while True:
+                    name = "{0}{1}.{2}".format(folder_id, tail, found[0])
+                    there = current_dir / name
+                    if name.lower() not in taken and (not os.path.lexists(there) or (
+                            there.is_file() and not _is_link(there) and there.read_bytes() == found[1])):
+                        break
+                    tail, number = ".study-copy" + ("-{0}".format(number) if number > 1 else ""), number + 1
+                record["document"] = name
                 writes.append((name, found[1], found[2]))
         if found_check.get("found"):  # what the copy was compared with, and which version it is
             record["document_check"] = dict(found_check["found"], checked=today)
-        if record["document"]:
+        if record.get("document"):
             record.pop("document_search", None)
-        else:
+        elif new_kind == "study":
             record["document_search"] = {"checked": today, "tried": tried}
             if unanswered_sources(tried):  # the search is incomplete: "no copy" is not known yet
                 record["document_search"]["unanswered"] = unanswered_sources(tried)
@@ -3256,9 +3270,12 @@ def main(argv=None) -> int:
     try:
         return run_command(argv)
     finally:
-        if _store[2] is not None and _store[2].is_dir():
+        try:   # also into a store that no save has made, so that the next run knows
             for service, code in _unkept:
                 keep_refusal(_store[2], service, "http-{0}".format(code), "a request of study_fetch.py")
+        except (StudyError, OSError) as err:
+            print("error: {0} refused a request (HTTP {1}), and {2} could not keep that: {3}. Ask it nothing until the owner "
+                  "allows it.".format(service, code, _store[2], err), file=sys.stderr)
         use_store(None)
 
 
@@ -4371,6 +4388,59 @@ def run_self_test(work: Path) -> int:
                 and later["document_search"]["tried"][0]["result"].startswith("notes.pdf is not taken as the study")
                 and kept["document"] == "10.1509_jmr.13.0350.pdf")
 
+    @check("found_copy_name", "a copy found online takes a name that no file in the folder has, and writes over none of them")
+    def _():
+        if not pdf_reader():
+            return None
+        root, local, address = temporary / "copy-name", temporary / "copy-name-files", "https://one.example/a.pdf"
+        local.mkdir()
+        names = ("10.1509_jmr.13.0350.pdf", "10.1509_jmr.13.0350.STUDY-COPY.pdf")
+        others = [other_pdf, other_pdf + b"% another copy\n%%EOF"]
+        for name, data in zip(names, others):
+            (local / name).write_bytes(data)
+        real = lambda **more: together(network({"doi:10.1509/jmr.13.0350": virality}, **more), no_core(), web_network({}),
+                                       mock.patch.object(module, "check_identity", new=real_identity))
+        folder = run(real(), lambda: save_study("10.1509/jmr.13.0350", root, want_document=False, add_files=tuple(
+            str(local / name) for name in names)))["directory"]
+        find = lambda: run(real(served={address: own_pdf}), lambda: save_study("10.1509/jmr.13.0350", root, links=(("link", address),)))
+        (folder / "10.1509_jmr.13.0350.study-copy-2.pdf").write_bytes(own_pdf)   # left by a save that was stopped
+        record = find()["record"]
+        # A file given in the same save is not in the folder yet, and its name counts too, whatever its case.
+        (local / "10.1509_JMR.13.0350.PDF").write_bytes(b"notes that are no PDF")
+        beside = run(real(served={address: own_pdf}), lambda: save_study(
+            "10.1509/jmr.13.0350", temporary / "copy-name-beside", links=(("link", address),),
+            add_files=(str(local / "10.1509_JMR.13.0350.PDF"),)))
+        return (record["document"] == "10.1509_jmr.13.0350.study-copy-2.pdf" and complete(folder)
+                and beside["record"]["document"] == "10.1509_jmr.13.0350.study-copy.pdf" and complete(beside["directory"])
+                and [(folder / name).read_bytes() for name in names] == others and len(list(folder.glob("*.pdf"))) == 3)
+
+    @check("given_opinion", "the file that is given for a scholarly opinion or documentation becomes its document, checked as a "
+                            "study's is; without one no copy is looked for")
+    def _():
+        if not pdf_reader():
+            return None
+        local, outcomes = temporary / "given-opinion-files", []
+        local.mkdir()
+        for name, data in (("own.pdf", own_pdf), ("other.pdf", other_pdf), ("notes.txt", b"notes")):
+            (local / name).write_bytes(data)
+        for kind in ("opinion", "documentation"):
+            root = temporary / "given-{0}".format(kind)
+
+            def save(*names, **options):
+                patches = together(network({"doi:10.1509/jmr.13.0350": virality}), web_network({}),
+                                   mock.patch.object(module, "find_document", side_effect=AssertionError("a copy was looked for")),
+                                   mock.patch.object(module, "check_identity", new=real_identity))
+                return run(patches, lambda: save_study("10.1509/jmr.13.0350", root, kind=kind, add_files=tuple(
+                    str(local / name) for name in names), **options))
+            bare = save()["record"]
+            beside = save("notes.txt")["record"]
+            wrong_one = raises(lambda: save("other.pdf"), "is another work")
+            result = save("own.pdf")
+            outcomes.append("document" not in bare and "document" not in beside and "document_search" not in beside and wrong_one
+                            and result["record"]["document"] == "10.1509_jmr.13.0350.pdf" and result["kind"] == kind
+                            and result["record"]["document_check"]["verdict"] == "match" and complete(result["directory"]))
+        return outcomes == [True, True]
+
     @check("unfinished_download", "a browser's unfinished download and a PDF cut off before its end are refused, added "
                                   "or found")
     def _():
@@ -4657,6 +4727,10 @@ def run_self_test(work: Path) -> int:
         real_mark(failed_store, refused=True, clock=lambda: 2500.0)
         slowed = real_pause(failed_store, sleep=sleeps.append, clock=lambda: 2510.0, pick=pick)  # both ends doubled
         slowed_range = picks[-1]
+        capped, capped_paces = store_at("pause-capped"), []   # at the slowest pace a save before the re-test time is no re-test
+        for moment, was_refused in ((100.0, True), (200.0, True), (300.0, True), (400.0, True), (699.0, False), (700.0, False)):
+            real_mark(capped, refused=was_refused, clock=lambda moment=moment: moment)
+            capped_paces.append(pace(capped)[:4])
         (store_at("pause-bad") / PAUSE_FILE).write_text('{"ended": 1, "factor": 99}', encoding="utf-8")
         tree = temporary / "pause-tree" / "studies"
         tree.mkdir(parents=True)
@@ -4701,6 +4775,7 @@ def run_self_test(work: Path) -> int:
                 and factors == [1.6667, 1.3889, 1.25, 1.0417, 1.0] and held
                 and pace(passed_store)[1:4] == (None, 300.0, None)
                 and pace(failed_store) == (2.0, 1.0, 600.0, 3100.0, 2120.0)
+                and capped_paces[3:] == [(8.0, 8.0, 300.0, 700.0)] * 2 + [(6.6667, None, 300.0, None)]
                 and _pause_state(temporary / "pause-bad") == {} and not (tree / PAUSE_FILE).exists()
                 and order == ["pause", "save", "mark", "save"] and marks == [(True, 30.0)] and failing == [False]
                 and batch_order == ["pause", "prefetch", "mark", "pause", "save", "mark"]
@@ -4903,8 +4978,8 @@ def run_self_test(work: Path) -> int:
                 and unwritten and damaged)
 
     @check("refusal_kept", "a refusal met without a queue is kept in the store, with an ID of its own, so that a later run "
-                           "sends the service nothing; a plan keeps and makes nothing, and a store that the run makes gets it "
-                           "at the end")
+                           "sends the service nothing; a plan keeps and makes nothing, and a store that was not there gets it "
+                           "at the end, whether the run made it or not")
     def _():
         import io
         store, asked = temporary / "kept", []
@@ -4928,19 +5003,31 @@ def run_self_test(work: Path) -> int:
             use_store(store, paced=False)
             answers.append(ask("https://one.example.test/a"))
             unmade = [path.name for path in store.iterdir()] == [SERVICES_FILE]
-            made = temporary / "kept-new"
+            made, unkept = temporary / "kept-new", temporary / "kept-never"
 
-            def first_save(*args, **kwargs):
+            def first_save(study, out_dir, *args, **kwargs):
                 ask("https://new.test/a")
-                made.mkdir()
+                if out_dir == made:
+                    made.mkdir()
                 raise StudyError("stopped here")
             with mock.patch.object(module, "save_study", side_effect=first_save), \
-                    mock.patch.object(module, "project_keys", return_value=None), mock.patch.object(sys, "stderr", io.StringIO()):
+                    mock.patch.object(module, "project_keys", return_value=None), mock.patch.object(sys, "stderr", io.StringIO()) as said:
                 main(["10.5555/new", "--out-dir", str(made)])
+                planned = planned and main(["10.5555/new", "--out-dir", str(unkept), "--plan"]) == 1 and not unkept.exists()
+                main(["10.5555/new", "--out-dir", str(unkept)])
+                count = len(asked)
+                _stopped.clear()   # the next run, in a process of its own
+                main(["10.5555/new", "--out-dir", str(unkept)])
+                quiet = len(asked) == count and [path.name for path in unkept.iterdir() if path.suffix != ".lock"] == [SERVICES_FILE]
+                _stopped.clear()
+                with mock.patch.object(module, "keep_refusal", side_effect=OSError("the disk is full")):
+                    lost = main(["10.5555/new", "--out-dir", str(temporary / "kept-lost")]) == 1
+                lost = lost and "could not keep that: the disk is full" in said.getvalue()
             later = read_services(made)["new.test"]["refused"]
         use_store(None)
         _stopped.clear()
-        return (planned and all(answers) and len(asked) == 3 and unmade and entry["refused"] == entry["refusals"][0]
+        return (planned and quiet and lost and all(answers) and entry["refused"] == entry["refusals"][0] and unmade
+                and [url for url in asked if "example" in url] == ["https://one.example.test/a"] * 2   # planned, then sent
                 and len(entry["refusals"]) == 1 and entry["refused"]["sign"] == "http-403" and len(entry["refused"]["id"]) == 8
                 and later["sign"] == "http-403" and later["id"] != entry["refused"]["id"])
 

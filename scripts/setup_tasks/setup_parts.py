@@ -101,14 +101,28 @@ class Workspace:
     def resolved(self, value: str) -> str:
         return V.canonical(V.expand_workspace_value(value, self.folders))
 
+    def venv_of(self, interpreter: Any) -> str | None:
+        """The venv folder that python.defaultInterpreterPath names, spelled as there: by its interpreter or, since VS Code takes
+        a folder too, by itself or its Scripts or bin folder. None for any other value, such as python."""
+        if not isinstance(interpreter, str):
+            return None
+        if INTERPRETER.search(interpreter):
+            return INTERPRETER.sub("", interpreter)
+        for folder in (interpreter.rstrip("/\\"), re.sub(r"[/\\](?:Scripts|bin)[/\\]?$", "", interpreter, flags=re.IGNORECASE)):
+            try:
+                path = V.expand_workspace_value(folder, self.folders)
+            except ValueError:   # it names a folder the workspace does not have
+                return None
+            if os.path.isabs(path) and (Path(path) / "pyvenv.cfg").is_file():
+                return folder
+        return None
+
     def venv(self, wanted: str | None) -> str | None:
         """The venv folder to write: the one wanted, relative to the project, or without one the venv the workspace
         names. A spelling the workspace already uses for that folder is kept, so a second run changes nothing."""
         env = self.settings.get(V.WINDOWS_TERMINAL_ENV)
-        interpreter = self.settings.get("python.defaultInterpreterPath")
         used = [env.get("PROJECT_PYTHON_VENV") if isinstance(env, dict) else None,
-                INTERPRETER.sub("", interpreter)
-                if isinstance(interpreter, str) and INTERPRETER.search(interpreter) else None]
+                self.venv_of(self.settings.get("python.defaultInterpreterPath"))]
         used = [item for item in used if isinstance(item, str) and item]
         if wanted is None:
             return used[-1] if used else None

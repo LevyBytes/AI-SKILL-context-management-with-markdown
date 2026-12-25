@@ -484,7 +484,8 @@ def plan_workspace(plan: Plan, manifest: dict[str, Any]) -> None:
     venv = V.python_venv(contract)
     venv_path = venv["path"] if isinstance(venv, dict) else None
     if venv_path is not None:
-        # An existing ${workspaceFolder:Name} form is kept when it resolves to the venv's interpreter, as the validator accepts.
+        # An existing ${workspaceFolder:Name} form, or the venv's folder, is kept when it leads to the venv's interpreter, as
+        # the validator accepts.
         folder_paths = {
             str(entry.get("name")): Path(os.path.abspath(path.parent / str(entry["path"])))
             for entry in folders
@@ -495,8 +496,8 @@ def plan_workspace(plan: Plan, manifest: dict[str, Any]) -> None:
             if not isinstance(current, str) or not isinstance(wanted, str):
                 return False
             try:
-                return V.interpreter_path(V.expand_workspace_value(current, folder_paths)) == V.interpreter_path(
-                    V.expand_workspace_value(wanted, folder_paths))
+                return V.interpreter_path(V.named_interpreter(V.expand_workspace_value(current, folder_paths))) == (
+                    V.interpreter_path(V.expand_workspace_value(wanted, folder_paths)))
             except ValueError:
                 return False
 
@@ -671,9 +672,15 @@ def plan_codex(plan: Plan, manifest: dict[str, Any]) -> None:
         merge_list(data, [*sandbox, "writable_roots"], contract.get("access_roots", []), added, conflicts, V.canonical)
     if contract.get("network_access") is not None:
         merge_value(data, [*sandbox, "network_access"], contract["network_access"], added, conflicts)
-    for variable in V.CODEX_TEMP_VARIABLES if contract.get("temp_dir") is not None else ():
-        merge_value(data, ["shell_environment_policy", "set", variable], native_path(contract["temp_dir"]), added, conflicts, same_path_value)
     extra = V.settings_contract(contract.get("settings"), "providers.codex.settings", V.MANAGED_CODEX_SETTINGS) or {}
+    for variable in V.CODEX_TEMP_VARIABLES if contract.get("temp_dir") is not None else ():
+        name = f"shell_environment_policy.set.{variable}"
+        if variable == "TMPDIR" and name in extra:   # the manifest's own, which must be the temp folder only when /tmp is closed
+            if contract.get("exclude_slash_tmp") is True and not same_path_value(extra[name], contract["temp_dir"]):
+                conflicts.append(f"the manifest's providers.codex.settings gives {name} as {extra[name]!r}, but with exclude_slash_tmp "
+                                 f"Codex can write only to its temp_dir, {contract['temp_dir']!r}")
+            continue
+        merge_value(data, name.split("."), native_path(contract["temp_dir"]), added, conflicts, same_path_value)
     for key, value in extra.items():
         merge_value(data, key.split("."), value, added, conflicts)
     changed = not V.same_value(before, data)
@@ -726,8 +733,14 @@ def plan_folder(plan: Plan, folder: Path) -> None:
 
 def check_places(plan: Plan) -> None:
     """A conflict for each planned file or link whose place cannot take it, because a folder is there or a file is where a
-    folder above it must be, so that a plan never stops halfway through its writes."""
-    for path in [*plan.writes, *(location for location, _ in plan.links)]:
+    folder above it must be, on disk or in the plan itself, so that a plan never stops halfway through its writes."""
+    placed = [*plan.writes, *(location for location, _ in plan.links)]
+    folders = {folder for path in (*plan.folders, *plan.venvs) for folder in (path, *path.parents)}
+    folders.update(folder for path in placed for folder in path.parents)
+    for path in placed:
+        if path in folders:
+            plan.conflict(path, "the plan makes both a folder and a file or link here; give one of them another place")
+            continue
         above = next((folder for folder in path.parents if os.path.lexists(folder)), None)
         if path in plan.writes and path.is_dir():
             taken, detail = path, "a folder is where this file must be; move it"
@@ -1341,6 +1354,19 @@ def build_plan(manifest_path: Path, root: Path, name_prefix: str | None = None, 
     return plan
 
 
+def write_whole(path: Path, data: bytes) -> None:
+    """Put a file in its place in one step. It is written under a new name each time, so nothing already there, such as a link
+    that leads outside the project, is written to, and what a stopped run left behind is in nobody's way."""
+    staged = path.with_name(f"{path.name}.{os.urandom(4).hex()}.initializing")
+    try:
+        with open(staged, "xb") as handle:
+            handle.write(data)
+        os.replace(staged, path)
+    except OSError:
+        staged.unlink(missing_ok=True)
+        raise
+
+
 def apply_plan(plan: Plan) -> None:
     # The venv comes first: when python -m venv fails, nothing else has been written.
     for folder in plan.venvs:
@@ -1349,9 +1375,7 @@ def apply_plan(plan: Plan) -> None:
         folder.mkdir(parents=True, exist_ok=True)
     for path, data in plan.writes.items():
         path.parent.mkdir(parents=True, exist_ok=True)
-        staged = path.with_name(path.name + ".initializing")
-        staged.write_bytes(data)
-        os.replace(staged, path)
+        write_whole(path, data)
     for location, target in plan.links:
         V.create_directory_link(location, target)
 
@@ -2008,14 +2032,19 @@ def run_self_test(work: Path) -> int:
         )
 
         outcomes = []
-        for label, relative in (("relative-python", "tools"), ("relative-python-other", "other")):
+        for label, relative in (("relative-python", "tools"), ("relative-python-other", "other"), ("folder-python", "tools"),
+                                ("folder-python-other", "other"), ("bare-python", "")):
             manifest, root = fixture_manifest(temporary / label, "setup-manifest.template.json")
             data = json.loads(manifest.read_text(encoding="utf-8"))
             data["workspace"]["python_venv"] = {"path": str(stand_in_venv(root / "tools")), "create": False}
             manifest.write_bytes(json_bytes(data))
             workspace_file = V.project_path(root, data["paths"]["workspace"])
             workspace_file.parent.mkdir(parents=True, exist_ok=True)
-            value = V.venv_interpreter("${workspaceFolder:Fixture_Project}/" + relative)
+            value = "${workspaceFolder:Fixture_Project}/" + relative if relative else "python"
+            if label.endswith("other"):
+                stand_in_venv(root / relative)
+            if label.startswith("relative"):
+                value = V.venv_interpreter(value)
             workspace_file.write_bytes(json_bytes({
                 "folders": [{"name": "Fixture_Project", "path": ".."}],
                 "settings": {"python.defaultInterpreterPath": value},
@@ -2025,8 +2054,9 @@ def run_self_test(work: Path) -> int:
             outcomes.append((status, kept_value == value))
         expect(
             "init_relative_python",
-            outcomes[0] == (PLACEHOLDERS_LEFT, True) and outcomes[1] == (2, True),
-            f"a ${{workspaceFolder:...}} interpreter that resolves to the manifest's is kept, and one that resolves elsewhere is refused {outcomes}",
+            outcomes == [(PLACEHOLDERS_LEFT, True), (2, True)] * 2 + [(2, True)],
+            f"a ${{workspaceFolder:...}} interpreter, or its venv's folder, that leads to the manifest's is kept, and one that leads "
+            f"elsewhere, or names no folder, is refused {outcomes}",
         )
 
         # The project's venv: asked while undecided, made when the owner says so, and switched in place.
@@ -2340,6 +2370,51 @@ def run_self_test(work: Path) -> int:
             status == 2 and tree_hashes(root) == before and any(line.startswith("CONFLICT CLAUDE.md: a folder is where") for line in said),
             f"a folder where a router must be is refused with nothing written (exit {status})",
         )
+
+        outcomes = []
+        for label, folders in (("same", ["work", "CLAUDE.md"]), ("below", ["work", "CLAUDE.md/notes"]), ("file-below", ["work"])):
+            manifest, root = fixture_manifest(temporary / f"clash-{label}", "setup-manifest.template.json")
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            data["required_folders"] = folders
+            if label == "file-below":
+                data["paths"]["workspace"] = "CLAUDE.md/project.code-workspace"
+            manifest.write_bytes(json_bytes(data))
+            said = []
+            status = initialize(manifest, root, apply=True, out=said.append)
+            outcomes.append((status, root.exists(), sum(line.startswith("CONFLICT CLAUDE.md: the plan makes both") for line in said)))
+        expect("init_plan_clash", outcomes == [(2, False, 1)] * 3,
+               f"a manifest that wants a folder where setup writes a file, or a folder or file below that file, is refused with nothing "
+               f"written {outcomes}")
+
+        # What stands under a temporary name can be a link that leads outside; a hard link shows it without Windows rights.
+        manifest, root = fixture_manifest(temporary / "planted", "setup-manifest.template.json")
+        mine, planted = temporary / "planted" / "mine.txt", root / "CLAUDE.md.initializing"
+        mine.write_bytes(b"mine")
+        root.mkdir(exist_ok=True)
+        os.link(mine, planted)
+        status = initialize(manifest, root, apply=True, out=quiet)
+        expect("init_never_through_a_link", status == PLACEHOLDERS_LEFT and mine.read_bytes() == b"mine"
+               and (root / "CLAUDE.md").is_file() and list(root.rglob("*.initializing")) == [planted],
+               f"a file that stands under a temporary name is never written to, and none is left behind (exit {status})")
+
+        # Off Windows, TMPDIR is set beside TEMP and TMP. A manifest's own TMPDIR stays unless Codex cannot write to /tmp.
+        outcomes, variables = [], V.CODEX_TEMP_VARIABLES
+        V.CODEX_TEMP_VARIABLES = ("TEMP", "TMP", "TMPDIR")
+        try:
+            for closed, own in ((False, None), (True, None), (False, "build-tmp"), (None, "build-tmp"), (True, "build-tmp"),
+                                (True, "work/../tmp")):
+                folder = temporary / "tmpdir"
+                contract = {"temp_dir": str(folder / "tmp"), "settings": None if own is None else {
+                    "shell_environment_policy.set.TMPDIR": str(folder / own)}, **({} if closed is None else {"exclude_slash_tmp": closed})}
+                plan = Plan(root=folder)
+                plan_codex(plan, {"paths": {"codex_config": ".codex/config.toml"}, "providers": {"codex": contract}})
+                made = tomllib.loads(next(iter(plan.writes.values()), b"").decode("utf-8"))
+                given = made.get("shell_environment_policy", {}).get("set", {}).get("TMPDIR", "")
+                outcomes.append((V.canonical(given) == V.canonical(folder / (own or "tmp")) if given else False, len(plan.conflicts)))
+        finally:
+            V.CODEX_TEMP_VARIABLES = variables
+        expect("init_own_tmpdir", outcomes == [(True, 0)] * 4 + [(False, 1), (True, 0)],
+               f"Codex's TMPDIR is the temp folder unless the manifest gives its own, which is refused only where /tmp is closed {outcomes}")
 
         base = temporary / "toml-comments"
         manifest, root = fixture_manifest(base, "setup-manifest.template.json")

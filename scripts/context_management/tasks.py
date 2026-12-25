@@ -492,11 +492,12 @@ def git_change_reason(argv):
         if arg == "--output" or arg.startswith("--output="):
             return f"{arg} writes a file"
         name = arg.split("=", 1)[0]
-        if (len(name) > 2 and name != "--text" and any(option.startswith(name) for option in GIT_RUNS_PROGRAM)
-                or rest[0] == "ls-remote" and (arg.startswith("-u") or name.startswith("--e") and "--exec".startswith(name))
-                or rest[0] == "grep" and GREP_PAGER.match(arg)
+        # --text only shows a binary file as text, but to cat-file, which has no such option, it is --textconv cut short.
+        if ((len(name) > 2 and (name != "--text" or rest[0] == "cat-file") and any(option.startswith(name) for option in GIT_RUNS_PROGRAM))
+                or (rest[0] == "ls-remote" and (arg.startswith("-u") or (name.startswith("--e") and "--exec".startswith(name))))
+                or (rest[0] == "grep" and GREP_PAGER.match(arg))
                 # cat-file's --filters, also cut short, unlike the newer --filter=<spec>, which only leaves objects out
-                or rest[0] == "cat-file" and len(name) > 3 and "--filters".startswith(name) and not arg.startswith("--filter=")):
+                or (rest[0] == "cat-file" and len(name) > 3 and "--filters".startswith(name) and not arg.startswith("--filter="))):
             return f"{arg} makes Git run another program"
     return None
 
@@ -1201,6 +1202,8 @@ def self_test(work: Path) -> int:
                            ("check_git_unlisted_refused", ["git", "stash", "list"], False),
                            ("check_git_config_override_refused", ["git", "-c", "core.pager=less", "log"], False),
                            ("check_git_output_refused", ["git", "diff", "--output=patch.txt"], False),
+                           ("check_git_log_text", ["git", "log", "--text", "-1"], True),
+                           ("check_git_cat_file_text_refused", ["git", "cat-file", "--text", "--path=a", "HEAD:a"], False),
                            ("check_git_no_subcommand_refused", ["git", "--no-pager"], False),
                            ("check_git_c_without_folder_refused", ["git", "-C"], False)):
         try:

@@ -9,6 +9,8 @@ Setup keeps agents from changing Git: they may read a repository, and the owner 
 1. **The hook**, in Claude Code and Codex, refuses every Git and gh command that is not known to only read. [Refused tool calls](context_management/tool-call-refusals.md#git-and-gh-commands) lists what passes. It works once the project's hooks are installed and trusted, which a hook file alone does not show; `check_hooks.py` checks whether the hooks fire.
 2. **Deny entries** in `.claude/settings.json` refuse the usual changes, such as `git commit`, `git push` and `gh pr create`, even when no hook runs. They come from [the Claude settings template](../assets/claude-settings.template.json). Codex has no such second layer.
 
+A deny entry only matches text, and its `*` also stands for spaces. So `Bash(git -C * commit)` refuses some commands that only read, such as `git -C <folder> log --grep commit`, and the hook cannot let them through. Write such a command without the bare word, as in `git -C <folder> log --grep=commit`. The entries stay this wide because Claude Code has no pattern for one folder alone, and a narrower set would let `git -C <folder> push` run wherever the hook is not running.
+
 `git_blocks` in the manifest is `true` in both templates, and a manifest without the key counts as `true`. Setup's plan says whether the blocks are on, and names an agent that has no hook and so is not fully covered. The validator fails when an entry is missing from Claude's settings, when a hook file does not match the manifest or has no `PreToolUse` handler that runs `context_hooks.py`, with its options, for every shell tool, and when the project's copies of the scripts are missing or damaged.
 
 ## A project that is already set up

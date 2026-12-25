@@ -62,6 +62,7 @@ CLAUDE_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse"
                  "PostCompact", "SessionEnd")
 EVERY_TURN = ("SessionStart", "UserPromptSubmit", "Stop")
 GIT_FLAG = "--allow-git-changes"   # in the PreToolUse handler of a project that turned the Git blocks off
+HOOK_PARTS = ("state", "state2", "checkpoint", "rules", "rules2")   # what context_hooks.py takes as --part, in the order they are sent
 SHELL_TOOLS = {"claude": {"Bash", "Monitor", "PowerShell"}, "codex": {"Bash"}}   # the tools that run shell commands
 # What each script of a project must define for the hook to refuse Git changes.
 GIT_PARTS = {"context_hooks.py": "git_block", "git_guard.py": "refusal", "tasks.py": "git_change_reason"}
@@ -94,8 +95,7 @@ def expected(harness: str, root: Path, planned_python: Path | None = None, git_c
             return hook
         edits = "Edit|Write|MultiEdit|NotebookEdit"
         return {"hooks": {
-            "SessionStart": [{"hooks": [handler("state"), handler("state2"), handler("checkpoint"), handler("rules"),
-                                        handler("rules2")]}],
+            "SessionStart": [{"hooks": [handler(part) for part in HOOK_PARTS]}],
             "UserPromptSubmit": [{"hooks": [handler()]}],
             # Every tool, MCP tools included: the call held after a compaction and the reminder count need them all.
             "PreToolUse": [{"matcher": "*", "hooks": [handler(block=True)]}],
@@ -226,21 +226,25 @@ def script_place(words: list):
 
 
 def runs_hook(harness: str, words: list) -> bool:
-    """Whether a command line has Python run context_hooks.py with the two options it stops without and with none that it
-    does not know, which stops it too. A line that only names the script, as echo does, runs nothing."""
+    """Whether a command line has Python run context_hooks.py with the two options it stops without and with no option or
+    value that it does not know, which stops it too. A line that only names the script, as echo does, runs nothing."""
     at = script_place(words)
     if at is None or re.split(r"[/\\]", words[at])[-1] != "context_hooks.py":
         return False
-    given, rest = {}, iter(words[at + 1:])
+    given, rest = set(), iter(words[at + 1:])
     for word in rest:
         option, equals, value = word.partition("=")
         if word == GIT_FLAG:
             continue
-        if option not in ("--harness", "--project-root", "--part"):
+        value = value if equals else next(rest, "")
+        if option == "--project-root":
+            taken = value and (equals or not value.startswith("-"))
+        else:
+            taken = value in {"--harness": (harness,), "--part": HOOK_PARTS}.get(option, ())
+        if not taken:
             return False
-        given[option] = value if equals else next(rest, "")
-    root = given.get("--project-root", "")
-    return given.get("--harness") == harness and bool(root) and not root.startswith("--")
+        given.add(option)
+    return {"--harness", "--project-root"} <= given
 
 
 def git_hook(harness: str, data) -> str:
@@ -672,9 +676,15 @@ def install(harness: str, root: Path, replace: bool, apply: bool, out=print, *, 
         out("DRY-RUN  nothing was written; rerun with --apply to write it")
         return 0
     path.parent.mkdir(parents=True, exist_ok=True)
-    pending = path.with_name(path.name + ".writing")
-    pending.write_bytes(data)
-    os.replace(pending, path)
+    # A new name each time, so that nothing already there, such as a link that leads outside the project, is written to.
+    pending = path.with_name(f"{path.name}.{os.urandom(4).hex()}.writing")
+    try:
+        with open(pending, "xb") as handle:
+            handle.write(data)
+        os.replace(pending, path)
+    except OSError:
+        pending.unlink(missing_ok=True)
+        raise
     out(f"WROTE    {path}")
     out(NEXT_STEPS[harness])
     return 0
@@ -827,7 +837,12 @@ def run_self_test(work: Path) -> int:
             for case, words in {"on: run": run, "on: the py launcher": ["py", "-3.12", *run[5:]], "none: echo": ["echo", *run[5:]],
                                 "none: -c": [run[0], "-c", "pass", *run[5:]], "none: -m": [run[0], "-m", "x", *run[5:]],
                                 "none: another script first": [run[0], "x.py", *run[5:]], "none: no script": run[:5],
-                                "none: an unknown option": [*run, "--x"], "none: a second command": [*run, ";", "ls"]}.items():
+                                "none: an unknown option": [*run, "--x"], "none: a second command": [*run, ";", "ls"],
+                                "on: a part": [*run, "--part", "rules2"], "on: a part with =": [*run, "--part=state"],
+                                "none: an unknown part": [*run, "--part", "invalid"], "none: a part without its value": [*run, "--part"],
+                                "none: a flag for a part": [*run, "--part", GIT_FLAG], "none: a root without its value": [
+                                    *run[:-1], "--part", "state"], "none: a flag for a root": [*run[:-1], GIT_FLAG],
+                                "on: a root with =": [*run[:-2], "--project-root=-p"], "none: two parts, one unknown": [*run, "--part=x", "--part=state"]}.items():
                 handler = {"command": words[0], "args": words[1:]} if harness == "claude" else {"command": " ".join(words)}
                 states[harness, case] = git_hook(harness, {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [handler]}]}})
         states["claude", "none: disabled"] = git_hook("claude", {**wanted["claude"], "disableAllHooks": True})
@@ -847,6 +862,18 @@ def run_self_test(work: Path) -> int:
         expect("git_scripts", all(problems) and problems[1::2] == ["FAIL"] * 3 and git_scripts_problem(scripts) is None,
                f"an empty, broken or missing git_guard.py fails, with the blocks on or off ({problems[::2]})")
         expect("install_no_leftovers", not list(root.rglob("*.writing")), "no partly written file is left behind")
+        import context_hooks   # here only: the check itself must work beside a damaged one
+        expect("hook_parts", HOOK_PARTS == (*context_hooks.STATE_PARTS, context_hooks.CHECKPOINT_PART, *context_hooks.RULES_PARTS),
+               "the parts that a hook file can name are the ones that context_hooks.py takes")
+        # A file that waits under the name an interrupted run used can be a link; a hard link shows it without Windows rights.
+        mine, planted = temporary / "mine.txt", codex_file.with_name(codex_file.name + ".writing")
+        mine.write_bytes(b"mine")
+        os.link(mine, planted)
+        codex_file.unlink()
+        status = install("codex", root, True, True, quiet)
+        expect("install_never_through_a_link", status == 0 and mine.read_bytes() == b"mine" and codex_file.read_bytes() == written["codex"]
+               and list(root.rglob("*.writing")) == [planted], "a file that stands under a temporary name is never written to")
+        planted.unlink()
         # A failed step is warned about whether the call ran or a guard denied it.
         (root / "work" / "hooks").mkdir(parents=True, exist_ok=True)
         # Stamped after the install, as check() compares it with the hook file's own time, which is finer than a

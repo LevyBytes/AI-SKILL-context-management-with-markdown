@@ -39,7 +39,7 @@ tools:
       next: "python scripts/self_improvement/research/studies/study_queue.py next --queue <queue>"
       start: "python scripts/self_improvement/research/studies/study_queue.py start --queue <queue> --work <number> [--id <id>] [--why <why>] [--more] [--keys <keys>]"
       request: "python scripts/self_improvement/research/studies/study_queue.py request --queue <queue> --work <number> --address <address> [--query <query>] [--again <again>]"
-      outcome: "python scripts/self_improvement/research/studies/study_queue.py outcome --queue <queue> --work <number> --request <request> --result {answered|downloaded|nothing|refused} [--sign {captcha|sign-in|http-403|http-429|http-503|unusual-traffic}] [--at <at>] --note <note>"
+      outcome: "python scripts/self_improvement/research/studies/study_queue.py outcome --queue <queue> --work <number> --request <request> --result {answered|downloaded|nothing|refused|unopened} [--sign {captcha|sign-in|http-403|http-429|http-503|unusual-traffic}] [--at <at>] --note <note>"
       choose: "python scripts/self_improvement/research/studies/study_queue.py choose --queue <queue> --work <number> --address <address> --why <why>"
       offer: "python scripts/self_improvement/research/studies/study_queue.py offer --queue <queue> --work <number> --file <file> --from <source> [--copy-version {published|accepted manuscript|preprint|unknown}] [--keys <keys>] [--field <field>] [--name <name>] [--kind {documentation|opinion|study}]"
       page: "python scripts/self_improvement/research/studies/study_queue.py page --queue <queue> --work <number> [--file <file>] [--field <field>] [--name <name>] [--kind {documentation|opinion|study}] [--page-address {declared|served}]"
