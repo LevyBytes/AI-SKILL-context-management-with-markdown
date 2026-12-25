@@ -158,7 +158,7 @@ def sha256_of(path: Path) -> str:
 def download(url: str, dest: Path) -> None:
     """Fetch url into dest through a .part file, so a broken download never looks finished."""
     # A new name each time, so that nothing already there, such as a link that leads elsewhere, is written to.
-    part = dest.with_name(f"{dest.name}.{os.urandom(4).hex()}.part")
+    part = dest.with_name(f"{os.urandom(8).hex()}.part")   # short, since the target's own name can be as long as one may be
     try:
         with urllib.request.urlopen(url, timeout=120) as response, part.open("xb") as out:
             shutil.copyfileobj(response, out, 1 << 20)
@@ -766,7 +766,11 @@ def self_test(work: Path) -> int:
     mine.write_bytes(b"mine")
     source.write_bytes(b"image")
     for name in planted:
-        os.link(mine, name)
+        try:
+            os.link(mine, name)
+        except OSError as error:   # a file system without hard links: a plain file waits there instead
+            name.write_bytes(b"mine")
+            print(f"SKIPPED  that {name.name} is a link: {error}")
     keeper.save({"name": "abc"})
     download(source.as_uri(), links / "got.tar")
     expect("never_through_a_link", mine.read_bytes() == b"mine" and keeper.load() == {"name": "abc"}

@@ -35,6 +35,8 @@ python scripts/setup_tasks/set_terminal.py --project-root <project folder> --ven
 2. Show the owner the plan. Settings, access and hook changes need the owner's approval. A request to initialize a project covers installing its hooks; a request for one of these tasks does not.
 3. Run the same command with `--apply`. The script writes its files, then plans again and fails if a second run would still change anything.
 
+No two folders of a workspace get one name. A folder without a `name` of its own has its folder's name, as in VS Code, so `set_workspace.py` and `add_folder.py` stop when another folder already has the name they would give; give that folder another `name` in the workspace file first.
+
 Give `set_workspace.py`, `make_launcher.py` and `add_context.py` the text the owner puts in front of every project folder's name, such as `--name-prefix Kaizen_`. They leave it out of the window title, the launcher's name and the headings of the brief and the routers.
 
 `set_terminal.py --no-venv` writes a profile that activates no Python environment. VS Code's Python extension can still activate the workspace's interpreter in it, since the script leaves the extension's settings as they are.

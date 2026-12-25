@@ -79,6 +79,17 @@ def self_test(folder: Path, expect: P.Expect) -> None:
     expect("venv_from_folder", outcomes == [(0, str(venv), True)] * 2 + [(2, None, True)] * 2,
            f"a workspace that names the venv by its folder names it for the terminal too {outcomes}")
 
+    # VS Code names a workspace folder without a name after the folder itself, and so does a setting that refers to it.
+    root = P.sample_project(folder / "unnamed", {"python.defaultInterpreterPath": V.venv_interpreter("${workspaceFolder:Sample}/.venv")})
+    P.I.stand_in_venv(root / ".venv")
+    path = root / P.DEFAULT_WORKSPACE
+    path.write_bytes(P.I.json_bytes({**P.read_json(path), "folders": [{"path": ".."}]}))
+    status, lines = P.attempt(build, root, parse_args(["--plain"]))
+    data = P.read_json(path)
+    expect("unnamed_folder", status == 0 and data["folders"] == [{"path": ".."}]
+           and data["settings"][V.WINDOWS_TERMINAL_ENV]["PROJECT_TERMINAL_ROOT"] == "${workspaceFolder:Sample}",
+           f"an interpreter named through a folder without a name of its own is followed, and the entry stays ({status}, {lines[-2:]})")
+
     root = P.sample_project(folder / "unlisted")
     source = root.parent / "Source"
     source.mkdir()

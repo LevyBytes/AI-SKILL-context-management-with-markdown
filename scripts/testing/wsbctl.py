@@ -1530,7 +1530,11 @@ def self_test(work: Path) -> int:
     mine, state_file = work / "mine.txt", keeper.state_path("abc")
     planted = state_file.with_suffix(".tmp")
     mine.write_bytes(b"mine")
-    os.link(mine, planted)
+    try:
+        os.link(mine, planted)
+    except OSError as error:   # a file system without hard links: a plain file waits there instead
+        planted.write_bytes(b"mine")
+        print(f"SKIPPED  that {planted.name} is a link: {error}")
     keeper.save({"id": "abc"})
     expect("state_never_through_a_link", mine.read_bytes() == b"mine" and keeper.load("abc") == {"id": "abc"}
            and sorted(keeper.state_dir.iterdir()) == sorted([state_file, planted]))

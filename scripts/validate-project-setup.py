@@ -268,7 +268,7 @@ def load_toml(path: Path, inputs: Inputs, report: Report) -> Any:
 
 
 def compare(report: Report, code: str, actual: Any, expected: Any, detail: str) -> None:
-    if actual == expected:
+    if type(actual) is type(expected) and actual == expected:   # to Python, a settings file's 1 is also true
         report.pass_(code, detail)
     else:
         report.fail(code, f"{detail}; expected={expected!r}, actual={actual!r}")
@@ -931,8 +931,13 @@ def check_hook_setup(report: Report, manifest: dict[str, Any], root: Path, clien
                               f"it ({exc}); {install}, which rewrites it")
             continue
         hooks = data.get("hooks") if isinstance(data, dict) else None
-        if "context_hooks.py" in json.dumps(hooks or {}):
-            report.pass_(code, f"{relative} runs context_hooks.py; check_hooks.py compares each handler and whether they fire")
+        if "context_hooks.py" in json.dumps(hooks or {}):   # without the hooks at session start, an agent gets no task and no rules
+            missing = HOOK_CHECKER.missing_events(harness, data)
+            if missing and harness in wanted:
+                report.fail(code, f"{relative} runs context_hooks.py, but not at {', '.join(missing)}; once the owner approves, run "
+                                  f"{hook_command(manifest)} --install {harness}{flag} --replace --apply")
+            else:
+                report.pass_(code, f"{relative} runs context_hooks.py; check_hooks.py compares each handler and whether they fire")
             check_git_hook(report, harness, relative, data, manifest, root)
         elif harness in wanted:
             report.fail(code, f"{relative} holds no hook that runs context_hooks.py; {install}")
@@ -2207,7 +2212,7 @@ def run_with_report(report_file: Path | None, body: Callable[[], int]) -> int:
     header = (f"command: {command}\npython: {sys.version.split()[0]} ({sys.executable})\n"
               f"finished: {datetime.now().astimezone().isoformat(timespec='seconds')}\nexit: {status}\n\n")
     # A new name each time, so that nothing already there, such as a link that leads elsewhere, is written to.
-    partial = target.with_name(f"{target.name}.{os.urandom(4).hex()}.partial")
+    partial = target.with_name(f"{os.urandom(8).hex()}.partial")   # short, since the target's own name can be as long as one may be
     try:
         with open(partial, "xb") as handle:
             handle.write((header + captured).replace("\r\n", "\n").encode("utf-8"))
@@ -2393,7 +2398,7 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
     )
     quoted_roots = ", ".join(json.dumps(str(item)) for item in codex_roots)
     exclude_tmpdir = "false" if mutation == "codex-tmpdir-inheritance" else "true"
-    exclude_slash = "" if mutation == "codex-slash-tmp" else "exclude_slash_tmp = true\n"
+    exclude_slash = {"codex-slash-tmp": "", "codex-slash-tmp-number": "exclude_slash_tmp = 1\n"}.get(str(mutation), "exclude_slash_tmp = true\n")
     codex_text = (
         ("" if mutation == "codex-setting-missing" else 'personality = "pragmatic"\n\n')
         + "[sandbox_workspace_write]\n"
@@ -2895,8 +2900,8 @@ def run_self_test(work: Path) -> int:
     saved = os.environ.get("CODEX_HOME")
     hook_root, codex_folder = temporary / "hook-rows", temporary / "hook-rows-codex"
     options = b" --harness codex --project-root ."
-    handler = (b'{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "python context/scripts/context_hooks.py'
-               + options + b'"}]}]}}')
+    handler = json.dumps({"hooks": {event: [{"hooks": [{"type": "command", "command": "python context/scripts/context_hooks.py" + options.decode()}]}]
+                                    for event in HOOK_CHECKER.CLAUDE_EVENTS}}).encode("utf-8")
 
     def hook_rows(**manifest: Any) -> dict[str, str]:
         report = Report()
@@ -2935,8 +2940,10 @@ def run_self_test(work: Path) -> int:
             shutil.copyfile(Path(__file__).resolve().parent / "context_management" / name, project_scripts / name)
         after = hook_rows()
         rows = {"unguarded": unguarded, "off, still refusing": hook_rows(git_blocks=False)}
-        (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(b"PreToolUse", b"Stop"))
-        rows.update({"on, but only Stop": hook_rows(), "off, only Stop": hook_rows(git_blocks=False)})
+        (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(b"PreToolUse", b"Other"))
+        rows.update({"on, but no PreToolUse": hook_rows(), "off, no PreToolUse": hook_rows(git_blocks=False)})
+        (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(b"SessionStart", b"Other"))
+        some = [hook_rows(context={"hook_clients": clients})["hooks_codex"] for clients in (["codex-cli"], [])]
         (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(
             b"context/scripts/context_hooks.py", b"'x " + GIT_FLAG.encode() + b"/context/scripts/context_hooks.py'"))
         rows["on, flag in a path"] = hook_rows()
@@ -2952,10 +2959,12 @@ def run_self_test(work: Path) -> int:
         (hook_root / ".codex" / "hooks.json").write_bytes(handler)
         said = {name: value.get("git_blocks_codex") for name, value in rows.items()}
         (summary.pass_ if said == {"unguarded": "failed", "off, still refusing": "failed", "no hooks": "warning",
-                                   "on, but only Stop": "failed", "off, only Stop": "skipped", "on, flag in a path": "passed",
+                                   "on, but no PreToolUse": "failed", "off, no PreToolUse": "skipped", "on, flag in a path": "passed",
                                    "on, without options": "failed",
                                    "on, but allowed": "failed", "off": "skipped", "off, broken guard": "failed"} else summary.fail)(
             "git_block_rows", f"the hook file and the manifest must agree on whether agents may change Git ({said})")
+        (summary.pass_ if some == ["failed", "passed"] and rows["on, but no PreToolUse"]["hooks_codex"] == "failed" else summary.fail)(
+            "hook_events", f"a hook file that the manifest asks for and that leaves an event out fails ({some})")
         from unittest.mock import patch
         original_read = Path.read_bytes
         attempts = []
@@ -3001,7 +3010,11 @@ def run_self_test(work: Path) -> int:
     # A file that waits under a temporary name can be a link; a hard link shows it without Windows rights.
     mine, planted = temporary / "mine.txt", report_path.with_name("report.txt.partial")
     mine.write_bytes(b"mine")
-    os.link(mine, planted)
+    try:
+        os.link(mine, planted)
+    except OSError as error:   # a file system without hard links: a plain file waits there instead
+        planted.write_bytes(b"mine")
+        summary.skip("report_link", f"no hard links here, so a plain file waited under a temporary name instead: {error}")
     with contextlib.redirect_stdout(io.StringIO()):
         first = run_with_report(report_path, lambda: (print("PASSED   sample: one"), 1)[1])
         again = run_with_report(report_path, lambda: 0)
@@ -3012,7 +3025,7 @@ def run_self_test(work: Path) -> int:
         f"--report saves the output after the command line, interpreter and exit status, with LF, and refuses an existing "
         f"file (exit {first}, then {again}; {saved_bytes[:60]!r})",
     )
-    (summary.pass_ if mine.read_bytes() == b"mine" and list(report_path.parent.glob("report.txt.*")) == [planted] else summary.fail)(
+    (summary.pass_ if mine.read_bytes() == b"mine" and list(report_path.parent.glob("*.partial")) == [planted] else summary.fail)(
         "report_never_through_a_link", "a file that stands under a temporary name is never written to, and none of ours is left behind")
     if physical_containment_fixture(temporary):
         summary.pass_(
@@ -3087,6 +3100,7 @@ def run_self_test(work: Path) -> int:
         ("router-nested-fence-length", "router-nested-fence-length", "router_targets"),
         ("codex-tmpdir-inheritance", "codex-tmpdir-inheritance", "codex_exclude_tmpdir_env"),
         ("codex-slash-tmp", "codex-slash-tmp", "codex_exclude_slash_tmp"),
+        ("codex-slash-tmp-number", "codex-slash-tmp-number", "codex_exclude_slash_tmp"),
         ("missing-provider-matrix", "missing-provider-matrix", "manifest_provider_contracts"),
         ("valid-claude-subfolder-root", "valid-claude-subfolder-root", None),
         ("valid-codex-subfolder-root", "valid-codex-subfolder-root", None),

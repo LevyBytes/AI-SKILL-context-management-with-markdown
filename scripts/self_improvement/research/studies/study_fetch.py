@@ -189,7 +189,7 @@ Notes for agents driving this script
   - "refused an earlier request" or "until the owner allows it": a service answered HTTP 429, 403 or 503, so the script
     sends it nothing more, at any of its hosts or through a redirect, and retries nothing. The store, which is made for this
     when there is none yet, keeps the refusal in .study_services.json, so later runs and every queue on the store keep to
-    it as well. Tell the owner, wait hours, not
+    it as well; --plan keeps it there too, and only prints it when there is no store. Tell the owner, wait hours, not
     minutes, before one new request, and never fetch the same works from another address of the service to get around the
     refusal. Once the owner says that requests may go on, study_queue.py allow records the owner's words for the refusal
     whose ID the message gives. An arXiv refusal that lasts goes to arXiv through its contact page
@@ -576,9 +576,10 @@ class Refused(StudyError):
     """A server's refusal, HTTP 403, 429 or 503, with the seconds its Retry-After header gives, when it gives them.
     HTTP 429 and 503 ask for a later request; a site's HTTP 403 mostly stands."""
 
-    def __init__(self, message: str, code: int, retry_after: Optional[float] = None):
+    def __init__(self, message: str, code: int, retry_after: Optional[float] = None, at: str = ""):
         super().__init__(message)
         self.code, self.retry_after, self.temporary = code, retry_after, code in (429, 503)
+        self.at = at  # the address that answered, after any redirect
         _refusals[0] += 1  # the pause between saves widens after a save that met one
         _refusals[1] = max(_refusals[1], retry_after or 0.0)
 
@@ -709,7 +710,7 @@ def page_url(declared: str, served: str, choice: Optional[str] = None) -> tuple:
     """Return (the address that names a web page, why the one the page declares is not used or ""). A page declares its
     address in its canonical link or og:url, which a site can fill in wrongly, with a placeholder or the same address on
     every page, so a declared address is used only on the host the page was served from, ignoring www., and never when it
-    is the site's front page and the served page is not. choice, from --page-address, settles it instead: "declared" or
+    is the site's front page and the served page is not, such as /?p=123. choice, from --page-address, settles it instead: "declared" or
     "served"."""
     if urllib.parse.urlsplit(declared).scheme not in ("http", "https"):
         return served, ""
@@ -723,7 +724,7 @@ def page_url(declared: str, served: str, choice: Optional[str] = None) -> tuple:
         return served, "--page-address served was given"
     if named.netloc != own.netloc:
         return served, "it is on another host"
-    if named.path == "/" and not named.query and own.path != "/":
+    if named.path == "/" and not named.query:
         return served, "it is the site's front page"
     return declared, ""
 
@@ -927,6 +928,7 @@ _arxiv_cache = {}  # prefetched API answers by arXiv ID, for this process
 # when this run begins.
 _store = [None, True, None]
 _unkept = []  # each (service, HTTP code) refused before that store was there to keep it
+_store_lock = threading.Lock()
 _last_core = [0.0, "api.core.ac.uk"]  # when an API was last asked, and its name in SERVICES_FILE
 _last_s2 = [0.0, "api.semanticscholar.org"]
 _last_crossref = [0.0, "api.crossref.org"]
@@ -998,7 +1000,7 @@ def stop_service(url: str, code: int) -> None:
             "arXiv" if service == "arxiv.org" else service, code)
         if _on_refusal[0]:
             _on_refusal[0](service, code)
-        elif _store[0] is not None and _store[1]:
+        elif current_store() is not None:  # also in a plan, which writes nothing else: every project keeps to it
             keep_refusal(_store[0], service, "http-{0}".format(code), "a request of study_fetch.py")
         elif _store[2] is not None:
             _unkept.append((service, code))
@@ -1008,7 +1010,7 @@ def check_service(url: str, known: bool = False) -> None:
     """Raise before a request to a service that refused an earlier one, in this process or, by the store's record, in a
     queue on the same store. With known, what this process knows is enough."""
     service = service_of(url)
-    if not known and service not in _stopped and _store[0] is not None:
+    if not known and service not in _stopped and current_store() is not None:
         why = refusal_of(_store[0], service)
         if why:
             _stopped[service] = why
@@ -1085,8 +1087,10 @@ def services(root: Path):
 
 
 def service_entry(entries: dict, name: str) -> dict:
-    """A service's entry: the owner's interval or None, the time its next request may start, and its refusals."""
-    return entries.setdefault(name, {"interval": None, "last": None, "next_at": 0.0, "refused": None, "refusals": []})
+    """A service's entry: the owner's interval or None, the time its next request may start, the longest wait that the
+    command that set this time allows, and its refusals."""
+    return entries.setdefault(name, {"interval": None, "last": None, "next_at": 0.0, "longest": 0.0, "refused": None,
+                                     "refusals": []})
 
 
 def read_services(root: Path) -> dict:
@@ -1101,13 +1105,17 @@ def read_services(root: Path) -> dict:
         return entries
 
 
-def keep_refusal(root: Path, name: str, sign: str, note: str) -> None:
+def keep_refusal(root: Path, name: str, sign: str, note: str, key: Optional[str] = None) -> None:
     """Record in the store that a service refused a request, so that nothing asks it until the owner allows it. The refusal has
-    an ID of its own, since two can come in one second and the owner's words count for the one the owner was shown."""
-    stop = {"id": os.urandom(4).hex(), "when": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(time.time())), "sign": sign,
-            "note": note}
+    an ID of its own, since two can come in one second and the owner's words count for the one the owner was shown. key is
+    that ID when the request has one: its refusal is kept once, however often a stopped command reports it again, and never
+    comes back after the owner allowed it."""
+    stop = {"id": key or os.urandom(4).hex(), "when": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(time.time())),
+            "sign": sign, "note": note}
     with services(root) as entries:
         entry = service_entry(entries, name)
+        if any(refusal_id(past) == key for past in entry["refusals"]):
+            return
         entry["refused"] = stop   # the latest one, which the owner is shown and allows
         entry["refusals"].append(stop)
 
@@ -1130,24 +1138,25 @@ def stopped_why(name: str, stop: dict) -> str:
 
 def take_turn(root: Path, name: str, shortest: float, longest: Optional[float] = None,
               told: Optional[Callable] = None) -> None:
-    """Wait for a service's next free time in the store's record and take it; the turn after it starts at random from
-    shortest to longest seconds later. A turn is taken only as it starts: of several commands that waited for one time,
-    one goes and the others wait again. A service that refused a request, before or during a wait, gives no turn: that
-    raises as check_service does. told is given the seconds before each wait. A clock set back never makes a wait longer
-    than longest."""
+    """Wait for the next free time of the service that name, a host or a service, belongs to and take it in the store's
+    record; the turn after it starts at random from shortest to longest seconds later. A turn is taken only as it starts: of
+    several commands that waited for one time, one goes and the others wait again. A service that refused a request, before
+    or during a wait, gives no turn: that raises as check_service does. told is given the seconds before each wait. A clock
+    set back never makes a wait longer than this command, or the one that set the time, allows."""
     longest, address = shortest if longest is None else longest, "https://{0}/".format(name)
+    name = service_of(address)
     while True:
         with services(root) as entries:
-            stop = (entries.get(service_of(address)) or {}).get("refused")
+            stop = (entries.get(name) or {}).get("refused")
             if stop:
-                _stopped[service_of(address)] = stopped_why(service_of(address), stop)
+                _stopped[name] = stopped_why(name, stop)
             check_service(address, known=True)
             entry, now = service_entry(entries, name), time.time()
-            entry["next_at"] = min(entry["next_at"], now + longest)
+            entry["next_at"] = min(entry["next_at"], now + max(longest, entry.get("longest") or 0.0))
             wait = entry["next_at"] - now
             if wait <= 0:
                 entry["last"] = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now))
-                entry["next_at"] = now + random.uniform(shortest, longest)
+                entry["next_at"], entry["longest"] = now + random.uniform(shortest, longest), longest
                 return
         if told:
             told(wait)
@@ -1157,15 +1166,30 @@ def take_turn(root: Path, name: str, shortest: float, longest: Optional[float] =
 def turn_ended(root: Path, name: str, shortest: float, longest: Optional[float] = None) -> None:
     """Count a service's interval from its answer, so that a slow one never shortens it."""
     with services(root) as entries:
-        entry = service_entry(entries, name)
-        entry["next_at"] = max(entry["next_at"], time.time() + random.uniform(shortest, longest or shortest))
+        entry = service_entry(entries, service_of("https://{0}/".format(name)))
+        free = time.time() + random.uniform(shortest, longest or shortest)
+        if free > entry["next_at"]:
+            entry["next_at"], entry["longest"] = free, longest or shortest
 
 
 def use_store(root: Optional[Path], paced: bool = True, later: Optional[Path] = None) -> None:
-    """Keep this process's requests to a store's record of its services, or, with None, to this process alone. A plan,
-    which writes nothing, is not paced by it but still sends nothing to a service that refused. later names a store that is not
-    there yet: main keeps the refusals of a run in it at the end, also when no save has made it."""
+    """Keep this process's requests to a store's record of its services, or, with None, to this process alone. A plan
+    is not paced by it, but sends nothing to a service that refused and keeps a refusal it meets. later names a store that is
+    not there yet: current_store turns to it once it is, and main keeps the refusals of a run in it at the end, also when no
+    save has made it."""
     _store[:] = [root, paced, later]
+
+
+def current_store() -> Optional[Path]:
+    """The store whose record of services this process keeps to now, or None: the one that use_store named, also when that was
+    not there yet and this run's first save or another project has made it since. The refusals met until then go into it."""
+    with _store_lock:
+        if _store[0] is None and _store[2] is not None and _store[2].is_dir() and not _is_link(_store[2]):
+            while _unkept:
+                keep_refusal(_store[2], _unkept[0][0], "http-{0}".format(_unkept[0][1]), "a request of study_fetch.py")
+                del _unkept[0]
+            _store[0], _store[2] = _store[2], None
+        return _store[0]
 
 
 def use_named_store(root: Path, plan: bool) -> None:
@@ -1195,9 +1219,10 @@ def _request(url: str, label: str, accept: Optional[str] = None, limit: Optional
         if err.code == 429:
             until = headers.get("x-ratelimit-retry-after") or headers.get("Retry-After") or ""
             raise Refused("{0} is limiting this IP address (HTTP 429){1}; wait before the next request.".format(
-                label, " until " + until.strip() if until.strip() else ""), 429, retry_seconds(headers))
+                label, " until " + until.strip() if until.strip() else ""), 429, retry_seconds(headers), err.geturl() or url)
         if err.code in (403, 503):
-            raise Refused("{0} request failed (HTTP {1}).".format(label, err.code), err.code, retry_seconds(headers))
+            raise Refused("{0} request failed (HTTP {1}).".format(label, err.code), err.code, retry_seconds(headers),
+                          err.geturl() or url)
         raise StudyError("{0} request failed (HTTP {1}).".format(label, err.code))
     except urllib.error.URLError as err:
         if isinstance(err.reason, OSError) and _blocked(err.reason):
@@ -1225,8 +1250,11 @@ def _reserve(last: list, interval: float, sleep: Optional[Callable], clock: Opti
     many commands on the store that use_store names. A service that refused a request is not waited for."""
     if len(last) > 1:
         check_service("https://{0}/".format(last[1]))
-    if _store[0] is not None and _store[1] and len(last) > 1 and sleep is None and clock is None:
-        take_turn(_store[0], last[1], interval)
+    if len(last) > 1 and sleep is None and clock is None and _store[1] and current_store() is not None:
+        if last[0]:  # a request of this process from before the store was there
+            time.sleep(max(0.0, last[0] + interval - time.monotonic()))
+        take_turn(_store[0], last[1], interval, told=lambda wait: wait <= interval or print(
+            "waiting {0:.0f} s before the next request to {1}".format(wait, last[1]), file=sys.stderr, flush=True))
         return
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     with _pace_lock:
@@ -1241,7 +1269,7 @@ def is_arxiv_address(url: str) -> bool:
     """An address on arXiv's servers: arxiv.org or one of its subdomains, such as export.arxiv.org, or an arXiv DOI,
     which doi.org sends on to arxiv.org."""
     parts = urllib.parse.urlsplit(url or "")
-    host = (parts.hostname or "").lower()
+    host = (parts.hostname or "").lower().rstrip(".")  # arxiv.org. is the same host
     if host == "arxiv.org" or host.endswith(".arxiv.org"):
         return True
     return host in ("doi.org", "dx.doi.org") and urllib.parse.unquote(parts.path).lower().startswith("/10.48550/")
@@ -1314,9 +1342,9 @@ def browser_get(url: str, label: str = "arXiv", accept: Optional[str] = None, **
             return None
         if status == 429:
             raise Refused("{0} is limiting this IP address (HTTP 429); wait before the next request.".format(label),
-                          429, retry_seconds(headers))
+                          429, retry_seconds(headers), url)
         if status in (403, 503):
-            raise Refused("{0} request failed (HTTP {1}).".format(label, status), status, retry_seconds(headers))
+            raise Refused("{0} request failed (HTTP {1}).".format(label, status), status, retry_seconds(headers), url)
         if status >= 400:
             raise StudyError("{0} request failed (HTTP {1}).".format(label, status))
         return response.body()
@@ -1332,7 +1360,7 @@ def arxiv_get(url: str, sleep: Optional[Callable] = None, clock: Optional[Callab
     any command on the store, ARXIV_INTERVAL seconds after the previous one ends, as arXiv's API terms ask. A refusal, HTTP
     403, 429 or 503, is never retried: no later arXiv request is sent in this process, and each raises the reason
     instead."""
-    store = _store[0] if _store[1] and sleep is None and clock is None else None
+    store = current_store() if _store[1] and sleep is None and clock is None else None
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     one = contextlib.nullcontext() if store is None else locked(
         opened_store(store) / ARXIV_LOCK, "another command is asking arXiv; waiting for its answer")
@@ -3324,7 +3352,7 @@ def run_command(argv: Optional[list]) -> int:
     parser.add_argument("--without-body", action="store_true",
                         help="list the stored works whose summary has no body yet, each summary's path and title, and "
                              "save nothing")
-    parser.add_argument("--plan", action="store_true", help="print the folder and files without writing")
+    parser.add_argument("--plan", action="store_true", help="print the folder and files without writing them; only a service's refusal is kept")
     parser.add_argument("--self-test", action="store_true", help="run the self-test offline under --work and exit")
     parser.add_argument("--work", type=Path, help="an approved folder for the self-test's sample files")
     args = parser.parse_args(argv)
@@ -3891,6 +3919,9 @@ def run_self_test(work: Path) -> int:
                         for declared, why in refused.items())
                 and all(page_url(declared, color) == (color, "") for declared in ("", "mailto:press@example.test"))
                 and page_url(front, front + "?utm_source=x") == (front, "")
+                and page_url(front, front + "?p=123") == (front + "?p=123", "it is the site's front page")
+                and page_url(front, front + "?p=123", "declared") == (front, "")
+                and page_url(front + "?p=123", front + "?p=123&utm_source=x") == (front + "?p=123", "")
                 and page_url("https://REPLACE_ME/", color, "declared") == ("https://REPLACE_ME/", "")
                 and page_url("https://design.example.test/colour", color, "served")[0] == color
                 and source_address("downloaded from https://a.example/x, copied from D:/p.html") == "https://a.example/x"
@@ -4912,6 +4943,7 @@ def run_self_test(work: Path) -> int:
     @check("shared_services", "requests from two commands on a store start an API's interval apart, a refusal one queue "
                               "recorded stops the other's requests, a plan writes nothing, and a damaged record stops all")
     def _():
+        import io
         store, waits, real, during = temporary / "services", [], time.time, []
         store.mkdir()
 
@@ -4931,9 +4963,27 @@ def run_self_test(work: Path) -> int:
             take_turn(store, "api.openaire.eu", OPENAIRE_INTERVAL)
             together, waits[:] = list(waits), []
             with services(store) as entries:
-                service_entry(entries, "export.arxiv.org")["next_at"] = time.time() + 9e6
+                service_entry(entries, "arxiv.org")["next_at"] = time.time() + 9e6
             take_turn(store, "export.arxiv.org", ARXIV_INTERVAL)
             set_back, waits[:] = sum(waits), []
+            # The browser and the API ask one service, under whichever host: the browser's longer wait holds for the API too.
+            take_turn(store, "crossref.org", 40, 60)
+            waits[:] = []
+            turn_ended(store, "crossref.org", 40, 60)
+            left = read_services(store)["crossref.org"]["next_at"] - time.time()
+            _last_crossref[0] = 0.0
+            with mock.patch.object(sys, "stderr", io.StringIO()) as said:
+                use_store(store)
+                _reserve(_last_crossref, CROSSREF_INTERVAL, None, None)
+            shared, waits[:] = (39 < left <= 60 and abs(sum(waits) - left) < 1 and "before the next request to api.crossref.org" in said.getvalue()
+                                and "api.crossref.org" not in read_services(store)), []
+            with services(store) as entries:
+                service_entry(entries, "crossref.org")["next_at"] = time.time() + 9e6
+            take_turn(store, "crossref.org", 40, 60)
+            shared, waits[:] = shared and sum(waits) <= 61, []
+            turn_ended(store, "later.test", 40, 60)   # a page whose turn this command did not take, such as after a redirect
+            take_turn(store, "later.test", 1)
+            shared, waits[:] = shared and 39 < sum(waits) <= 60, []
             # A refusal that another command meets during the wait stops the request that waited.
             def refused() -> None:
                 with services(store) as entries:
@@ -4946,17 +4996,17 @@ def run_self_test(work: Path) -> int:
                                    "until the owner allows it\\.$") and len(waits) == 1
             # One recorded before the request asks for its turn stops it without a wait, and takes no turn.
             with services(store) as entries:
-                turn = service_entry(entries, "api.openaire.eu")["next_at"] = time.time() + 60
-                service_entry(entries, service_of("https://api.openaire.eu/"))["refused"] = {
+                turn = service_entry(entries, "openaire.eu")["next_at"] = time.time() + 60
+                service_entry(entries, "openaire.eu")["refused"] = {
                     "when": "2026-12-23T07:00:00", "sign": "http-429"}
             _stopped.clear()
             waits[:] = []
             unwaited = raises(lambda: _reserve(_last_openaire, OPENAIRE_INTERVAL, None, None), "until the owner allows it\\.$")
             _stopped.clear()
             unwaited = (raises(lambda: take_turn(store, "api.openaire.eu", OPENAIRE_INTERVAL), "until the owner allows it\\.$")
-                        and unwaited and not waits and read_services(store)["api.openaire.eu"]["next_at"] == turn)
+                        and unwaited and not waits and read_services(store)["openaire.eu"]["next_at"] == turn)
             with services(store) as entries:
-                entries[service_of("https://api.openaire.eu/")]["refused"] = None
+                entries["openaire.eu"]["refused"] = None
             use_store(None)
             _stopped.clear()
         with services(store) as entries:
@@ -4975,11 +5025,57 @@ def run_self_test(work: Path) -> int:
         _stopped.clear()
         return (len(paced) == 1 and OPENAIRE_INTERVAL - 5 < paced[0] <= OPENAIRE_INTERVAL and set_back <= ARXIV_INTERVAL + 1
                 and len(together) == 2 and together[1] > OPENAIRE_INTERVAL - 5 and held_back and unwaited and stopped
-                and unwritten and damaged)
+                and unwritten and damaged and shared)
+
+    @check("store_made_meanwhile", "a run whose store is not there yet keeps to it as soon as it is: a refusal met before goes into it, and "
+                                   "one that another command records there stops this run's next request")
+    def _():
+        store, asked, waits, clock = temporary / "made-meanwhile", [], [], [100.0]
+
+        def fake_open(request, timeout=60):
+            asked.append(request.full_url)
+            raise urllib.error.HTTPError(request.full_url, 403, "Refused", {}, None)
+        _stopped.clear()
+        _unkept.clear()
+        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open), mock.patch.object(time, "sleep", side_effect=waits.append), \
+                mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]):
+            use_named_store(store, False)
+            _last_openaire[0] = 0.0
+            _reserve(_last_openaire, OPENAIRE_INTERVAL, None, None)
+            first = raises(lambda: _request("https://one.example.test/a", "the site"), "HTTP 403") and not store.exists()
+            store.mkdir()   # this run's first save, or another project
+            keep_refusal(store, "two.test", "captcha", "another queue's")
+            second = raises(lambda: _request("https://two.test/b", "the site"), "until the owner allows it")
+            _reserve(_last_openaire, OPENAIRE_INTERVAL, None, None)   # one interval after the turn taken before the store was there
+        entries = read_services(store)
+        plan = temporary / "plan-meanwhile"
+        use_named_store(plan, True)
+        plan.mkdir()
+        apart = current_store() is None   # a plan makes no store and turns to none
+        use_store(None)
+        _stopped.clear()
+        _last_openaire[0] = 0.0
+        return (first and second and asked == ["https://one.example.test/a"] and len(entries["example.test"]["refusals"]) == 1 and not _unkept
+                and waits[:1] == [OPENAIRE_INTERVAL] and "openaire.eu" in entries and apart)
+
+    @check("refusal_kept_once", "a refusal reported again under its request's ID is kept once: it neither comes back after the owner "
+                                "allowed it nor takes the place of a newer one")
+    def _():
+        store = temporary / "kept-once"
+        store.mkdir()
+        keep_refusal(store, "a.test", "captcha", "first", "aaaaaaaa")
+        keep_refusal(store, "a.test", "http-429", "newer")
+        keep_refusal(store, "a.test", "captcha", "first again", "aaaaaaaa")
+        entry = read_services(store)["a.test"]
+        with services(store) as entries:
+            entries["a.test"]["refused"] = None
+        keep_refusal(store, "a.test", "captcha", "and again", "aaaaaaaa")
+        return ([stop["note"] for stop in entry["refusals"]] == ["first", "newer"] and entry["refused"]["note"] == "newer"
+                and not refusal_of(store, "a.test") and len(read_services(store)["a.test"]["refusals"]) == 2)
 
     @check("refusal_kept", "a refusal met without a queue is kept in the store, with an ID of its own, so that a later run "
-                           "sends the service nothing; a plan keeps and makes nothing, and a store that was not there gets it "
-                           "at the end, whether the run made it or not")
+                           "sends the service nothing; a plan keeps one too, but makes no store, and a store that was not there gets "
+                           "it at the end, whether the run made it or not")
     def _():
         import io
         store, asked = temporary / "kept", []
@@ -4994,7 +5090,7 @@ def run_self_test(work: Path) -> int:
             return raises(lambda: _request(url, "the site"), "HTTP 403|until the owner allows it")
         with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open):
             use_store(store, paced=False)
-            planned = ask("https://one.example.test/a") and not list(store.iterdir())
+            planned = ask("https://one.example.test/a") and bool(refusal_of(store, "example.test"))
             use_store(store)
             answers = [ask("https://one.example.test/a"), ask("https://two.example.test/b")]
             entry = read_services(store)["example.test"]
@@ -5027,7 +5123,7 @@ def run_self_test(work: Path) -> int:
         use_store(None)
         _stopped.clear()
         return (planned and quiet and lost and all(answers) and entry["refused"] == entry["refusals"][0] and unmade
-                and [url for url in asked if "example" in url] == ["https://one.example.test/a"] * 2   # planned, then sent
+                and [url for url in asked if "example" in url] == ["https://one.example.test/a"]   # by the plan, and by nothing after it
                 and len(entry["refusals"]) == 1 and entry["refused"]["sign"] == "http-403" and len(entry["refused"]["id"]) == 8
                 and later["sign"] == "http-403" and later["id"] != entry["refused"]["id"])
 
@@ -5064,7 +5160,7 @@ def run_self_test(work: Path) -> int:
             _last_arxiv[0] = 0.0
             try:
                 answer = arxiv_get("https://export.arxiv.org/api/query?id_list=x")
-                left = read_services(store)["export.arxiv.org"]["next_at"] - time.time()
+                left = read_services(store)["arxiv.org"]["next_at"] - time.time()
             finally:
                 use_store(None)
                 _last_arxiv[0] = 0.0
@@ -5807,7 +5903,7 @@ def run_self_test(work: Path) -> int:
                                            "arxiv.org, a subdomain or an arXiv DOI on doi.org; another site or DOI is")
     def _():
         texts = ["https://arxiv.org/abs/2609.26532", "https://arxiv.org/pdf/2609.26532v2", "https://www.arxiv.org/html/x",
-                 "https://doi.org/10.48550/arXiv.2609.26532", "https://export.arxiv.org/pdf/2609.26532"]
+                 "https://doi.org/10.48550/arXiv.2609.26532", "https://export.arxiv.org/pdf/2609.26532", "https://arxiv.org./pdf/2609.26532"]
         others = ["https://doi.org/10.1509/jmr.13.0350", "https://notarxiv.org/abs/1"]
         with mock.patch.object(module, "http_get", side_effect=AssertionError("requested")), \
                 mock.patch.object(module, "fetch_page", side_effect=AssertionError("requested")):

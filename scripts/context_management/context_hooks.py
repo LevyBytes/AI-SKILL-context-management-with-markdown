@@ -81,6 +81,7 @@ REMIND_BUDGET = BUDGET   # characters for that reminder: the constraints are sen
 SAFETY_TOPIC = "safety"
 SAFETY_HEADING = "Safety rules, which outrank every other rule:"
 WRITES_KEPT = 50
+GIT_BLOCKS = 2   # the version of the Git blocks: raise it here and in check_hooks.py, git_guard.py and tasks.py together, see check_hooks.py
 SKIP_DIRS = ("work",)   # the project's task folders and evidence, which need no task record
 UNIVERSAL_NAME = re.compile(r"UNIVERSAL(?:_[a-z0-9]+)*\.md")   # the main document and its topic breakouts
 EDIT_TOOLS = {"claude": {"Edit", "Write", "MultiEdit", "NotebookEdit"}, "codex": {"apply_patch"}}
@@ -627,10 +628,14 @@ class Hooks:
         that RESEARCH names, which every project shares and which holds copies of other people's work."""
         research = os.environ.get("RESEARCH", "").strip()
         if research:   # links are followed: one in the store can lead into the project, and that edit is the project's
-            store, edited = (os.path.normcase(os.path.realpath(p)) for p in (research, path))
-            with contextlib.suppress(ValueError):   # paths on different drives share no folder
-                if os.path.commonpath([store, edited]) == store:
-                    return False
+            store, edited, project = (os.path.normcase(os.path.realpath(p)) for p in (research, path, self.root))
+
+            def within(folder, place):
+                with contextlib.suppress(ValueError):   # paths on different drives share no folder
+                    return os.path.commonpath([folder, place]) == folder
+                return False
+            if within(store, edited) and not (within(store, project) and within(project, edited)):   # a store can hold the project too
+                return False
         parts = getattr(self.inside(path), "parts", None)
         return parts is None or not (parts and parts[0] in SKIP_DIRS)
 
@@ -1457,18 +1462,21 @@ def self_test(work: Path) -> int:
            "line 1", "Editing the list by hand is refused", "## Dead ends", note_name)) and "Cut here" not in sent
            and len(sent) <= BUDGET, sent[:400])
     # A link made after both tasks started can make two tasks' checkpoints one file: it is sent to neither.
-    alias_name = "work/task/alias_checkpoint.md"
-    os.link(over / note_name, over / alias_name)
+    alias_name, linked = "work/task/alias_checkpoint.md", True
+    try:
+        os.link(over / note_name, over / alias_name)
+    except OSError as error:   # a file system without hard links: only this case is left out
+        linked = False
+        print(f"SKIPPED  checkpoint_shared_through_a_link_not_sent: {error}", file=sys.stderr)
     o_probe = Hooks(over, "claude", {"session_id": "O", "hook_event_name": "SessionStart"})
     listed = o_probe.tasks()
     other_task = {"id": "000000000abc", "text": "Other", "state": "in progress", "checkpoint": alias_name,
                   "claim": {"harness": "codex", "session": "P"}}
     shared_block = o_probe.checkpoint_block(listed + [other_task])
     alone_block = o_probe.checkpoint_block(listed)
-    (over / alias_name).unlink()
-    expect("checkpoint_shared_through_a_link_not_sent", f"is the same file as {alias_name}" in shared_block
-           and "codex session P" in shared_block and "Finish the oversized task" not in shared_block
-           and "Finish the oversized task" in alone_block, shared_block[-300:])
+    (over / alias_name).unlink(missing_ok=True)
+    expect("checkpoint_shared_through_a_link_not_sent", "Finish the oversized task" in alone_block and (not linked or f"is the same file as {alias_name}" in shared_block
+           and "codex session P" in shared_block and "Finish the oversized task" not in shared_block), shared_block[-300:])
     (over / note_name).write_text("---\nDocument Type: \"checkpoint\"\n---\n\n# Checkpoint\n\n" + "".join(f"- hand line {n} " + "y" * 180 + "\n"
                                                               for n in range(80)), encoding="utf-8")
     sent = ctx(run_hook(over, "claude", CHECKPOINT_PART, json.dumps(data))[0] or {})
@@ -1853,6 +1861,11 @@ def self_test(work: Path) -> int:
         else:
             (store / "linked").symlink_to(root / "docs", target_is_directory=True)
         hook("claude", "PostToolUse", "A", tool_name="Write", tool_input={"file_path": str(store / "linked" / "b.md")})
+        os.environ["RESEARCH"] = str(root.parent)   # a store that holds the project: only what is beside the project is the store's
+        for edited in (root / "docs" / "c.md", root.parent / "studies" / "SUMMARY_y.md"):
+            hook("claude", "PostToolUse", "A", tool_name="Write", tool_input={"file_path": str(edited)})
+        os.environ["RESEARCH"] = str(root / "docs" / "store")   # and a store inside the project
+        hook("claude", "PostToolUse", "A", tool_name="Write", tool_input={"file_path": str(root / "docs" / "store" / "SUMMARY_z.md")})
     finally:
         if saved is None:
             os.environ.pop("RESEARCH", None)
@@ -1860,7 +1873,7 @@ def self_test(work: Path) -> int:
             os.environ["RESEARCH"] = saved
     state = json.loads(task_list.state_file(root, "claude", "A").read_text(encoding="utf-8"))
     expect("post_tool_records_tracked_only", [w["path"] for w in state["writes"]]
-           == ["docs/a.md", str(beside / "n.md"), "docs/b.md"],
+           == ["docs/a.md", str(beside / "n.md"), "docs/b.md", "docs/c.md"],
            state["writes"])
     patch = "*** Begin Patch\n*** Update File: docs/a.md\n@@\n-a\n+b\n*** End Patch\n"
     out, _ = hook("codex", "PreToolUse", "B", tool_name="apply_patch", tool_input={"command": patch})

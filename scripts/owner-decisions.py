@@ -1084,7 +1084,7 @@ def run_add(args: argparse.Namespace, tz: tzinfo | None = None) -> int:
         print("FAILED   add_parse: the record would not parse cleanly with the rule added; nothing was written")
         return 1
     # A new name each time, so that nothing already there, such as a link that leads elsewhere, is written to.
-    partial = record.with_name(f"{record.name}.{os.urandom(4).hex()}.adding")
+    partial = record.with_name(f"{os.urandom(8).hex()}.adding")   # short, since the record's own name can be as long as one may be
     try:
         with open(partial, "xb") as handle:
             handle.write(updated.encode("utf-8"))
@@ -1565,13 +1565,25 @@ def run_self_test(work: Path) -> int:
             # A file that waits under a temporary name can be a link; a hard link shows it without Windows rights.
             mine, planted = temporary / "mine.txt", record.with_name("OWNER_DECISIONS.md.adding")
             mine.write_bytes(b"mine")
-            os.link(mine, planted)
+            try:
+                os.link(mine, planted)
+            except OSError as error:   # a file system without hard links: a plain file waits there instead
+                planted.write_bytes(b"mine")
+                print(f"SKIPPED  that {planted.name} is a link: {error}")
             roots = ["--claude-root", str(logs["claude"]), "--codex-root", str(logs["codex"])]
             common = ["--session", "11111111-aaaa", "--type", "duty", "--tags", "implementation", "--edited", "2026-11-24",
                       *roots, "--record", str(record)]
+            used, replace = [], os.replace
+            os.replace = lambda source, target: (used.append(Path(source).name), replace(source, target))
+            try:
+                with redirect_stdout(StringIO()):
+                    into = main(["add", "--subject", "Build files", "--line", "3", "--rule", "Makefiles keep one target per line.", *common])
+                    new = main(["add", "--subject", "Documents", "--line", "8", "--rule", "Documents use no em dashes.", *common])
+            finally:
+                os.replace = replace
+            # A record whose own name is as long as a file system takes still gets its temporary file.
+            assert len(set(used)) == 2 and all(record.name not in name and len(name) < 30 for name in used), used
             with redirect_stdout(StringIO()):
-                into = main(["add", "--subject", "Build files", "--line", "3", "--rule", "Makefiles keep one target per line.", *common])
-                new = main(["add", "--subject", "Documents", "--line", "8", "--rule", "Documents use no em dashes.", *common])
                 again = main(["add", "--subject", "Documents", "--line", "8", "--rule", "Documents use no em dashes.", *common])
                 dash = main(["add", "--subject", "Documents", "--line", "8", "--rule", "Docs \u2014 none.", *common])
                 not_owner = main(["add", "--subject", "Documents", "--line", "4", "--rule", "A rule from no message.", *common])

@@ -60,6 +60,7 @@ GIT_GLOBAL_VALUES = ("--git-dir=", "--work-tree=", "--namespace=")
 # Subcommand options that make Git run another program: grep's pager, ls-remote's upload-pack under its two names, and
 # the diff drivers and text converters a repository's settings name. Git also takes some of them cut short.
 GIT_RUNS_PROGRAM = ("--open-files-in-pager", "--upload-pack", "--ext-diff", "--textconv")
+GIT_BLOCKS = 2   # the version of the Git blocks: raise it here and in check_hooks.py, context_hooks.py and git_guard.py together, see check_hooks.py
 GREP_PAGER = re.compile(r"-[^-efmABC]*O")   # -O alone or in a group such as -nO; e, f, m, A, B and C end a group
 GREP_VALUE = re.compile(r"-[^-efmABCO]*[ef]")   # -e or -f, alone or ending a group: the next argument is its value
 MARKER = "[context hooks]"
@@ -283,7 +284,7 @@ def debrief_tool():
 def write_atomic(path: Path, text: str) -> None:
     """Write beside the target, under a new name each time so that no link waiting there is written through, and replace
     it; on Windows a reader holding the file open delays the replace."""
-    temp = path.with_name(f".{path.name}.{os.urandom(4).hex()}.tmp")
+    temp = path.with_name(f".{os.urandom(8).hex()}.tmp")   # short, since the target's own name can be as long as one may be
     try:
         with open(temp, "x", encoding="utf-8", newline="\n") as handle:
             handle.write(text)
@@ -1595,11 +1596,23 @@ def self_test(work: Path) -> int:
     mine, written = work / "mine.txt", work / "written.json"
     planted = written.with_name(f".{written.name}.{os.getpid()}.tmp")
     mine.write_bytes(b"mine")
-    os.link(mine, planted)
-    write_atomic(written, "[]\n")
+    try:
+        os.link(mine, planted)
+    except OSError as error:   # a file system without hard links: a plain file waits there instead
+        planted.write_bytes(b"mine")
+        print(f"SKIPPED  never_written_through_a_link, as a link: {error}", file=sys.stderr)
+    used, replace = [], os.replace
+    os.replace = lambda source, target: (used.append(Path(source).name), replace(source, target))
+    try:
+        write_atomic(written, "[]\n")
+        write_atomic(written, "[]\n")
+    finally:
+        os.replace = replace
     results.append({"case": "never_written_through_a_link", "reply": {},
                     "passed": mine.read_bytes() == b"mine" and written.read_bytes() == b"[]\n"
-                    and list(work.glob(".written.json.*")) == [planted]})
+                    and sorted(work.glob(".*.tmp")) == [planted]})
+    results.append({"case": "temporary_name_new_and_short", "reply": used,
+                    "passed": len(set(used)) == 2 and all(written.name not in name and len(name) < 30 for name in used)})
     failed = [r for r in results if not r["passed"]]
     print(json.dumps({"ok": not failed, "cases": len(results), "failed": failed}, indent=1))
     return 0 if not failed else 1

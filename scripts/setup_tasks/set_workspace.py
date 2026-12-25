@@ -58,6 +58,18 @@ def self_test(folder: Path, expect: P.Expect) -> None:
     settings = P.read_json(root / P.DEFAULT_WORKSPACE)["settings"]
     expect("existing_kept", status == 0 and settings["window.title"] == "Mine" and settings["editor.rulers"] == [120]
            and settings["files.eol"] == "\n", "values the workspace already has stay as they are")
+    # A folder without a name of its own has its folder's name, which no second folder may get.
+    clash = []
+    for number, entry in enumerate(({"path": "../../other/App"}, {"name": "app", "path": "../../other/Else"}, {"name": "Else", "path": "../../other/App"})):
+        root = folder / f"clash-{number}" / "App"
+        path = root / P.DEFAULT_WORKSPACE
+        path.parent.mkdir(parents=True)
+        path.write_bytes(P.I.json_bytes({"folders": [entry]}))
+        status, lines = P.attempt(build, root, parse_args([]))
+        clash.append((status, len(P.read_json(path)["folders"]), any("give that folder another" in line for line in lines)))
+    expect("name_taken", clash == [(2, 1, True), (2, 1, True), (0, 2, False)],
+           f"a workspace that has another folder of the project's name, also without a name of its own, is left alone {clash}")
+    root = folder / "existing" / "Sample"
     (root / "second.code-workspace").write_text("{}\n", encoding="utf-8")
     several, _ = P.attempt(build, root, parse_args([]))
     outside, _ = P.attempt(build, root, parse_args(["--workspace", "../other.code-workspace"]))

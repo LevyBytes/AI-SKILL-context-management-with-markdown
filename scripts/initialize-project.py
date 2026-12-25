@@ -431,6 +431,11 @@ def folder_reference(workspace_dir: Path, target: str) -> str:
     return relative.replace("\\", "/")
 
 
+def folder_label(entry: dict[str, Any], workspace_dir: Path) -> str:
+    """The name of a workspace folder, which ${workspaceFolder:Name} takes: its own or, as VS Code does, its folder's."""
+    return str(entry.get("name") or Path(os.path.abspath(workspace_dir / str(entry["path"]))).name)
+
+
 def plan_workspace(plan: Plan, manifest: dict[str, Any]) -> None:
     path = V.project_path(plan.root, str(manifest["paths"]["workspace"]))
     contract = manifest["workspace"]
@@ -457,7 +462,7 @@ def plan_workspace(plan: Plan, manifest: dict[str, Any]) -> None:
         if isinstance(entry, dict) and "path" in entry:
             resolved = V.canonical(os.path.abspath(path.parent / str(entry["path"])))
             existing_by_path[resolved] = entry
-            existing_by_name[str(entry.get("name", "")).casefold()] = resolved
+            existing_by_name[folder_label(entry, path.parent).casefold()] = resolved
     for target, name in zip(order, names, strict=True):
         resolved = V.canonical(target)
         entry = existing_by_path.get(resolved)
@@ -466,7 +471,8 @@ def plan_workspace(plan: Plan, manifest: dict[str, Any]) -> None:
                 conflicts.append(f"folder {target} is named {entry.get('name')!r}; the manifest names it {name!r}")
             continue
         if existing_by_name.get(name.casefold(), resolved) != resolved:
-            conflicts.append(f"folder name {name!r} already belongs to another path")
+            conflicts.append(f"folder name {name!r} already belongs to another path, {existing_by_name[name.casefold()]}; give that "
+                             "folder another \"name\" in the workspace file first")
             continue
         folders.append({"name": name, "path": folder_reference(path.parent, target)})
         added.append(f"folder {name}")
@@ -487,7 +493,7 @@ def plan_workspace(plan: Plan, manifest: dict[str, Any]) -> None:
         # An existing ${workspaceFolder:Name} form, or the venv's folder, is kept when it leads to the venv's interpreter, as
         # the validator accepts.
         folder_paths = {
-            str(entry.get("name")): Path(os.path.abspath(path.parent / str(entry["path"])))
+            folder_label(entry, path.parent): Path(os.path.abspath(path.parent / str(entry["path"])))
             for entry in folders
             if isinstance(entry, dict) and "path" in entry
         }
@@ -1301,13 +1307,15 @@ def with_name_prefix(manifest: Any, root: Path, prefix: str) -> tuple[Path, dict
     return new_root, None if updated == manifest else updated
 
 
-def has_our_hooks(path: Path) -> bool:
-    """Whether a hook file, read as its harness reads it, runs context_hooks.py."""
+def our_missing_events(harness: str, raw: bytes) -> list[str] | None:
+    """The events at which a hook file, read as its harness reads it, does not run context_hooks.py; None when it never does."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return isinstance(data, dict) and V.HOOK_CHECKER.mentions_script(data.get("hooks"))
+        data = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or not V.HOOK_CHECKER.mentions_script(data.get("hooks")):
+        return None
+    return V.HOOK_CHECKER.missing_events(harness, data)
 
 
 def plan_hooks(plan: Plan, manifest: dict[str, Any], hooked: list[str]) -> None:
@@ -1318,15 +1326,26 @@ def plan_hooks(plan: Plan, manifest: dict[str, Any], hooked: list[str]) -> None:
         if path.is_dir():
             plan.conflict(path, "a folder is where this file must be; move it")
             continue
+        # The manifest can name the same file for the agent's settings, which are planned already and stay in it.
+        planned = next((key for key in plan.writes if V.same_path(key, path)), None)
+        pending = plan.writes[planned] if planned is not None else None
         action, _, data, detail = V.HOOK_CHECKER.install_plan(harness, plan.root.resolve(), False,
-                                                              git_changes=not V.git_blocks(manifest))
+                                                              git_changes=not V.git_blocks(manifest), pending=pending)
         if data is not None:
+            plan.writes.pop(planned, None)   # so that it is still written last
             plan.writes[path] = data
             plan.act("CREATE" if action == "CREATE" else "UPDATE", path, f"the {harness} hooks, {detail}")
-        elif action == "KEEP":
+            continue
+        if action == "KEEP":
             plan.act("KEEP", path, detail)
-        elif has_our_hooks(path):
-            plan.act("KEEP", path, "it already runs context_hooks.py; check_hooks.py compares each handler")
+            continue
+        missing = our_missing_events(harness, path.read_bytes() if pending is None and path.is_file() else pending or b"")
+        if missing:
+            plan.conflict(path, f"its hooks run context_hooks.py, but not at {', '.join(missing)}; compare them with check_hooks.py "
+                                f"--print-expected {harness}, replace them with --install {harness} --replace --apply, or leave "
+                                f"{harness} out of context.hook_clients")
+        elif missing is not None:
+            plan.act("KEEP", path, "it already runs context_hooks.py at every event; check_hooks.py compares each handler")
         else:
             plan.conflict(path, f"setup cannot add the project's hooks: {detail.rpartition(';')[0]}; put that right, or leave "
                                 f"{harness} out of context.hook_clients")
@@ -1386,7 +1405,7 @@ def build_plan(manifest_path: Path, root: Path, name_prefix: str | None = None, 
 def write_whole(path: Path, data: bytes) -> None:
     """Put a file in its place in one step. It is written under a new name each time, so nothing already there, such as a link
     that leads outside the project, is written to, and what a stopped run left behind is in nobody's way."""
-    staged = path.with_name(f"{path.name}.{os.urandom(4).hex()}.initializing")
+    staged = path.with_name(f"{os.urandom(8).hex()}.initializing")   # short, since the file's own name can be as long as one may be
     try:
         with open(staged, "xb") as handle:
             handle.write(data)
@@ -1786,24 +1805,52 @@ def run_self_test(work: Path) -> int:
         def stop_hook(command: str) -> bytes:
             return json_bytes({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": command}]}]}})
 
-        ours, conflict = stop_hook("python context/scripts/context_hooks.py"), lambda found, words: (
-            not found[0] and not found[2] and len(found[1]) == 1 and words in found[1][0])
+        def conflict(found: tuple[list[str], list[str], bytes], words: str) -> bool:
+            return not found[0] and not found[2] and len(found[1]) == 1 and words in found[1][0]
+
+        ours = {harness: json_bytes(V.HOOK_CHECKER.expected(harness, temporary / "elsewhere")) for harness in V.HOOK_FILES}
+        part = {harness: json_bytes({"hooks": {"PreToolUse": json.loads(ours[harness])["hooks"]["PreToolUse"]}}) for harness in ours}
         settings = hook_plan("hook-settings", "claude", json_bytes({"permissions": {"allow": ["Read"]}}))
         (temporary / "hook-folder" / V.HOOK_FILES["codex"]).mkdir(parents=True)
         off = [hook_plan("hook-off", harness, blocks=False)[2] for harness in V.HOOK_FILES]
         checks = {
             "other settings stay": settings[0] == ["UPDATE"] and set(json.loads(settings[2])) == {"permissions", "hooks"},
-            "our earlier hooks stay": all(hook_plan("hook-ours", harness, ours) == (["KEEP"], [], b"") for harness in V.HOOK_FILES),
+            "our earlier hooks stay": all(hook_plan("hook-ours", harness, ours[harness]) == (["KEEP"], [], b"") for harness in ours),
+            "our hooks at some events only": all(conflict(hook_plan("hook-part", harness, part[harness]), "not at SessionStart, UserPromptSubmit, "
+                                                          "PostToolUse, Stop, PreCompact, PostCompact, SessionEnd;") for harness in part),
+            "our hooks that stop": conflict(hook_plan("hook-stop", "codex", stop_hook("python context/scripts/context_hooks.py")), "not at SessionStart"),
             "other hooks": all(conflict(hook_plan("hook-other", harness, stop_hook("echo done")), f"leave {harness} out of")
                                for harness in V.HOOK_FILES),
             "not JSON": conflict(hook_plan("hook-broken", "claude", b"{"), "not valid JSON"),
-            "our earlier hooks behind a byte order mark": conflict(hook_plan("hook-mark", "claude", b"\xef\xbb\xbf" + ours), "differ"),
+            "our earlier hooks behind a byte order mark": conflict(hook_plan("hook-mark", "claude", b"\xef\xbb\xbf" + ours["claude"]), "differ"),
             "a folder in its place": conflict(hook_plan("hook-folder", "codex"), "a folder is where"),
             "a space": conflict(hook_plan("hook space", "codex"), "a space") and hook_plan("hook space", "claude")[0] == ["CREATE"],
             "Git blocks off": all(V.GIT_FLAG.encode() in data for data in off) and V.GIT_FLAG.encode() not in settings[2],
         }
         expect("init_hook_files", all(checks.values()),
                f"setup adds hooks to a file that has none, never replaces any, and says why it cannot ({checks})")
+
+        # The manifest can keep Claude's settings in the file that holds its hooks: both are written, also over one that is there.
+        merged = []
+        for label, there in (("new", None), ("there", {"model": "mine"}), ("again", None)):
+            both, both_root = (both, both_root) if label == "again" else fixture_manifest(temporary / f"one-file-{label}", "setup-manifest.template.json")
+            target = both_root / V.HOOK_FILES["claude"]
+            if label != "again":
+                data = json.loads(both.read_text(encoding="utf-8"))
+                data["paths"]["claude_settings"] = V.HOOK_FILES["claude"]
+                both.write_bytes(json_bytes(data))
+            if there is not None:
+                target.parent.mkdir(parents=True)
+                target.write_bytes(json_bytes(there))
+            raw = target.read_bytes() if label == "again" else b""
+            lines = []
+            ended = initialize(both, both_root, apply=True, out=lines.append)
+            written = json.loads(target.read_text(encoding="utf-8"))
+            merged.append((ended, {"env", "hooks", "permissions"} <= set(written), written.get("model"), set(V.git_denials()) <= set(written["permissions"]["deny"]),
+                           V.HOOK_CHECKER.git_hook("claude", written), not any(line.startswith("FAILED") and "placeholders" not in line for line in lines),
+                           label != "again" or raw == target.read_bytes()))
+        expect("init_hooks_beside_settings", merged == [(PLACEHOLDERS_LEFT, True, model, True, "on", True, True) for model in (None, "mine", "mine")],
+               f"settings planned for the file that holds the hooks stay in it, and a second run changes nothing ({merged})")
 
         # Going without hooks is a choice that the manifest writes down.
         outcomes = {}
@@ -2485,7 +2532,11 @@ def run_self_test(work: Path) -> int:
         mine, planted = temporary / "planted" / "mine.txt", root / "CLAUDE.md.initializing"
         mine.write_bytes(b"mine")
         root.mkdir(exist_ok=True)
-        os.link(mine, planted)
+        try:
+            os.link(mine, planted)
+        except OSError as error:   # a file system without hard links: a plain file waits there instead
+            planted.write_bytes(b"mine")
+            print(f"SKIPPED  init_never_through_a_link, as a link: {error}")
         status = initialize(manifest, root, apply=True, out=quiet)
         expect("init_never_through_a_link", status == PLACEHOLDERS_LEFT and mine.read_bytes() == b"mine"
                and (root / "CLAUDE.md").is_file() and list(root.rglob("*.initializing")) == [planted],

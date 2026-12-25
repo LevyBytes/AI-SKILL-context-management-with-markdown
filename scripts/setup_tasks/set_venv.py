@@ -62,6 +62,16 @@ def self_test(folder: Path, expect: P.Expect) -> None:
     expect("folder_form", outcomes == [(0, True), (0, True), (2, True), (2, True)],
            f"a workspace that names the venv by its folder keeps that, and another venv's folder or a bare python is a conflict {outcomes}")
 
+    # VS Code names a workspace folder without a name after the folder itself.
+    shown = P.sample_project(folder / "unnamed", {"python.defaultInterpreterPath": V.venv_interpreter("${workspaceFolder:Sample}/.venv")})
+    P.I.stand_in_venv(shown / ".venv")
+    path = shown / P.DEFAULT_WORKSPACE
+    path.write_bytes(P.I.json_bytes({**P.read_json(path), "folders": [{"path": ".."}]}))
+    held = P.files(shown)
+    status, lines = P.attempt(build, shown, parse_args(["--venv", ".venv"]))
+    expect("unnamed_folder", status == 0 and P.files(shown) == held,
+           f"an interpreter named through a folder without a name of its own is followed ({status}, {lines[-2:]})")
+
     # On Linux both venvs' python can be a link to one base Python; they are still two venvs.
     real, base = os.path.realpath, str(folder / "base" / "python")
     ours = {os.path.normcase(V.venv_interpreter(str(path))) for path in (venv, other)}

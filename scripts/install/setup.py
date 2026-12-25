@@ -1659,7 +1659,7 @@ def project_manifest(s: Session) -> dict[str, Any]:
     manifest["context"]["hook_clients"] = hook_clients(s)
     # The shared research store is a folder of every project's workspace and a write root for both agents, not a link.
     research = s.var("RESEARCH")
-    same = lambda path: os.path.normcase(os.path.abspath(str(path)))
+    same = lambda path: os.path.normcase(os.path.realpath(str(path)))   # through links, as validation compares them
     if research and same(research) not in {same(root), same(s.value("source_root") or root)}:
         manifest["project"]["auxiliary_roots"].append(str(research))
         manifest["workspace"]["folder_order"].append(str(research))
@@ -2511,7 +2511,11 @@ def self_test(work: Path) -> int:
     mine, planted = links / "mine.txt", [links / "got.zip.part", links / "profile.setup-tmp"]
     mine.write_bytes(b"mine")
     for name in planted:
-        os.link(mine, name)
+        try:
+            os.link(mine, name)
+        except OSError as error:   # a file system without hard links: a plain file waits there instead
+            name.write_bytes(b"mine")
+            skipped.append(f"never_through_a_link, {name.name} as a link: {error}")
     Net(opener=lambda *_, **__: io.BytesIO(b"archive")).download("https://x/got.zip", links / "got.zip")
     write_text(links / "profile", "export X=1\n")
     try:
@@ -2688,6 +2692,25 @@ def self_test(work: Path) -> int:
              for more in ({}, {"layout": "split", "project_folder": "D:/dev/PROJECTS/Hub", "source_root": "D:/src/RESEARCH"})]
     expect("research_name_free", all(len({name.casefold() for name in names}) == len(names) and names[-1] == RESEARCH_OTHER_NAME
                                      for names in named), f"a project or source folder named RESEARCH keeps its name ({named})")
+    # RESEARCH can lead to the project's or the source's own folder through a link, which adds no folder.
+    linked = work / "research-link"
+    (linked / "Source").mkdir(parents=True)
+    (linked / "Hub").mkdir()
+    alias = linked / "alias"
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(linked / "Source"), str(alias))
+    else:
+        alias.symlink_to(linked / "Source", target_is_directory=True)
+    given = m.env["RESEARCH"]
+    roots = []
+    for store in (alias, linked / "Source", linked):
+        m.env["RESEARCH"] = str(store)
+        for more in ({"project_folder": str(linked / "Source")}, {"layout": "split", "project_folder": str(linked / "Hub"),
+                                                                 "source_root": str(linked / "Source")}):
+            roots.append(project_manifest(Session(m, {**s.answers, "project_name": "x", "name_prefix": "", **more}))["project"]["auxiliary_roots"])
+    m.env["RESEARCH"] = given
+    expect("research_through_a_link", roots == [[]] * 4 + [[str(linked)]] * 2, f"{roots}")
     # The project's venv: the tools' venv shared by default, an existing one when named, or a new one under DEVROOT.
     tools_venv = str(Session(m).venv_python().parent.parent)
     expect("venv_default_shared", manifest["workspace"]["python_venv"] == {"path": tools_venv, "create": False},

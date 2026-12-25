@@ -300,11 +300,11 @@ def routers(root: Path, wanted=None):
     """The routers a call reads and writes: those it names, or every one that does not get its entries by import."""
     if wanted is not None and (not isinstance(wanted, list) or not wanted or any(name not in ROUTERS for name in wanted)):
         raise Refusal("bad_routers", f"routers must be a list of one or more of {', '.join(ROUTERS)}")
-    source = imported_router(root)
-    if source and wanted is not None and "GEMINI.md" in wanted:
+    source = imported_router(root) if wanted is None or "GEMINI.md" in wanted else None   # one that is not named is not read
+    if source and wanted is not None:
         raise Refusal("router_imports", f"GEMINI.md imports {source}, so it gets that file's entries and holds none",
                       f"name {source} instead")
-    for name in ROUTERS:
+    for name in wanted or ROUTERS:
         if (root / name).is_symlink() and not (root / name).is_file():
             raise Refusal("router_link", f"{name} is a link whose target is missing, so the routers cannot be kept "
                           "the same", "point it at the other router or replace it with a file, then send the call again")
@@ -726,10 +726,18 @@ def self_test(work: Path) -> int:
     try:
         broken = answer(dangling, {"action": "add", "name": "alpha", "source": str(repo / "AGENTS.md"),
                                    "trigger": "Open when alpha."})
+        untouched = (dangling / "AGENTS.md").read_text(encoding="utf-8") == router
+        # A call that names its routers asks nothing of the others, neither of a broken link nor of a file that is not text.
+        (dangling / "GEMINI.md").write_bytes(b"\xff\xfe")
+        named = [answer(dangling, {"action": "add", "name": "alpha", "source": str(repo / "AGENTS.md"), "trigger": "Open when alpha.",
+                                   "routers": names}) for names in (["CLAUDE.md"], ["AGENTS.md"])]
+        (dangling / "GEMINI.md").unlink()
     finally:
         Path.is_symlink = real_is_symlink
-    expect("dangling_router_link_refused", broken.get("error") == "router_link"
-           and (dangling / "AGENTS.md").read_text(encoding="utf-8") == router, broken)
+    expect("dangling_router_link_refused", broken.get("error") == "router_link" and untouched, broken)
+    expect("only_named_routers_checked", named[0].get("error") == "router_link" and named[1].get("ok")
+           and "alpha" in (dangling / "AGENTS.md").read_text(encoding="utf-8"), named)
+    (dangling / "AGENTS.md").write_text(router, encoding="utf-8", newline="\n")
     if can_link:
         os.symlink(dangling / "missing.md", dangling / "CLAUDE.md")
         broken = answer(dangling, {"action": "add", "name": "alpha", "source": str(repo / "AGENTS.md"),
