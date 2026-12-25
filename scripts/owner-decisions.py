@@ -1083,9 +1083,15 @@ def run_add(args: argparse.Namespace, tz: tzinfo | None = None) -> int:
     if [item.id for item in after_rules].count(identifier) != 1 or len(after) > len(before):
         print("FAILED   add_parse: the record would not parse cleanly with the rule added; nothing was written")
         return 1
-    partial = record.with_name(record.name + ".adding")
-    partial.write_bytes(updated.encode("utf-8"))
-    os.replace(partial, record)
+    # A new name each time, so that nothing already there, such as a link that leads elsewhere, is written to.
+    partial = record.with_name(f"{record.name}.{os.urandom(4).hex()}.adding")
+    try:
+        with open(partial, "xb") as handle:
+            handle.write(updated.encode("utf-8"))
+        os.replace(partial, record)
+    except OSError:
+        partial.unlink(missing_ok=True)
+        raise
     print(f"ADDED    {identifier} under ## {subject} in {record}")
     return 0
 
@@ -1556,6 +1562,10 @@ def run_self_test(work: Path) -> int:
             record = temporary / "add" / "OWNER_DECISIONS.md"
             record.parent.mkdir(parents=True, exist_ok=True)
             record.write_bytes(record_text(logs).encode("utf-8"))
+            # A file that waits under a temporary name can be a link; a hard link shows it without Windows rights.
+            mine, planted = temporary / "mine.txt", record.with_name("OWNER_DECISIONS.md.adding")
+            mine.write_bytes(b"mine")
+            os.link(mine, planted)
             roots = ["--claude-root", str(logs["claude"]), "--codex-root", str(logs["codex"])]
             common = ["--session", "11111111-aaaa", "--type", "duty", "--tags", "implementation", "--edited", "2026-11-24",
                       *roots, "--record", str(record)]
@@ -1573,8 +1583,11 @@ def run_self_test(work: Path) -> int:
             assert placed == [("Build files", "Makefiles indent with tabs."), ("Build files", "Makefiles keep one target per line."),
                               ("Scripts", "Scripts use pathlib for paths."), ("Scripts", "Shell scripts start with a shebang line."),
                               ("Documents", "Documents use no em dashes.")], placed
+            left = sorted(path.name for path in record.parent.iterdir())
+            assert mine.read_bytes() == b"mine" and left == [record.name, planted.name], left
             return ("adds a rule with its metadata at the end of its subject's section and a new subject at the end; refuses "
-                    "the same rule twice, an em dash and a line with no owner message")
+                    "the same rule twice, an em dash and a line with no owner message; never writes to a file that stands "
+                    "under a temporary name")
 
         def flow_round_trip() -> str:
             path = temporary / "a, b {c}" / "log.jsonl"

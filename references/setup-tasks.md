@@ -32,7 +32,7 @@ python scripts/setup_tasks/set_terminal.py --project-root <project folder> --ven
 ```
 
 1. Run the script without `--apply`. It prints its plan and writes nothing.
-2. Show the owner the plan. Settings, access and hook changes need the owner's approval.
+2. Show the owner the plan. Settings, access and hook changes need the owner's approval. A request to initialize a project covers installing its hooks; a request for one of these tasks does not.
 3. Run the same command with `--apply`. The script writes its files, then plans again and fails if a second run would still change anything.
 
 Give `set_workspace.py`, `make_launcher.py` and `add_context.py` the text the owner puts in front of every project folder's name, such as `--name-prefix Kaizen_`. They leave it out of the window title, the launcher's name and the headings of the brief and the routers.

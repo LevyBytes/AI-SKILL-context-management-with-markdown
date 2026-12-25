@@ -14,7 +14,7 @@ For a Codex CLI project without VS Code or Claude Code files, choose `project_mo
 
 ## Client actions
 
-Install only the requested hooks with approval. The installer writes files. Each client must still load them. Read the [hook checks](context_management/hooks.md) for the current paths and handler counts.
+A request to initialize a project covers installing its hooks, and project setup writes the hook files. Adding or changing hooks in a project that is already set up needs the owner's approval. Each client must still load them. Read the [hook checks](context_management/hooks.md) for the current paths and handler counts.
 
 1. Claude Code users accept workspace trust and open a fresh session in the project.
 2. Codex users review project trust and the selected handlers. In the CLI use the startup review or `/hooks`. In VS Code use the project launcher when one exists, then Settings > Hooks or Review hooks. Review each requested client even if another already works. Different path spellings can have separate trust entries.

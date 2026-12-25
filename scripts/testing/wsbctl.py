@@ -838,9 +838,14 @@ class Controller:
     def save(self, state: dict[str, Any]) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         path = self.state_path(state["id"])
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(state, indent=1) + "\n", encoding="utf-8", newline="\n")
-        temporary.replace(path)
+        # A new name each time, so that nothing already there, such as a link that leads elsewhere, is written to.
+        temporary = path.with_name(f"{path.name}.{os.urandom(4).hex()}.tmp")
+        try:
+            with open(temporary, "x", encoding="utf-8", newline="\n") as handle:
+                handle.write(json.dumps(state, indent=1) + "\n")
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     # -------------------------------------------------------------- operations
     def start(self, config_path: Path | None, min_free_gb: float) -> dict[str, Any]:
@@ -1519,6 +1524,16 @@ def self_test(work: Path) -> int:
            and sandbox_folder(parser.parse_args(["status"])) == Path.cwd().resolve())
     expect("operations_listed", set(OPERATIONS) == {"operations", "new", "start", "wait", "connect", "screenshot",
                                                     "windows", "console", "exec", "result", "share", "status", "stop"})
+    # A file that waits under a temporary name can be a link; a hard link shows it without Windows rights.
+    keeper = Controller(work / "links", FakeWsb(work))
+    keeper.state_dir.mkdir(parents=True)
+    mine, state_file = work / "mine.txt", keeper.state_path("abc")
+    planted = state_file.with_suffix(".tmp")
+    mine.write_bytes(b"mine")
+    os.link(mine, planted)
+    keeper.save({"id": "abc"})
+    expect("state_never_through_a_link", mine.read_bytes() == b"mine" and keeper.load("abc") == {"id": "abc"}
+           and sorted(keeper.state_dir.iterdir()) == sorted([state_file, planted]))
     failed_names = [name for name, ok in results if not ok]
     print(f"SUMMARY passed={len(results) - len(failed_names)} failed={len(failed_names)} skipped=0 not-run=0")
     return 1 if failed_names else 0

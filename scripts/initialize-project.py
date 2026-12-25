@@ -1301,15 +1301,45 @@ def with_name_prefix(manifest: Any, root: Path, prefix: str) -> tuple[Path, dict
     return new_root, None if updated == manifest else updated
 
 
-def git_note(manifest: dict[str, Any], clients: list[str] | None) -> str:
+def has_our_hooks(path: Path) -> bool:
+    """Whether a hook file, read as its harness reads it, runs context_hooks.py."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and V.HOOK_CHECKER.mentions_script(data.get("hooks"))
+
+
+def plan_hooks(plan: Plan, manifest: dict[str, Any], hooked: list[str]) -> None:
+    """Plan each hook file that the manifest asks for, as check_hooks.py --install writes it. They come last, because a hook
+    whose scripts are not there yet refuses every call. Setup never replaces hooks that are already there."""
+    for harness in hooked:
+        path = plan.root / V.HOOK_FILES[harness]
+        if path.is_dir():
+            plan.conflict(path, "a folder is where this file must be; move it")
+            continue
+        action, _, data, detail = V.HOOK_CHECKER.install_plan(harness, plan.root.resolve(), False,
+                                                              git_changes=not V.git_blocks(manifest))
+        if data is not None:
+            plan.writes[path] = data
+            plan.act("CREATE" if action == "CREATE" else "UPDATE", path, f"the {harness} hooks, {detail}")
+        elif action == "KEEP":
+            plan.act("KEEP", path, detail)
+        elif has_our_hooks(path):
+            plan.act("KEEP", path, "it already runs context_hooks.py; check_hooks.py compares each handler")
+        else:
+            plan.conflict(path, f"setup cannot add the project's hooks: {detail.rpartition(';')[0]}; put that right, or leave "
+                                f"{harness} out of context.hook_clients")
+
+
+def git_note(manifest: dict[str, Any], hooked: list[str]) -> str:
     """What the plan says about agents and Git, so nobody has to find out from an empty list."""
     if not V.git_blocks(manifest):
         return ("Git blocks OFF, as the manifest's git_blocks says: agents can commit, push and open pull requests. Setup "
                 "removes no deny entry that Claude's settings already have")
     text = ("Git blocks ON: agents may run only Git and gh commands that read. Claude's settings refuse the usual changes, "
-            "and the hooks, once installed, refuse every other one")
-    bare = [name for name in ("claude", "codex") if name in manifest["providers"] and clients is not None
-            and not any(client.startswith(name) for client in clients)]
+            "and the hooks, once trusted, refuse every other one")
+    bare = [name for name in V.HOOK_FILES if name in manifest["providers"] and name not in hooked]
     if bare:
         text += f". No hook was chosen for {' or '.join(bare)}, so " + (
             "nothing refuses Codex's Git commands" if "codex" in bare else "only the deny entries hold there")
@@ -1333,13 +1363,11 @@ def build_plan(manifest_path: Path, root: Path, name_prefix: str | None = None, 
             changes.append(f"workspace.python_venv {json.dumps(venv)}, the owner's answer")
     manifest = check_manifest(copy.deepcopy(updated) if updated is not None else data, root)
     plan = Plan(root=root, hook_clients=manifest["context"].get("hook_clients"))
-    if plan.hook_clients is not None and (not isinstance(plan.hook_clients, list) or
-            any(name not in ("claude", "codex-cli", "codex-vscode") for name in plan.hook_clients)):
-        raise SetupError("context.hook_clients must list clients from claude, codex-cli and codex-vscode")
+    hooked = V.hook_harnesses(manifest, root)
     if updated is not None and updated != data:
         plan.writes[manifest_path] = json_bytes(updated)
         plan.act("UPDATE", manifest_path, "; ".join(changes))
-    plan.actions.append(("NOTE", git_note(manifest, plan.hook_clients)))
+    plan.actions.append(("NOTE", git_note(manifest, hooked)))
     plan_folders(plan, manifest)
     plan_venv(plan, manifest)
     if not V.cli_only(manifest):
@@ -1351,6 +1379,7 @@ def build_plan(manifest_path: Path, root: Path, name_prefix: str | None = None, 
     plan_copies(plan, manifest)
     plan_tools(plan, manifest)
     plan_skill_links(plan, manifest)
+    plan_hooks(plan, manifest, hooked)
     return plan
 
 
@@ -1457,8 +1486,8 @@ def execute(builder: Callable[..., Plan], manifest_path: Path, apply: bool, out:
 
 
 def closing_steps(report: V.Report, manifest_path: Path, clients=None) -> list[str]:
-    """What is still open after setup and who does it, in order: setup writes no hook file and cannot trust the
-    project for either harness, because each needs the owner."""
+    """What is still open after setup and who does it, in order: setup writes the hook files and cannot trust them, or
+    the project, for either harness, because that needs the owner."""
     statuses = {check.code: check.status for check in report.checks}
     try:
         manifest = V.strict_json(manifest_path.read_bytes(), "setup manifest")
@@ -1467,7 +1496,6 @@ def closing_steps(report: V.Report, manifest_path: Path, clients=None) -> list[s
         launcher = False
         manifest = {}
     command = V.hook_command(manifest)
-    git_flag = "" if manifest.get("git_blocks", True) else f" {V.GIT_FLAG}"
     if clients is None:
         clients = [name for name in ("claude", "codex-cli", "codex-vscode")
                    if "hooks_" + name.split("-")[0] in statuses]
@@ -1476,10 +1504,6 @@ def closing_steps(report: V.Report, manifest_path: Path, clients=None) -> list[s
     if statuses.get("context_placeholders") == "failed":
         steps.append("(agent, with the owner's content) replace the listed __PLACEHOLDER__ text, then run "
                      "validate-project-setup.py")
-    missing = [harness for harness in ("claude", "codex") if harness in harnesses and statuses.get(f"hooks_{harness}") == "not-run"]
-    if missing:
-        steps.append("(owner approves, agent runs) install the hook files: " + "; ".join(
-            f"{command} --install {harness}{git_flag} --apply" for harness in missing))
     if "codex" in harnesses and "codex_project_trust" in statuses and statuses["codex_project_trust"] != "passed":
         steps.append("(owner) trust the project in Codex, which ignores .codex/config.toml and .codex/hooks.json until then")
     if "codex" in harnesses:
@@ -1664,7 +1688,7 @@ EVERY_PROJECT_RULES = (
     "Before removing anything, find in the project records why it exists and keep its purpose served; with no record, ask the owner first.",
     "Read and write a project's context only inside that project; other projects stay read only unless the owner asks for edits.",
     "Run no Git command that changes anything, directly or through a script; read-only Git commands are fine. Staging, commits, pushes and publication belong to the owner. Opening a PR is a mutating git command.",
-    "LLM settings, hooks, permissions, configuration and PATH changes require exact owner authorization.",
+    "LLM settings, hooks, permissions, configuration and PATH changes require exact owner authorization. A request to initialize a project covers installing its hooks.",
     "Start child processes hidden and browsers headless unless the owner asks for a window.",
     "Close every process you started once it is no longer needed.",
     "No subagents unless the owner explicitly asks for them.",
@@ -1724,16 +1748,86 @@ def run_self_test(work: Path) -> int:
             scope_file = temporary / f"scope-{shell}.json"
             scope_file.write_text(json.dumps({"context": {"command_shell": shell}}), encoding="utf-8")
             only = " ".join(closing_steps(check, scope_file, ["claude"]))
-            expect("scope_" + shell, "--install claude" in only and "--clients claude" in only
-                   and "codex" not in only.lower() and (only.count("& '") == 2 if shell == "powershell" else "& '" not in only),
-                   "only Claude installation and verification in the configured shell")
+            expect("scope_" + shell, "--install" not in only and "--clients claude" in only
+                   and "codex" not in only.lower() and (only.count("& '") == 1 if shell == "powershell" else "& '" not in only),
+                   "only Claude's own steps and check, in the configured shell")
             expect("no_hooks_" + shell, not closing_steps(check, scope_file, []), "no hooks selected")
         expect(
             "init_closing_list",
-            len(steps) == 7 and "--install claude --apply" in steps[1] and "--install codex --apply" in steps[1]
-            and "trust the project in Codex" in steps[2] and "launcher" in steps[5] and "check_hooks.py" in steps[6],
-            "apply ends with what is still open and who does it: placeholders, the hook files, Codex project trust, "
-            f"Codex hook trust, Claude Code workspace trust, the launcher and the hook check ({steps})",
+            len(steps) == 6 and "--install" not in " ".join(steps) and "trust the project in Codex" in steps[1]
+            and "launcher" in steps[4] and "check_hooks.py" in steps[5],
+            "apply ends with what is still open and who does it: placeholders, Codex project trust, Codex hook trust, "
+            f"Claude Code workspace trust, the launcher and the hook check ({steps})",
+        )
+        # The hooks come with the project. They are the plan's last writes, after the scripts that they run.
+        installed = [V.HOOK_CHECKER.install_plan(harness, root.resolve(), False)[0] for harness in V.HOOK_FILES]
+        rows = {check.code for check in V.validate_setup(manifest, root).checks if check.status == "passed"}
+        planned = [line.split()[1].rstrip(":") for line in printed if line.startswith("CREATE") and " hooks, " in line]
+        fresh, fresh_root = fixture_manifest(temporary / "hook-order", "setup-manifest.template.json")
+        order = list(build_plan(fresh, fresh_root).writes)
+        expect(
+            "init_hooks",
+            installed == ["KEEP", "KEEP"] and {"hooks_claude", "hooks_codex", "git_blocks_claude", "git_blocks_codex"} <= rows
+            and planned == list(V.HOOK_FILES.values())
+            and order[-2:] == [fresh_root / relative for relative in V.HOOK_FILES.values()],
+            f"setup plans and writes both hook files as check_hooks.py --install would, after everything else ({installed}, {planned})",
+        )
+
+        def hook_plan(name: str, harness: str, data: bytes | None = None, blocks: bool = True) -> tuple[list[str], list[str], bytes]:
+            """The actions, the conflicts and the bytes planned for one hook file in a folder that already holds data there."""
+            plan = Plan(root=temporary / name)
+            path = plan.root / V.HOOK_FILES[harness]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if data is not None:
+                path.write_bytes(data)
+            plan_hooks(plan, {"git_blocks": blocks}, [harness])
+            return [kind for kind, _ in plan.actions], plan.conflicts, plan.writes.get(path, b"")
+
+        def stop_hook(command: str) -> bytes:
+            return json_bytes({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": command}]}]}})
+
+        ours, conflict = stop_hook("python context/scripts/context_hooks.py"), lambda found, words: (
+            not found[0] and not found[2] and len(found[1]) == 1 and words in found[1][0])
+        settings = hook_plan("hook-settings", "claude", json_bytes({"permissions": {"allow": ["Read"]}}))
+        (temporary / "hook-folder" / V.HOOK_FILES["codex"]).mkdir(parents=True)
+        off = [hook_plan("hook-off", harness, blocks=False)[2] for harness in V.HOOK_FILES]
+        checks = {
+            "other settings stay": settings[0] == ["UPDATE"] and set(json.loads(settings[2])) == {"permissions", "hooks"},
+            "our earlier hooks stay": all(hook_plan("hook-ours", harness, ours) == (["KEEP"], [], b"") for harness in V.HOOK_FILES),
+            "other hooks": all(conflict(hook_plan("hook-other", harness, stop_hook("echo done")), f"leave {harness} out of")
+                               for harness in V.HOOK_FILES),
+            "not JSON": conflict(hook_plan("hook-broken", "claude", b"{"), "not valid JSON"),
+            "our earlier hooks behind a byte order mark": conflict(hook_plan("hook-mark", "claude", b"\xef\xbb\xbf" + ours), "differ"),
+            "a folder in its place": conflict(hook_plan("hook-folder", "codex"), "a folder is where"),
+            "a space": conflict(hook_plan("hook space", "codex"), "a space") and hook_plan("hook space", "claude")[0] == ["CREATE"],
+            "Git blocks off": all(V.GIT_FLAG.encode() in data for data in off) and V.GIT_FLAG.encode() not in settings[2],
+        }
+        expect("init_hook_files", all(checks.values()),
+               f"setup adds hooks to a file that has none, never replaces any, and says why it cannot ({checks})")
+
+        # Going without hooks is a choice that the manifest writes down.
+        outcomes = {}
+        for label, context, apply in (("claude alone", {"hook_clients": ["claude"]}, True), ("unknown", {"hook_clients": ["cursor"]}, False),
+                                      ("docs", {"docs_folder": "docs"}, False), ("docs, none", {"docs_folder": "docs", "hook_clients": []}, False)):
+            choice, choice_root = fixture_manifest(temporary / f"hooks-{label.replace(', ', '-').replace(' ', '-')}", "setup-manifest.template.json")
+            data = json.loads(choice.read_text(encoding="utf-8"))
+            shipped = data["context"]["hook_clients"]
+            data["context"].update(context)
+            choice.write_bytes(json_bytes(data))
+            lines = []
+            ended = initialize(choice, choice_root, apply=apply, out=lines.append)
+            outcomes[label] = (ended, [(choice_root / relative).is_file() for relative in V.HOOK_FILES.values()],
+                               sum(line.startswith("CREATE") and " hooks, " in line for line in lines), " ".join(lines), shipped)
+        expect(
+            "init_hook_choice",
+            outcomes["claude alone"][:3] == (PLACEHOLDERS_LEFT, [True, False], 1)
+            and "No hook was chosen for codex" in outcomes["claude alone"][3]
+            and outcomes["unknown"][0] == 2 and "must list clients" in outcomes["unknown"][3]
+            and outcomes["docs"][0] == 2 and "set context.hook_clients to []" in outcomes["docs"][3]
+            and outcomes["docs, none"][::2][:2] == (0, 0)
+            and all(value[4] == list(V.HOOK_CLIENTS) for value in outcomes.values()),
+            f"the template asks for every client's hooks, and setup leaves out only what the list leaves out "
+            f"({ {name: value[:3] for name, value in outcomes.items()} })",
         )
         rows = [line for line in printed if line.split(" ", 1)[0] in ("PASSED", "FAILED", "SKIPPED", "NOT-RUN", "WARNING")]
         standalone = V.validate_setup(manifest, root)

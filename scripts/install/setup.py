@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import platform
@@ -197,15 +198,19 @@ class Net:
     def download(self, url: str, target: Path) -> None:
         request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         target.parent.mkdir(parents=True, exist_ok=True)
-        partial = target.with_name(target.name + ".part")
-        with self.open(request, 120) as response, partial.open("wb") as out:
-            total = 0
-            while chunk := response.read(1 << 20):
-                out.write(chunk)
-                total += len(chunk)
-                if total % (32 << 20) < len(chunk):
-                    print(f"    {total >> 20} MB", flush=True)
-        partial.replace(target)
+        # A new name each time, so that nothing already there, such as a link that leads elsewhere, is written to.
+        partial = target.with_name(f"{target.name}.{os.urandom(4).hex()}.part")
+        try:
+            with self.open(request, 120) as response, partial.open("xb") as out:
+                total = 0
+                while chunk := response.read(1 << 20):
+                    out.write(chunk)
+                    total += len(chunk)
+                    if total % (32 << 20) < len(chunk):
+                        print(f"    {total >> 20} MB", flush=True)
+            partial.replace(target)
+        finally:
+            partial.unlink(missing_ok=True)
 
 
 class Runner:
@@ -1253,10 +1258,15 @@ def child_env(s: Session) -> dict[str, str]:
 
 
 def write_text(path: Path, text: str) -> None:
+    """Put a file in its place in one step, through a new file with a new name, so that no link waiting there is written to."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".setup-tmp")
-    temporary.write_bytes(text.encode("utf-8"))
-    temporary.replace(path)
+    temporary = path.with_name(f"{path.name}.{os.urandom(4).hex()}.setup-tmp")
+    try:
+        with temporary.open("xb") as handle:
+            handle.write(text.encode("utf-8"))
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def profile_block(text: str, name: str, lines: list[str]) -> str:
@@ -1847,7 +1857,7 @@ def closing(s: Session, failed: int) -> str:
             opener = f"Open the project with {root / f'open_{shown_name(s, root)}_vscode.cmd'}"
         else:
             opener = f"Open the project with: code {root / str(s.value('workspace_file'))}"
-        done = " Setup installed the selected hook files. Skip those installation steps." if s.hooks_installed else ""
+        done = " The selected hook files are installed, so skip any step there that installs them." if s.hooks_installed else ""
         lines.append(f"3. {opener}, then follow the NEXT list that initialize-project.py printed.{done}")
     lines.append("Record lasting decisions with their source. Readiness remains unverified until machine, "
                  "manifest and selected client checks pass.")
@@ -2488,6 +2498,31 @@ def self_test(work: Path) -> int:
     except StepFailed as exc:
         message = str(exc)
     expect("digest_mismatch_refused", "does not match" in message and not any(downloads(s).glob("claude-*")), message)
+
+    # A file that waits under a temporary name can be a link; a hard link shows it without Windows rights.
+    class Broken(io.BytesIO):
+        def read(self, size: int = -1) -> bytes:
+            if self.tell():
+                raise OSError("the connection broke")
+            return super().read(4)
+
+    links = work / "links"
+    links.mkdir()
+    mine, planted = links / "mine.txt", [links / "got.zip.part", links / "profile.setup-tmp"]
+    mine.write_bytes(b"mine")
+    for name in planted:
+        os.link(mine, name)
+    Net(opener=lambda *_, **__: io.BytesIO(b"archive")).download("https://x/got.zip", links / "got.zip")
+    write_text(links / "profile", "export X=1\n")
+    try:
+        Net(opener=lambda *_, **__: Broken(b"archive")).download("https://x/half.zip", links / "half.zip")
+        broken = "no error"
+    except OSError as error:
+        broken = str(error)
+    left = sorted(path.name for path in links.iterdir())
+    expect("never_through_a_link", mine.read_bytes() == b"mine" and (links / "got.zip").read_bytes() == b"archive"
+           and (links / "profile").read_bytes() == b"export X=1\n" and "connection broke" in broken
+           and left == ["got.zip", "got.zip.part", "mine.txt", "profile", "profile.setup-tmp"], f"{broken} {left}")
 
     # Checks before anything is written: room, network, sudo and target folders.
     @dataclass

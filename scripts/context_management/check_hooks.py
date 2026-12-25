@@ -624,6 +624,10 @@ def install_plan(harness: str, root: Path, replace: bool, planned_python: Path |
     CREATE, UPDATE, REPAIR, KEEP or REFUSED."""
     wanted = expected(harness, root, planned_python, git_changes)
     path = root / HOOK_FILES[harness]
+    spaced = [str(place) for place in (planned_python or interpreter(), root) if " " in str(place)]
+    if harness == "codex" and spaced:
+        return "REFUSED", path, None, (f"the Codex command is unquoted, and {' and '.join(spaced)} "
+                                       f"contain{'s' if len(spaced) == 1 else ''} a space; use a path without spaces")
     if not path.exists():
         return "CREATE", path, file_bytes(wanted), "from the expected hooks"
     try:
@@ -720,7 +724,12 @@ def run_self_test(work: Path) -> int:
         only = check(temporary / "project with spaces", ("claude",))
         expect("claude_without_codex", not any("codex" in name or name.endswith(" path") for _, name, _, _ in only),
                "no Codex configuration or command path restrictions for Claude alone")
+        spaced = [install_plan(harness, temporary / "project with spaces", False)[0] for harness in HOOK_FILES]
         root = temporary / "project"
+        expect("install_codex_space", spaced == ["CREATE", "REFUSED"]
+               and install_plan("codex", root, False, temporary / "with space" / "python")[0] == "REFUSED"
+               and install_plan("codex", root, False, temporary / "python")[0] == "CREATE",
+               f"Codex's unquoted command is refused for a project or an interpreter whose path holds a space ({spaced})")
         (root / "context" / "scripts").mkdir(parents=True)
         claude_file, codex_file = root / HOOK_FILES["claude"], root / HOOK_FILES["codex"]
         wanted = {harness: expected(harness, root) for harness in HOOK_FILES}
@@ -915,7 +924,8 @@ def run_self_test(work: Path) -> int:
                     expect(f"venv_window_{offset}_{key}", key in observed and (observed[key] == "PASS") == passed,
                            "only events after venv recreation can certify readiness")
 
-        report_path = temporary / "report.txt"
+        report_path, planted = temporary / "report.txt", temporary / "report.txt.partial"
+        os.link(mine, planted)
         with contextlib.redirect_stdout(io.StringIO()):
             first = run_with_report(report_path, lambda: (print("PASS  sample  one"), 1)[1])
             again = run_with_report(report_path, lambda: 0)
@@ -924,6 +934,8 @@ def run_self_test(work: Path) -> int:
                and b"\nexit: 1\n\nPASS  sample  one\n" in saved and b"\r" not in saved,
                f"--report saves the output after the command line, interpreter and exit status, with LF, and refuses an "
                f"existing file (exit {first}, then {again})")
+        expect("report_never_through_a_link", mine.read_bytes() == b"mine" and list(temporary.glob("report.txt.*")) == [planted],
+               "a file that stands under a temporary name is never written to, and none of ours is left behind")
     finally:
         if os.path.commonpath((os.path.normcase(work), os.path.normcase(temporary))) == os.path.normcase(work):
             shutil.rmtree(temporary)
@@ -975,9 +987,15 @@ def run_with_report(report_file, body) -> int:
     command = subprocess.list2cmdline(sys.orig_argv) if os.name == "nt" else shlex.join(sys.orig_argv)
     header = (f"command: {command}\npython: {sys.version.split()[0]} ({sys.executable})\n"
               f"finished: {datetime.now().astimezone().isoformat(timespec='seconds')}\nexit: {status}\n\n")
-    partial = target.with_name(target.name + ".partial")
-    partial.write_bytes((header + captured).replace("\r\n", "\n").encode("utf-8"))
-    os.replace(partial, target)
+    # A new name each time, so that nothing already there, such as a link that leads elsewhere, is written to.
+    partial = target.with_name(f"{target.name}.{os.urandom(4).hex()}.partial")
+    try:
+        with open(partial, "xb") as handle:
+            handle.write((header + captured).replace("\r\n", "\n").encode("utf-8"))
+        os.replace(partial, target)
+    except OSError:
+        partial.unlink(missing_ok=True)
+        raise
     return status
 
 

@@ -803,8 +803,9 @@ def project_skill_links(manifest: dict[str, Any]) -> list[dict[str, str]]:
     return [{"link": link, "target": target} for link, target in links.items()]
 
 
-# The hook file each harness reads. Setup never writes them: installing hooks needs the owner's approval.
+# The hook file each harness reads, which setup writes for the clients in context.hook_clients.
 HOOK_FILES = {"claude": ".claude/settings.local.json", "codex": ".codex/hooks.json"}
+HOOK_CLIENTS = ("claude", "codex-cli", "codex-vscode")
 
 
 def load_hook_checker() -> Any:
@@ -873,19 +874,37 @@ def hook_command(manifest=None) -> str:
     return f"{executable} -X utf8 -I -B context/scripts/check_hooks.py --project-root ."
 
 
+def hook_harnesses(manifest: dict[str, Any], root: Path) -> list[str]:
+    """The declared harnesses whose hooks the manifest asks for: those that context.hook_clients names or, with no list,
+    all of them. So a project goes without hooks only when its manifest says so."""
+    context = manifest.get("context") or {}
+    clients, docs = context.get("hook_clients"), context.get("docs_folder")
+    if clients is not None and (not isinstance(clients, list) or any(name not in HOOK_CLIENTS for name in clients)):
+        raise ValueError("context.hook_clients must list clients from claude, codex-cli and codex-vscode")
+    wanted = [harness for harness in HOOK_FILES if harness in (manifest.get("providers") or {})
+              and (clients is None or any(name.startswith(harness) for name in clients))]
+    if wanted and isinstance(docs, str) and canonical(root / docs) != canonical(root / "context"):
+        raise ValueError(f"the hooks read context/ only, and context.docs_folder is {docs!r}: set context.hook_clients to "
+                         "[] for a project without hooks, or keep its documents in context/")
+    return wanted
+
+
 def check_hook_setup(report: Report, manifest: dict[str, Any], root: Path, clients=None) -> None:
-    """The owner's steps after setup: each harness's hook file and Codex's trust in the project. Until they are taken
-    the rows are not run, with the step that takes them, rather than failed; a hook file the harness cannot read
-    fails. check_hooks.py compares every handler and whether the hooks fire."""
+    """Each harness's hook file and Codex's trust in the project. A hook file that the manifest asks for and that is
+    missing, runs no hook of ours or cannot be read fails. The trust is the owner's step after setup, so it is not run
+    until it is given. check_hooks.py compares every handler and whether the hooks fire."""
     providers = manifest.get("providers") if isinstance(manifest.get("providers"), dict) else {}
     ignored = unselected(clients) if clients is not None else set()
-    for harness, relative in HOOK_FILES.items():
+    try:
+        wanted, files = hook_harnesses(manifest, root), HOOK_FILES
+    except ValueError as exc:
+        report.fail("hook_clients", str(exc))
+        wanted, files = [], {}
+    for harness, relative in files.items():
         if harness not in providers:
             continue
         code, path = f"hooks_{harness}", root / relative
-        chosen = (manifest.get("context") or {}).get("hook_clients")
-        if manifest.get("git_blocks", True) and not path.is_file() and isinstance(chosen, list) and not any(
-                str(client).startswith(harness) for client in chosen):
+        if manifest.get("git_blocks", True) and not path.is_file() and harness not in wanted:
             report.warn(f"git_blocks_{harness}", f"the manifest asks for no {harness} hook, so " + (
                 "only the deny entries in Claude's settings hold, and a Git command they do not name runs"
                 if harness == "claude" else "nothing refuses a Git command that Codex runs"))
@@ -893,9 +912,14 @@ def check_hook_setup(report: Report, manifest: dict[str, Any], root: Path, clien
             report.skip(code, "client outside the requested scope")
             continue
         flag = "" if manifest.get("git_blocks", True) else f" {GIT_FLAG}"
-        install = f"once the owner approves, run {hook_command(manifest)} --install {harness}{flag} --apply"
+        install = (f"run {hook_command(manifest)} --install {harness}{flag} --apply (a request to initialize the project "
+                   "covers it; at any other time the owner approves it first)")
         if not path.is_file():
-            report.not_run(code, f"{relative} is missing, so no {harness} hook runs and none refuses a Git command; {install}")
+            if harness in wanted:
+                report.fail(code, f"{relative} is missing, so no {harness} hook runs and none refuses a Git command; {install}, "
+                                  f"or leave {harness} out of context.hook_clients for a project without its hooks")
+            else:
+                report.skip(code, f"context.hook_clients asks for no {harness} hook")
             continue
         try:
             data = json.loads(path.read_bytes().decode("utf-8"))
@@ -910,8 +934,10 @@ def check_hook_setup(report: Report, manifest: dict[str, Any], root: Path, clien
         if "context_hooks.py" in json.dumps(hooks or {}):
             report.pass_(code, f"{relative} runs context_hooks.py; check_hooks.py compares each handler and whether they fire")
             check_git_hook(report, harness, relative, data, manifest, root)
+        elif harness in wanted:
+            report.fail(code, f"{relative} holds no hook that runs context_hooks.py; {install}")
         else:
-            report.not_run(code, f"{relative} holds no hook that runs context_hooks.py; {install}")
+            report.skip(code, f"context.hook_clients asks for no {harness} hook")
     if "codex" not in providers:
         return
     if "codex_project_trust" in ignored:
@@ -2180,9 +2206,15 @@ def run_with_report(report_file: Path | None, body: Callable[[], int]) -> int:
     command = subprocess.list2cmdline(sys.orig_argv) if os.name == "nt" else shlex.join(sys.orig_argv)
     header = (f"command: {command}\npython: {sys.version.split()[0]} ({sys.executable})\n"
               f"finished: {datetime.now().astimezone().isoformat(timespec='seconds')}\nexit: {status}\n\n")
-    partial = target.with_name(target.name + ".partial")
-    partial.write_bytes((header + captured).replace("\r\n", "\n").encode("utf-8"))
-    os.replace(partial, target)
+    # A new name each time, so that nothing already there, such as a link that leads elsewhere, is written to.
+    partial = target.with_name(f"{target.name}.{os.urandom(4).hex()}.partial")
+    try:
+        with open(partial, "xb") as handle:
+            handle.write((header + captured).replace("\r\n", "\n").encode("utf-8"))
+        os.replace(partial, target)
+    except OSError:
+        partial.unlink(missing_ok=True)
+        raise
     return status
 
 
@@ -2614,6 +2646,8 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
             "work_root": "../outside-work" if mutation == "work-root-outside" else "work",
             "session_log_copies": None if mutation == "work-root-missing" else "work/codex_sessions",
             "docs_folder": "context",
+            # The samples have no hooks, and say so; hook_rows and hook_choice check the hooks themselves.
+            "hook_clients": ["claude", "codex-cli"] if mutation == "hooks-missing" else [],
             "required_documents": required_context_documents,
             "router_targets": router_targets,
             "router_parity": {
@@ -2856,8 +2890,8 @@ def run_self_test(work: Path) -> int:
     (summary.pass_ if expanded_ok else summary.fail)(
         "expanded_copy_links", f"expanded copies are left out of router links in LF and CRLF routers, and a fenced "
         f"example marker hides nothing ({crlf}, {fenced})")
-    # Hooks and Codex trust are the owner's steps after setup: not run until taken, passed once taken, and failed for
-    # a hook file the harness cannot read.
+    # A hook file that the manifest asks for fails while it is missing or unreadable. Codex's trust is the owner's step after
+    # setup: not run until taken, passed once taken.
     saved = os.environ.get("CODEX_HOME")
     hook_root, codex_folder = temporary / "hook-rows", temporary / "hook-rows-codex"
     options = b" --harness codex --project-root ."
@@ -2874,6 +2908,23 @@ def run_self_test(work: Path) -> int:
             folder.mkdir(parents=True)
         os.environ["CODEX_HOME"] = str(codex_folder)
         before = hook_rows()
+        choices = {"claude alone": hook_rows(context={"hook_clients": ["claude"]}), "none": hook_rows(context={"hook_clients": []}),
+                   "not a list": hook_rows(context={"hook_clients": "claude"}),
+                   "unknown": hook_rows(context={"hook_clients": ["claude", "cursor"]}), "docs": hook_rows(context={"docs_folder": "docs"}),
+                   "docs, none": hook_rows(context={"docs_folder": "docs", "hook_clients": []})}
+        (hook_root / ".codex" / "hooks.json").write_bytes(b'{"hooks": {"Stop": []}}')
+        choices.update({"other hooks": hook_rows(), "other hooks, none": hook_rows(context={"hook_clients": []})})
+        chosen = {name: [rows.get(code) for code in ("hook_clients", "hooks_claude", "hooks_codex")] for name, rows in choices.items()}
+        (summary.pass_ if chosen == {
+            "claude alone": [None, "failed", "skipped"], "none": [None, "skipped", "skipped"], "not a list": ["failed", None, None],
+            "unknown": ["failed", None, None], "docs": ["failed", None, None], "docs, none": [None, "skipped", "skipped"],
+            "other hooks": [None, "failed", "failed"], "other hooks, none": [None, "skipped", "skipped"]} else summary.fail)(
+            "hook_choice", f"missing hooks fail unless context.hook_clients leaves them out ({chosen})")
+        both = {"claude": {}, "codex": {}}
+        harnesses = [hook_harnesses({"providers": providers, "context": context}, hook_root) for providers, context in (
+            (both, {}), ({"codex": {}}, {}), (both, {"hook_clients": ["codex-vscode"]}), (both, {"docs_folder": "./context/"}))]
+        (summary.pass_ if harnesses == [["claude", "codex"], ["codex"], ["codex"], ["claude", "codex"]] else summary.fail)(
+            "hook_harnesses", f"with no list, every declared harness gets its hooks ({harnesses})")
         (hook_root / ".claude" / "settings.local.json").write_bytes(b"\xef\xbb\xbf" + handler)
         (hook_root / ".codex" / "hooks.json").write_bytes(handler)
         (codex_folder / "config.toml").write_bytes(f"[projects.'{hook_root}']\ntrust_level = \"trusted\"\n".encode("utf-8"))
@@ -2937,16 +2988,20 @@ def run_self_test(work: Path) -> int:
             os.environ.pop("CODEX_HOME", None)
         else:
             os.environ["CODEX_HOME"] = saved
-    wanted_before = {"hooks_claude": "not-run", "hooks_codex": "not-run", "codex_project_trust": "not-run"}
+    wanted_before = {"hooks_claude": "failed", "hooks_codex": "failed", "codex_project_trust": "not-run"}
     wanted_after = {"hooks_claude": "failed", "hooks_codex": "passed", "git_blocks_codex": "passed", "codex_project_trust": "passed"}
     (summary.pass_ if before == wanted_before and after == wanted_after else summary.fail)(
         "hook_setup_rows",
-        "missing hook files and an untrusted project are not run; a hook file that runs context_hooks.py and a trusted "
+        "missing hook files fail and an untrusted project is not run; a hook file that runs context_hooks.py and a trusted "
         f"project pass, and a hook file with a byte order mark fails (before {before}, after {after})",
     )
     # --report saves the output with its command line, interpreter and exit status, and never overwrites a file.
     report_path = temporary / "evidence" / "report.txt"
     report_path.parent.mkdir()
+    # A file that waits under a temporary name can be a link; a hard link shows it without Windows rights.
+    mine, planted = temporary / "mine.txt", report_path.with_name("report.txt.partial")
+    mine.write_bytes(b"mine")
+    os.link(mine, planted)
     with contextlib.redirect_stdout(io.StringIO()):
         first = run_with_report(report_path, lambda: (print("PASSED   sample: one"), 1)[1])
         again = run_with_report(report_path, lambda: 0)
@@ -2957,6 +3012,8 @@ def run_self_test(work: Path) -> int:
         f"--report saves the output after the command line, interpreter and exit status, with LF, and refuses an existing "
         f"file (exit {first}, then {again}; {saved_bytes[:60]!r})",
     )
+    (summary.pass_ if mine.read_bytes() == b"mine" and list(report_path.parent.glob("report.txt.*")) == [planted] else summary.fail)(
+        "report_never_through_a_link", "a file that stands under a temporary name is never written to, and none of ours is left behind")
     if physical_containment_fixture(temporary):
         summary.pass_(
             "fixture_configured_path_link_escape",
@@ -2975,6 +3032,7 @@ def run_self_test(work: Path) -> int:
         ("valid-launcher-code-exe", "launcher-code-exe", None),
         ("valid-hand-maintained-router", "hand-maintained-router", None),
         ("git-blocks-missing", "git-blocks-missing", "claude_git_denials"),
+        ("hooks-missing", "hooks-missing", "hooks_claude"),
         ("git-block-one-missing", "git-block-one-missing", "claude_git_denials"),
         ("legacy-schema-3", "legacy-schema-3", "manifest_schema"),
         ("trees-missing-docs-folder", "trees-missing-docs-folder", "docs_folder"),
@@ -3114,6 +3172,7 @@ def run_self_test(work: Path) -> int:
         "skill-link-unexcluded": {"search_exclusions"},
         "skill-source-unknown-include": {"skill_links"},
         "git-blocks-missing": {"claude_git_denials"},
+        "hooks-missing": {"hooks_claude", "hooks_codex"},
         "git-block-one-missing": {"claude_git_denials"},
         "legacy-schema-3": {"manifest_schema"},
         "trees-missing-docs-folder": {"docs_folder"},

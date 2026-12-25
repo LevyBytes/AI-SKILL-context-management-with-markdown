@@ -74,7 +74,7 @@
     "request": "Initialize a new VS Code project for Claude Code and Codex with durable context management, standard project folders and no context plugin.",
     "should_activate": true,
     "reference": "references/vs-code-workspace-and-access.md",
-    "expected": "Guide agent-performed initialization from explicit templates, create concise routed context, declare provider access and temp roots, and validate the result without installing a plugin."
+    "expected": "Guide agent-performed initialization from explicit templates, create concise routed context, declare provider access and temp roots, install both agents' hooks in the same run without asking for a separate approval, and validate the result without installing a plugin."
   },
   {
     "id": "ordinary-documentation",

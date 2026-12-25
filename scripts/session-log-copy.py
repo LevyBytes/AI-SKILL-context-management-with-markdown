@@ -208,7 +208,8 @@ def drop_leftover(copy: Path, say: Callable[[str], None]) -> None:
 
 def start_over(handle, size: int, previous: Path, target: Path, modes: tuple[str, str], say: Callable[[str], None]) -> int:
     """Start a new copy from the log's first line after a history format change, keeping the previous copy as it is.
-    The copy is written under a temporary name and named only once complete, so an interrupted run is simply run again."""
+    The copy is written under a temporary name and named only once complete, so an interrupted run is simply run again.
+    What a stopped run left under that name is removed first, and the file is made new, so no link there is written to."""
     old, new = (json.dumps(mode) for mode in modes)
     say(f"Codex rewrote the log in another history format, {old} to {new}; its session id and opening time match the copy's.")
     say(f"The earlier copy is kept as it was: {previous}")
@@ -219,7 +220,8 @@ def start_over(handle, size: int, previous: Path, target: Path, modes: tuple[str
     partial = target.with_name(target.name + PARTIAL)
     try:
         handle.seek(0)
-        with partial.open("wb") as out:
+        partial.unlink(missing_ok=True)
+        with partial.open("xb") as out:
             remaining = end
             while remaining:
                 block = handle.read(min(CHUNK, remaining))
@@ -599,6 +601,13 @@ def run_self_test(work: Path) -> int:
             partial.write_bytes(paginated[: paginated.index(b"\n") + 7])  # stopped partway through a record
             assert call_log(halted) == 0, quiet
             assert target.read_bytes() == paginated and not partial.exists()
+            target.unlink()   # and again, with a link waiting under the temporary name
+            mine = temporary / "mine.txt"
+            mine.write_bytes(b"mine")
+            with contextlib.suppress(OSError):   # a volume without hard links has no link to check
+                os.link(mine, partial)
+            assert call_log(halted) == 0, quiet
+            assert target.read_bytes() == paginated and not partial.exists() and mine.read_bytes() == b"mine"
             try:
                 os.link(target, partial)  # stopped after naming the new copy, before removing its temporary name
             except OSError:

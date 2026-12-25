@@ -72,6 +72,11 @@
   "context": {
     "router_ownership": "hand-maintained",
     "router_source": null,
+    "hook_clients": [
+      "claude",
+      "codex-cli",
+      "codex-vscode"
+    ],
     "work_root": "work",
     "session_log_copies": "work/codex_sessions",
     "tools_root": "support_scripts",

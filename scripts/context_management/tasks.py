@@ -281,16 +281,20 @@ def debrief_tool():
 
 
 def write_atomic(path: Path, text: str) -> None:
-    """Write beside the target and replace it; on Windows a reader holding the file open delays the replace."""
-    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temp.write_text(text, encoding="utf-8", newline="\n")
-    for attempt in range(60):
-        try:
-            os.replace(temp, path)
-            return
-        except PermissionError:
-            time.sleep(0.05)
-    temp.unlink(missing_ok=True)
+    """Write beside the target, under a new name each time so that no link waiting there is written through, and replace
+    it; on Windows a reader holding the file open delays the replace."""
+    temp = path.with_name(f".{path.name}.{os.urandom(4).hex()}.tmp")
+    try:
+        with open(temp, "x", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        for attempt in range(60):
+            try:
+                os.replace(temp, path)
+                return
+            except PermissionError:
+                time.sleep(0.05)
+    finally:
+        temp.unlink(missing_ok=True)
     raise Refusal("busy", f"{path.name} stayed open in another process", None, "send the call again")
 
 
@@ -1587,6 +1591,15 @@ def self_test(work: Path) -> int:
     except Refusal as refusal:
         moved, migrated_ok = {"error": refusal.code, "message": refusal.message}, False
     results.append({"case": "migrate_ready_list", "passed": migrated_ok, "reply": moved})
+    # A file that waits under a temporary name can be a link; a hard link shows it without Windows rights.
+    mine, written = work / "mine.txt", work / "written.json"
+    planted = written.with_name(f".{written.name}.{os.getpid()}.tmp")
+    mine.write_bytes(b"mine")
+    os.link(mine, planted)
+    write_atomic(written, "[]\n")
+    results.append({"case": "never_written_through_a_link", "reply": {},
+                    "passed": mine.read_bytes() == b"mine" and written.read_bytes() == b"[]\n"
+                    and list(work.glob(".written.json.*")) == [planted]})
     failed = [r for r in results if not r["passed"]]
     print(json.dumps({"ok": not failed, "cases": len(results), "failed": failed}, indent=1))
     return 0 if not failed else 1
