@@ -38,6 +38,9 @@ def build(root: Path, args: argparse.Namespace) -> Any:
     P.I.plan_workspace(plan, space.contract(**values))
     if os.name != "nt":
         plan.actions.append(("NOTE", "these settings apply only where VS Code runs on Windows"))
+    if venv is None:
+        plan.actions.append(("NOTE", "the profile activates no Python environment. VS Code's Python extension can still "
+                                     "activate the interpreter it has selected: its settings are left as they are"))
     return plan
 
 
@@ -99,7 +102,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     choice = parser.add_mutually_exclusive_group()
     choice.add_argument("--venv", help="the project's venv folder; by default the one the workspace's Python "
                         "interpreter is in")
-    choice.add_argument("--no-venv", action="store_true", help="activate no Python environment")
+    choice.add_argument("--no-venv", action="store_true", help="a profile that activates no Python environment; VS Code's "
+                        "Python extension can still activate the workspace's interpreter, whose settings stay as they are")
     parser.add_argument("--plain", action="store_true", help="leave out the Visual Studio developer shell")
     parser.add_argument("--profile-name", help="the terminal profile's name; by default Developer PowerShell, or "
                         "Project PowerShell with --plain")

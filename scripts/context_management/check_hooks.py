@@ -212,18 +212,35 @@ def command_words(handler) -> list:
     return lines
 
 
-def runs_hook(harness: str, words: list) -> bool:
-    """Whether a command line runs context_hooks.py with the two options it stops without."""
-    at = next((n for n, word in enumerate(words) if re.split(r"[/\\]", word)[-1] == "context_hooks.py"), None)
-    if at is None:
-        return False
+def script_place(words: list):
+    """Where the script stands that a command line has Python run; None when its program is no Python, or when Python runs
+    something else, as with -c or -m."""
+    if not words or not re.fullmatch(r"(?:python[\w.]*|py)(?:\.exe)?", re.split(r"[/\\]", words[0])[-1], re.I):
+        return None
+    at = 1
+    while at < len(words) and words[at].startswith("-"):
+        if not re.fullmatch(r"-(?:[bBdEiIOPqRsSuvx]+|[XW].*|[23][\d.]*(?:-\d+)?)", words[at]):
+            return None
+        at += 2 if words[at] in ("-X", "-W") else 1
+    return at if at < len(words) else None
 
-    def value(option):
-        rest = words[at + 1:]
-        return next((word.partition("=")[2] if "=" in word else "".join(rest[n + 1:n + 2]) for n, word in enumerate(rest)
-                     if word.partition("=")[0] == option), "")
-    root = value("--project-root")
-    return value("--harness") == harness and bool(root) and not root.startswith("--")
+
+def runs_hook(harness: str, words: list) -> bool:
+    """Whether a command line has Python run context_hooks.py with the two options it stops without and with none that it
+    does not know, which stops it too. A line that only names the script, as echo does, runs nothing."""
+    at = script_place(words)
+    if at is None or re.split(r"[/\\]", words[at])[-1] != "context_hooks.py":
+        return False
+    given, rest = {}, iter(words[at + 1:])
+    for word in rest:
+        option, equals, value = word.partition("=")
+        if word == GIT_FLAG:
+            continue
+        if option not in ("--harness", "--project-root", "--part"):
+            return False
+        given[option] = value if equals else next(rest, "")
+    root = given.get("--project-root", "")
+    return given.get("--harness") == harness and bool(root) and not root.startswith("--")
 
 
 def git_hook(harness: str, data) -> str:
@@ -805,10 +822,19 @@ def run_self_test(work: Path) -> int:
             other = json.dumps(wanted[harness]).replace(f"--harness {harness}", "--harness x").replace(
                 f'"--harness", "{harness}"', '"--harness", "x"')
             states[harness, "none: another harness"] = git_hook(harness, json.loads(other))
+            run = [str(interpreter()), "-X", "utf8", "-I", "-B", "/p/context/scripts/context_hooks.py", "--harness", harness,
+                   "--project-root", "/p"]
+            for case, words in {"on: run": run, "on: the py launcher": ["py", "-3.12", *run[5:]], "none: echo": ["echo", *run[5:]],
+                                "none: -c": [run[0], "-c", "pass", *run[5:]], "none: -m": [run[0], "-m", "x", *run[5:]],
+                                "none: another script first": [run[0], "x.py", *run[5:]], "none: no script": run[:5],
+                                "none: an unknown option": [*run, "--x"], "none: a second command": [*run, ";", "ls"]}.items():
+                handler = {"command": words[0], "args": words[1:]} if harness == "claude" else {"command": " ".join(words)}
+                states[harness, case] = git_hook(harness, {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [handler]}]}})
         states["claude", "none: disabled"] = git_hook("claude", {**wanted["claude"], "disableAllHooks": True})
         wrong = {key: state for key, state in states.items() if state != re.split(r"\W", key[1])[0]}
         # Codex runs its command as plain text, so a project folder with a space is refused before this check.
-        expect("git_hook_states", set(wrong) <= {("codex", "on in a folder named like the flag")}, f"wrong: {wrong}")
+        expect("git_hook_states", set(wrong) <= {("codex", f"{name} in a folder named like the flag") for name in ("on", "off")},
+               f"wrong: {wrong}")
         guard, kept = scripts / "git_guard.py", (scripts / "git_guard.py").read_bytes()
         problems = []
         for raw in (b"", b"def refusal(:", None):

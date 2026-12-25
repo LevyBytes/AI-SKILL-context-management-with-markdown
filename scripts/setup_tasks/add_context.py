@@ -77,6 +77,13 @@ def self_test(folder: Path, expect: P.Expect) -> None:
            f"the missing documents and their scripts are added, existing ones and agent settings left alone ({lines[-1:]})")
     status, _ = P.attempt(build, root, args)
     expect("second_run", status == 0 and P.files(root) == after, "a second run changes nothing")
+    taken = P.sample_project(folder / "taken")
+    (taken / "CLAUDE.md").mkdir()
+    before = P.files(taken)
+    status, lines = P.attempt(build, taken, args)
+    expect("place_taken", status == 2 and P.files(taken) == before and any(
+        line.startswith("CONFLICT CLAUDE.md: a folder is where") for line in lines),
+        f"a folder where a router must be is a conflict before anything is written ({lines[-2:]})")
 
     for harness, other in (("claude", "codex"), ("codex", "claude")):
         root = P.sample_project(folder / harness)

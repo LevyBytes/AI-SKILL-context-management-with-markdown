@@ -22,16 +22,16 @@ When the window first opens, the owner sets two things in it. In `chrome://setti
 
 ## Work through the queue
 
-Every command is `python scripts/self_improvement/research/studies/study_queue.py <command> --queue <queue.json>`, and `next` names the one thing to do now.
+Every command is `python scripts/self_improvement/research/studies/study_queue.py <command> --queue <queue.json>`, and `next` names the one thing to do now. In PowerShell write `"$env:RESEARCH"` for `"$RESEARCH"`.
 
 | Step | Command |
 | --- | --- |
 | Put works in, searching the store first | `add --out-dir "$RESEARCH" --id <ID>`, `--links <links.json>`, or `--citation <text> --title <title> --author <name> --year <year>` |
 | Read the metadata and the known copies | `start --work <n>`; for a citation, `--id <ID> --why <why>` once a search found its ID |
 | Before each page the browser opens | `request --work <n> --address <URL> --query <exact search text>` |
-| After it | `outcome --work <n> --request <n> --result answered`, `downloaded`, `nothing` or `refused`, with `--note <what it showed>` |
+| After it | `outcome --work <n> --request <n> --result answered`, `downloaded`, `nothing` or `refused`, with `--note <what it showed>`, and `--at <URL>` when the window ended at another site |
 | Record the result taken | `choose --work <n> --address <URL> --why <why>` |
-| Check and save the download | `offer --work <n> --file <file> --from <URL>` |
+| Check and save the download | `offer --work <n> --file <file> --from <URL>`, with `--copy-version <version>` when the first page states it |
 | Save a web page that is the work itself | save the page the browser shows, then `page --work <n> --file <saved page> --field <main subject>/<sub topic> --kind opinion` |
 | Ask the owner, and record the answer | `ask --work <n> --question <text> --candidate <text> --recommend <text>`, then `decide --work <n> --words <the owner's words> --then <what follows>` |
 | End a work without a copy | `close --work <n> --state "no free copy" --why <why>` |
@@ -62,19 +62,21 @@ Whether an ID is the cited work is answered with `found` or `another work`; `sea
 
 A CAPTCHA, a sign-in page, HTTP 403, 429 or 503, or an "unusual traffic" page is a refusal:
 
-1. Record it: `outcome --work <n> --request <n> --result refused --sign captcha --note <what the page shows>`. The other signs are `sign-in`, `http-403`, `http-429`, `http-503` and `unusual-traffic`.
+1. Record it: `outcome --work <n> --request <n> --result refused --sign captcha --at <URL> --note <what the page shows>`. `--at` is the address the window shows now. After a redirect it can belong to another service than the one asked, and that is the service that stops. The other signs are `sign-in`, `http-403`, `http-429`, `http-503` and `unusual-traffic`.
 2. Tell the owner what the page shows, and wait. The service gets no request, at any of its hosts, for any work and from any queue on the same store, until the owner answers. Do not reload the page, try another address of the service or change search engine to get around it.
-3. When the owner has cleared it, record their words: `allow --service <service> --refused-at <time> --words <the owner's words>`. The time is the one the stop gives, and `status` shows it too. When another queue has met a newer refusal since, the command says so and the service stays stopped: show the owner that one. Otherwise the works it held go back to where they were.
+3. When the owner has cleared it, record their words: `allow --service <service> --refusal <ID> --words <the owner's words>`. The ID is the one the stop gives, and `status` shows it too. When another queue has met a newer refusal since, the command says so and the service stays stopped: show the owner that one. Otherwise the works it held go back to where they were.
 
-A platform API that refuses is stopped the same way, and nothing is retried. The refusals, the owner's intervals and each service's next free time are kept in the store's `.study_services.json`, so two projects never ask one service sooner than one would: a command takes its turn only as it starts, and looks for a refusal before and after its wait.
+A platform API that refuses is stopped the same way, and nothing is retried. So is a service that refuses a run of the study script without a queue; to allow that one, add `--out-dir <store>` and give `--queue` a file that does not exist yet, which is not written. The refusals, the owner's intervals and each service's next free time are kept in the store's `.study_services.json`, so two projects never ask one service sooner than one would: a command takes its turn only as it starts, and looks for a refusal before and after its wait.
 
-Two things the script cannot do. A stop in a queue file from an earlier version reaches the store only when a command next opens that file, so run `status` on each such queue before starting another. And a page the browser was already allowed to open when another queue met a refusal cannot be called back.
+Every project on the store shares the stops and the intervals, so allowing a service or setting its interval counts for all of them.
+
+Three things the script cannot do. It cannot tell who speaks: it takes the words it is given as the owner's, and the store's record names the queue they came from, so give only words the owner said. A stop in a queue file from an earlier version reaches the store only when a command next opens that file, so run `status` on each such queue before starting another. And a page the browser was already allowed to open when another queue met a refusal cannot be called back.
 
 ## Check that a file is the study
 
 `offer` reads the page's tags and headings, or the first pages of a PDF, and compares the title, the authors, the year and the DOI or arXiv ID it shows with the record. A title counts only where a work's own title stands, because a later paper by the same authors names the earlier one in its text, and only when it stands there whole, because a follow-up's title can contain it. A site's name after a dash or a bar is not part of a title. A title that continues on the next line cannot be told from one that ends there.
 
-- A match is saved, and the record's `document_check` keeps what was compared and the version: published, accepted manuscript, preprint or unknown. Read the first page when it says unknown, and give `--copy-version`.
+- A match is saved, and the record's `document_check` keeps what was compared and the version: published, accepted manuscript, preprint or unknown. Give `--copy-version` with the first `offer` when the file's first page states the version. For a copy that is already saved as unknown, run `study_fetch.py --out-dir <store> <ID> --add-file <the same file> --copy-version <version>`.
 - Another work is refused and nothing is written to the store. No confirmation changes that.
 - A doubt goes to the owner: another or a longer title, too few authors, a year or DOI that disagrees, or a scan without text. Show the candidates and a recommendation. `decide --work <n> --words <the owner's words> --then found` lets that one file through, and its record keeps the words. The answer counts for the file's exact bytes: one that changed since it was checked is not saved.
 
@@ -86,6 +88,6 @@ A preprint or manuscript can be up to three years older than the published recor
 
 ## Go on after a stop
 
-The queue file is replaced as a whole after every step, so a stop loses nothing. Run `next` first. It names a request that was sent but has no outcome: look at the browser window, without loading the page again, and record what it shows. A save that was under way counts only when the store holds that very file, from the same address, with its record and summary; otherwise `next` asks for it again. A new work's folder appears in the store whole or not at all. In a folder that is already there the record is written last, so a stopped save leaves the old record in force until the save is made again.
+The queue file is replaced as a whole after every step, so a stop loses nothing. Run `next` first. It names a request that was sent but has no outcome: look at the browser window, without loading the page again, and record what it shows. A save that was under way counts only when the store holds that very file, from the same address, with a summary and a record written since, as the study or beside a copy that another project saved first; otherwise `next` asks for it again. A new work's folder appears in the store whole or not at all. In a folder that is already there the record is written last, so a stopped save leaves the old record in force until the save is made again.
 
 `report` counts the outcomes and lists, for each work, the owner's interventions and the minutes, with the time spent waiting for the owner apart, then every refusal and failure.

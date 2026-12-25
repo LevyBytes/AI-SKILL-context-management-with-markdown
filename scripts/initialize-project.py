@@ -724,6 +724,21 @@ def plan_folder(plan: Plan, folder: Path) -> None:
     plan.act("MKDIR", folder)
 
 
+def check_places(plan: Plan) -> None:
+    """A conflict for each planned file or link whose place cannot take it, because a folder is there or a file is where a
+    folder above it must be, so that a plan never stops halfway through its writes."""
+    for path in [*plan.writes, *(location for location, _ in plan.links)]:
+        above = next((folder for folder in path.parents if os.path.lexists(folder)), None)
+        if path in plan.writes and path.is_dir():
+            taken, detail = path, "a folder is where this file must be; move it"
+        elif above is not None and not above.is_dir():
+            taken, detail = above, "a file is where a folder must be; move it or choose another folder"
+        else:
+            continue
+        if f"{plan.label(taken)}: {detail}" not in plan.conflicts:
+            plan.conflict(taken, detail)
+
+
 def plan_folders(plan: Plan, manifest: dict[str, Any]) -> None:
     wanted: list[Path] = []
     if not plan.root.is_dir():
@@ -1379,6 +1394,7 @@ def execute(builder: Callable[..., Plan], manifest_path: Path, apply: bool, out:
     except (OSError, ValueError, KeyError) as exc:
         out(f"REFUSED  {type(exc).__name__}: {exc}")
         return 2
+    check_places(plan)
     for kind, detail in plan.actions:
         out(f"{kind:8} {detail}")
     for item in plan.conflicts:
@@ -2314,6 +2330,16 @@ def run_self_test(work: Path) -> int:
         before = tree_hashes(root)
         status = initialize(manifest, root, apply=True, out=quiet)
         expect("init_conflict_refused", status == 2 and tree_hashes(root) == before, f"a conflicting temp folder is refused with nothing written (exit {status})")
+
+        manifest, root = fixture_manifest(temporary / "taken", "setup-manifest.template.json")
+        (root / "CLAUDE.md").mkdir(parents=True)
+        before, said = tree_hashes(root), []
+        status = initialize(manifest, root, apply=True, out=said.append)
+        expect(
+            "init_place_taken",
+            status == 2 and tree_hashes(root) == before and any(line.startswith("CONFLICT CLAUDE.md: a folder is where") for line in said),
+            f"a folder where a router must be is refused with nothing written (exit {status})",
+        )
 
         base = temporary / "toml-comments"
         manifest, root = fixture_manifest(base, "setup-manifest.template.json")

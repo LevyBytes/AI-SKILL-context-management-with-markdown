@@ -82,6 +82,10 @@ PS_SETS = re.compile(rf"\s*{CAST}\$(?:\{{(?:\w+:)?(\w+)\}}|(?:\w+:)?(\w+)\b)\s*(
 PS_ITEM = r"""(?:'(?:[^']|'')*'|"(?:[^"`]|`.|"")*"|\$(?:\{[^}]*\}|(?:\w+:)?\w+)|\d+)"""
 PS_ITEMS = re.compile(rf"[\s,]*(?:{PS_ITEM}(?=[\s,]|$)[\s,]*)*", re.S)
 ANSI = re.compile(r"((?:[^'\\]|\\.)*)'?", re.S)   # the text of Bash's $'a\tb'
+ANSI_CODE = re.compile(r"\\(?:([0-7]{1,3})|x\{([0-9a-fA-F]*)\}?|x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|c(.)|(.))",
+                       re.S)
+ANSI_LETTERS = dict(zip("abeEfnrtv\\'\"?", "\a\b\x1b\x1b\f\n\r\t\v\\'\"?"))
+PS_CODE = re.compile(r"`u\{([0-9a-fA-F]{1,6})\}")   # PowerShell 7's `u{67}, which is g
 BRACES = re.compile(r"([^\s{}()'\"`$\\;|&<>]*,[^\s{}()'\"`$\\;|&<>]*)\}")   # Bash's {a,b}, after its first bracket
 GLUED = re.compile(r"\w\$|\$\w+\$|\$\{[\w:]+\}[\w$]|\$\{[^}]*[^\w:}]")   # a variable that is a part of a word or changed, as in ${g}t
 UNSET = re.compile(r"\$(?:\{[^}]*\}|(?:\w+:)?\w+|[@*])")   # a program that is a variable the line does not set
@@ -274,8 +278,7 @@ class Reader:
             elif c == "$" and not self.ps and after and after in "'\"":   # $'a\tb', and $"a", which is "a"
                 if after == "'":
                     body = ANSI.match(text, self.at + 1)
-                    word = (word or "") + re.sub(r"\\(.)", lambda part: {"n": "\n", "t": "\t"}.get(part[1], part[1]), body[1],
-                                                 flags=re.S)
+                    word = (word or "") + ansi(body[1])
                     self.at = body.end()
             elif c in "'\"":
                 first, word = word is None, (word or "") + (self.single() if c == "'" else self.double())
@@ -326,6 +329,23 @@ class Reader:
             here = self.at
         end_command()
         return own
+
+
+def ansi(text):
+    """The text of Bash's $'...' as Bash hands it on: \\x67, \\147 and \\u0067 are g, and a NUL ends it."""
+    def one(part):
+        octal, braced, *digits, control, letter = part.groups()
+        if octal or braced is not None:
+            return chr((int(octal, 8) if octal else int(braced or "0", 16)) & 255)
+        if any(digits):
+            return chr(min(int("".join(filter(None, digits)), 16), 0x10FFFF))
+        return chr(ord(control) & 31) if control else ANSI_LETTERS.get(letter, part[0])
+    return MARKS.sub("\6", ANSI_CODE.sub(one, text).partition("\0")[0])   # what it writes is never one of Reader's marks
+
+
+def ps_codes(text):
+    """PowerShell text with each `u{...} written out; one that is no letter, digit or part of an option or path is _."""
+    return PS_CODE.sub(lambda part: made if re.match(r"[\w=./-]", made := chr(min(int(part[1], 16), 0x10FFFF))) else "_", text)
 
 
 def listed(text):
@@ -656,7 +676,8 @@ def commands_in(text, shell):
 
 
 def text_reason(text, shell, depth=0, names=None, ran=None):
-    bare = QUOTING.sub("", text)
+    text = ps_codes(text) if shell == "ps" else text
+    bare = QUOTING.sub("", re.sub(r"\$'" + ANSI.pattern, lambda part: ansi(part[1]), text, flags=re.S))
     if not names and not any(map(MENTIONS.search, (text, bare, LINE_BREAK.sub(" ", text)))) and not GLUED.search(bare):
         return None
     if depth > MAX_DEPTH:
@@ -743,8 +764,15 @@ REFUSED = {
         "sudo bash -c \"git push\"", "timeout 5 pwsh -c \"git add .\"", "Start-Process pwsh -ArgumentList '-c','git push'",
         "cmd /c g^it push", "g\"it\" push", "git grep -O x", "git grep -nOless x", "command -p git push",
         "git grep --open-files x", "git ls-remote --upload-pa=x .", "git ls-remote --exec=x .", "git log -p --ext-diff",
-        "git show --textconv HEAD:a"],
+        "git show --textconv HEAD:a", "git cat-file --filters --path=a HEAD:a", "git cat-file --filt --path=a HEAD:a",
+        "git cat-file --filter HEAD:a", "git grep -e x --textconv", "git grep -f -e --textconv", "git grep -nOe --textconv"],
     "sh": [
+        # What $'...' writes in codes is decoded, as in Bash, also when nothing else on the line names git.
+        "g=$'\\x67it'; $g push # git", "g=$'\\x67it'; $g push", "$'\\147\\x69\\u0074' push", "g$'\\x69't push", "$'\\x{67}it' push",
+        "$'git\\0x' push", "bash -c $'\\x67it push'", "git $'\\x70ush'", "git diff $'--outpu\\164=a'", "$'\\U00000067it' push",
+        "o=$'--output\\x3da'; git diff $o", "eval $'ls\\x0agit push'",
+        # A code can write one of the marks this guard reads with, which would end the folder's name here.
+        "git -C $'a\\x04log' push", "git -C $'a\\1log' push",
         # Bash changes the value it hands on.
         "o=--output=a; git diff ${o,,}", "o=--OUTPUT=a; git diff ${o,,}", "g=GIT; ${g,,} push", "g=xgit; ${g#x} push",
         "g=gxt; ${g/x/i} push", "o=(a --output=a); git diff ${o[@]:1}", "o=x--output=a; git diff \"${o:1}\"",
@@ -814,7 +842,9 @@ REFUSED = {
         "$o = Get-Content o.txt; gh api $o a", "Start-Process gh 'api','a -X POST'", "iex \"cd x`ngit push\"",
         "bash -c \"cd x`ngit push\"", "git diff a, '--output', 'b'", "$o = '--output=a'; git diff @\"\n$o\n\"@",
         # PowerShell hands on -X$m as it is written, and Windows PowerShell leaves an empty argument out.
-        "$m = 'GET'; gh api -X$m a", "$e = ''; git -C \"$e\" status push"],
+        "$m = 'GET'; gh api -X$m a", "$e = ''; git -C \"$e\" status push",
+        # PowerShell 7 writes a letter as a code too.
+        "$g = \"`u{67}it\"; & $g push", "g`u{69}t push", "git \"pus`u{0068}\""],
 }
 PASSED = {
     "both": [
@@ -831,7 +861,9 @@ PASSED = {
         "gh api repos/a/b/pulls/4", "gh api repos/a/b/pulls --paginate --jq .[].title",
         "gh api -X GET search/issues -f q=x", "gh api -f q=x --method GET search/issues", "gh api a -q .[] -i -H X:y", "",
         "sudo bash -c \"git status\"", "git ls-remote --heads origin",
-        "git log --text -p", "git grep -e Only x", "git grep -n x", "git diff --exit-code", "git diff --no-ext-diff"],
+        "git log --text -p", "git grep -e Only x", "git grep -n x", "git diff --exit-code", "git diff --no-ext-diff",
+        "git grep -e --ext-diff", "git grep -ne --textconv -- src", "git grep -f --tex", "git cat-file -p HEAD:a",
+        "git cat-file --batch-all-objects --batch-check --filter=blob:none", "git rev-list --filter=blob:none HEAD"],
     "sh": [
         "f=a/b.py; git log -- ${f%.py} ${f##*/} \"${f^^}\" ${#f}", "git log ${BASE@Q}", "o=x--output=a; git diff ${o%%-*}",
         "f=a; ${f('b')} c", "r=a; f=a/b; timeout 5 x ${f#\"$r\"}; git status", "git log ${r:-\"HEAD\"}", "q=; gh api a ${q:-\"-i\"} --method GET", "git log ${q:-\"%h --output=a\"}", "v=V1; git show ${v,,}", "x=1; echo ${x@Q}; git status", "a=(--output=a x); git diff ${a[@]:1}",
@@ -853,6 +885,7 @@ PASSED = {
         # The words that the shell makes of a variable or a list.
         "o='-X GET'; gh api $o repos/a/b", "o='-X GET'; sudo gh api $o a", "o='-X GET'; bash -c \"gh api $o a\"",
         "o='-X GET'; eval gh api $o a", "o='log --oneline'; git $o", "o='--repo a/b'; gh pr $o view 4", "o=; git $o status",
+        "git log --format=$'%h\\x09%s'", "printf $'\\x67o\\n'", "echo $'\\x01'; git status", "git log --grep $'\\q\\cA\\xZ'",
         "m='fix: --output=a'; git log --grep \"$m\"", "q='.a -X .b'; gh api a --jq \"$q\"", "o=-i; p=$o; gh api $o$p a",
         "o=(); o+=(-X GET); gh api \"${o[@]}\" a", "o=(log --output=a); git \"$o\"", "c=(git push); echo \"${c[@]}\"",
         "c=(git log -1); \"${c[@]}\"", "a='log --output=b'; o=($a); git \"$o\"", "a=x; a+=(); git log \"${a[@]}\"",
@@ -904,7 +937,7 @@ def self_test(work: Path) -> int:
     parts = ["git", "gh", "push", "status", " ", "\n", "'", '"', "`", "\\", "$", "(", ")", "{", "}", "<", ">", "&", "|",
              ";", "#", "@", "@'", "'@", "$(", "${", "2", "=", "bash -c ", "\r\n", "\0", "\u00e9", "$a", "a=", "for ",
              " in ", "sudo ", "env ", "find ", " -exec ", "^", ",", "$env:", "$a = ", "+=", "a=(", "@(", "[@]}", "[9]}", "{a,",
-             "$'", "eval ", "foreach (", "@a", "`n", "\\n", "\2", "\4"]
+             "$'", "eval ", "foreach (", "@a", "`n", "\\n", "\2", "\4", "\\x67", "\\c", "\\U0fffffff", "\\x{", "\\1", "`u{ffffff}"]
     for _ in range(20000):
         text = "".join(draw.choice(parts) for _ in range(draw.randint(1, 14)))
         try:

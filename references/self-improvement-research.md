@@ -21,7 +21,7 @@ python scripts/self_improvement/research/YouTube_transcript/yt_transcript.py --o
 python scripts/self_improvement/research/YouTube_transcript/yt_transcript.py --list <video-id-or-URL>
 ```
 
-`--out-dir` is required for a fetch, so the script never chooses a location itself; give it the store's `$RESEARCH/YouTube` folder. Share links with `?si=` parameters work as given. An ID that starts with `-` reads as an option, so pass the URL or put `--` before the ID. `--print` also writes each transcript's JSON to stdout.
+`--out-dir` is required for a fetch, so the script never chooses a location itself; give it the store's `$RESEARCH/YouTube` folder, which PowerShell reads as `"$env:RESEARCH/YouTube"`. Share links with `?si=` parameters work as given. An ID that starts with `-` reads as an option, so pass the URL or put `--` before the ID. `--print` also writes each transcript's JSON to stdout.
 
 Fetch one video per run, with a pause between videos; quick loops trigger YouTube's rate limit. Read the exact output paths the script prints to stderr instead of rebuilding the folder names. The script's opening docstring explains each failure: a blocked socket, HTTP 429, reCAPTCHA, sign-in and missing captions.
 

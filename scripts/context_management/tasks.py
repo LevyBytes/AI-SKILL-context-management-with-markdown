@@ -61,6 +61,7 @@ GIT_GLOBAL_VALUES = ("--git-dir=", "--work-tree=", "--namespace=")
 # the diff drivers and text converters a repository's settings name. Git also takes some of them cut short.
 GIT_RUNS_PROGRAM = ("--open-files-in-pager", "--upload-pack", "--ext-diff", "--textconv")
 GREP_PAGER = re.compile(r"-[^-efmABC]*O")   # -O alone or in a group such as -nO; e, f, m, A, B and C end a group
+GREP_VALUE = re.compile(r"-[^-efmABCO]*[ef]")   # -e or -f, alone or ending a group: the next argument is its value
 MARKER = "[context hooks]"
 LIST_FILE = "TASKS.json"
 ARCHIVE_FILE = "TASKS_archive.json"
@@ -480,15 +481,22 @@ def git_change_reason(argv):
         return "it names no subcommand"
     if rest[0] not in READ_ONLY_GIT:
         return f"git {rest[0]} is not a read-only subcommand"
+    value = False   # whether this argument is a pattern or a file name that grep's -e or -f takes
     for arg in rest[1:]:
+        if value:
+            value = False
+            continue
         if arg == "--":
             break
+        value = rest[0] == "grep" and bool(GREP_VALUE.fullmatch(arg))
         if arg == "--output" or arg.startswith("--output="):
             return f"{arg} writes a file"
         name = arg.split("=", 1)[0]
         if (len(name) > 2 and name != "--text" and any(option.startswith(name) for option in GIT_RUNS_PROGRAM)
                 or rest[0] == "ls-remote" and (arg.startswith("-u") or name.startswith("--e") and "--exec".startswith(name))
-                or rest[0] == "grep" and GREP_PAGER.match(arg)):
+                or rest[0] == "grep" and GREP_PAGER.match(arg)
+                # cat-file's --filters, also cut short, unlike the newer --filter=<spec>, which only leaves objects out
+                or rest[0] == "cat-file" and len(name) > 3 and "--filters".startswith(name) and not arg.startswith("--filter=")):
             return f"{arg} makes Git run another program"
     return None
 

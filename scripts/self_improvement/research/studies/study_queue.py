@@ -11,8 +11,9 @@ Usage (run the script by its path, with the interpreter named; every command tak
   next                                            the one thing to do now
   start    --work <n> [--id <ID> --why <why>]     read the metadata and the known copies; --id gives a citation its ID
   request  --work <n> --address <URL> [--query <text>] [--again <why>]   before each page the browser opens
-  outcome  --work <n> --request <n> --result answered|downloaded|nothing|refused [--sign <sign>]
-           --note <what the page showed>          --request is the number that request printed
+  outcome  --work <n> --request <n> --result answered|downloaded|nothing|refused [--sign <sign>] [--at <URL>]
+           --note <what the page showed>          --request is the number that request printed; --at is the address the
+                                                  window ended at, which a refusal always names
   choose   --work <n> --address <URL> --why <why> the result taken for the work
   offer    --work <n> --file <file> --from <URL> [--copy-version <version>] [--field ...] [--name ...] [--kind ...]
            [--keys <folder>]
@@ -21,7 +22,8 @@ Usage (run the script by its path, with the interpreter named; every command tak
   ask      --work <n> --question <text> --candidate <text> ... --recommend <text>
   decide   --work <n> --words <the owner's words>
            --then found|searching|"another work"|"no free copy"|"not identifiable"
-  allow    --service <service> --refused-at <the refusal's time, as the stop gives it> --words <the owner's words>
+  allow    --service <service> --refusal <the refusal's ID, as the stop gives it> --words <the owner's words>
+           [--out-dir <store>]                    the store, for a stop met without a queue; --queue then names a new file
   interval --service <service> --seconds <shortest> <longest> --words <the owner's words>
   note     --work <n> --by owner|agent --note <what was done, such as a CAPTCHA the owner solved>
   close    --work <n> --state "no free copy"|"not identifiable" --why <why>
@@ -46,8 +48,9 @@ Rules the script keeps
     not requested again without --again and why. An outcome names its request, so a late one never ends the next request.
   - A refusal stops a service: after outcome --result refused, or an API's HTTP 403, 429 or 503, no request goes to that
     service, at any of its hosts, until the owner allows it with allow, which names the refusal the owner was shown: a
-    later one stays in force. The signs are captcha, sign-in, http-403,
-    http-429, http-503 and unusual-traffic. Nothing retries, and no other address or search engine is a way around.
+    later one stays in force. The service that refused is the one whose page the window shows, also after a redirect from
+    another one. The signs are captcha, sign-in, http-403, http-429, http-503 and unusual-traffic. Nothing retries, and no
+    other address or search engine is a way around.
     Refusals, the owner's intervals and each service's next free time are kept in the store, .study_services.json, so
     every queue on it and study_fetch.py keep to them.
   - A paywalled publisher's page is never requested.
@@ -60,9 +63,9 @@ Rules the script keeps
     asked; the owner can decide it without them.
   - Restart: the queue file is replaced as a whole after every step, under a lock, so a stop loses nothing. next first
     names a request left without an outcome, and a save that was stopped is recorded as saved only when the store holds
-    that very file whole, from the same address, with its record and summary; otherwise it is made again. A page the
-    script fetched is kept beside the queue, as <queue>.work-<n>.<digest>.page.html, and read from there when page runs
-    again; a fetch that was stopped before its answer is made again.
+    that very file whole, from the same address, with a summary and a record written since; otherwise it is made again. A
+    page the script fetched is kept beside the queue, as <queue>.work-<n>.<digest>.page.html, and read from there when page
+    runs again; a fetch that was stopped before its answer is made again.
 
 The owner sets a service's interval; until then a browser request starts a random 25 to 50 seconds after the previous
 one to that service, study_fetch.py's pause between saves. The platform APIs keep study_fetch.py's own intervals, from
@@ -173,11 +176,7 @@ class Queue:
         return fetch.refusal_of(self.store, name)
 
     def refuse(self, name: str, sign: str, note: str) -> None:
-        stop = {"when": now(), "sign": sign, "note": note}
-        with fetch.services(self.store) as entries:
-            entry = fetch.service_entry(entries, name)
-            entry["refused"] = stop   # the latest one, which the owner is shown and allows
-            entry["refusals"].append(stop)
+        fetch.keep_refusal(self.store, name, sign, note)
 
     def move_services(self) -> None:
         """Move the services that an earlier version kept in the queue file to the store's record: the stops it does not
@@ -325,27 +324,42 @@ def settle_from_store(queue: Queue, work: dict) -> bool:
     return True
 
 
+def records_of(queue: Queue, digest: str) -> list:
+    """The digests of the records whose folders hold a file already, taken before it is saved: a stopped save that left them as
+    they were wrote nothing, not even a new name or kind for the same page."""
+    return [fetch.sha256_bytes(fetch.record_files(folder)[0].read_bytes()) for folder, record in stored(queue.store)
+            if any(f.get("sha256") == digest for f in record.get("files", []))]
+
+
 def settle_stopped_save(queue: Queue, work: dict) -> None:
-    """After a stop during a save: record the save as done when the store holds that very file whole, from the same address
-    and with its record and summary, else as interrupted, so that it is made again."""
+    """After a stop during a save: record the save as done when the store holds that very file whole, from the same address,
+    with its summary and a record that the save wrote, as the study or beside a copy that another command saved first. Else it
+    is interrupted, so that it is made again."""
     attempt = work["offers"][-1]
     by_id = held(queue, work)[0]   # a web page can be stored under the address it declares, so its digest finds it
     folders = [by_id] if by_id else [folder for folder, record in stored(queue.store) if "url" in work["ids"] and any(
         f.get("sha256") == attempt["sha256"] for f in record.get("files", []))]
-    folder, record = None, {}
+    folder, record, beside = None, {}, False
     for candidate in folders:
-        read = json.loads(fetch.record_files(candidate)[0].read_text(encoding="utf-8"))
-        sources = next((f.get("source") or "" for f in read.get("files", []) if f["name"] == read.get("document")), "")
-        if (fetch.complete(candidate, attempt["sha256"])
-                and (attempt.get("served") or attempt["from"]) in fetch.downloaded_addresses(sources)):
-            folder, record = candidate, read
+        raw = fetch.record_files(candidate)[0].read_bytes()
+        read = json.loads(raw.decode("utf-8"))
+        same = [f["name"] for f in read.get("files", []) if f.get("sha256") == attempt["sha256"]
+                and (attempt.get("served") or attempt["from"]) in fetch.downloaded_addresses(f.get("source") or "")
+                and (candidate / f["name"]).is_file()
+                and fetch.sha256_bytes((candidate / f["name"]).read_bytes()) == attempt["sha256"]]
+        study = read.get("document") in same
+        if (fetch.complete(candidate) and (study or same and "url" not in work["ids"])
+                and fetch.sha256_bytes(raw) not in attempt.get("before", [])):
+            folder, record, beside = candidate, read, not study
     if folder is None:
         attempt["outcome"] = "interrupted"
         event(work, "script", "the save of {0} was stopped before it ended, so it is made again".format(Path(attempt["file"]).name))
     else:
-        attempt["outcome"], work["folder"] = "saved", folder.relative_to(queue.store).as_posix()
+        attempt["outcome"], work["folder"] = "kept beside" if beside else "saved", folder.relative_to(queue.store).as_posix()
         work["file"] = file_of(record)
-        event(work, "script", "the store holds {0} now, saved before a stop".format(record["document"]), "saved")
+        event(work, "script", "the store took {0} for the study, and keeps {1} beside it, saved before a stop".format(
+            record["document"], Path(attempt["file"]).name) if beside else "the store holds {0} now, saved before a stop".format(
+                record["document"]), "saved")
     queue.save()
 
 
@@ -534,6 +548,10 @@ def hold(queue: Queue, work: dict, service: str, what: str) -> None:
         work["held"] = {"service": service, "before": work["state"]}
     event(work, "script", what, "refused" if work["state"] in OPEN else None)
     queue.save()
+    tell_stop(queue, service)
+
+
+def tell_stop(queue: Queue, service: str) -> None:
     print("STOP: {0}. Tell the owner what the page shows and wait.".format(queue.refused(service)))
 
 
@@ -567,6 +585,11 @@ def request(queue: Queue, work: dict, address: str, query: str, again: str, by: 
     if query:
         work["queries"].append({"when": made["when"], "id": work["id"], "service": service, "query": query})
     queue.save()
+    stopped = queue.refused(service)   # another queue can have met a refusal while this request was written down
+    if stopped:
+        made["outcome"], made["note"], made["answered"] = "stopped", "refused elsewhere before this page was opened", now()
+        queue.save()
+        raise QueueError(stopped + ".")
     return made
 
 
@@ -591,8 +614,9 @@ def settle_stopped_requests(queue: Queue) -> None:
                 queue.save()
 
 
-def outcome(queue: Queue, work: dict, number: int, result: str, sign: Optional[str], note: str) -> None:
-    """Record what one request showed. Its number, which request gave, keeps a late answer from ending a later request."""
+def outcome(queue: Queue, work: dict, number: int, result: str, sign: Optional[str], note: str, at: Optional[str]) -> None:
+    """Record what one request showed. Its number, which request gave, keeps a late answer from ending a later request. at, the
+    address the window ended at, says which service answered: after a redirect it is not the one that was asked."""
     if not 0 < number <= len(work["requests"]):
         raise QueueError("Work {0} has no request {1}.".format(work["n"], number))
     waiting = work["requests"][number - 1]
@@ -601,12 +625,25 @@ def outcome(queue: Queue, work: dict, number: int, result: str, sign: Optional[s
             number, work["n"], waiting["address"], waiting["outcome"]))
     if (result == "refused") != bool(sign):
         raise QueueError("--sign, one of {0}, goes with --result refused.".format(", ".join(SIGNS)))
+    if result == "refused" and not at:
+        raise QueueError("--at, the address the browser window shows now, goes with --result refused: after a redirect another "
+                         "service than {0} can be the one that refused.".format(waiting["service"]))
+    if at and not fetch.web_address(at):
+        raise QueueError("--at must be the http(s) address the browser window shows.")
+    service = fetch.service_of(fetch.web_address(at)) if at else waiting["service"]
     answered(queue, waiting, result, note)
-    service = waiting["service"]
+    if service != waiting["service"]:   # it was asked too, so its interval counts from now
+        waiting["at"] = at
+        fetch.turn_ended(queue.store, service, *queue.interval(service))
     if result == "refused":
         waiting["sign"] = sign
         queue.refuse(service, sign, note)
-        hold(queue, work, service, "{0} showed {1}: {2}".format(service, sign, note))
+        what = "{0} showed {1}: {2}".format(service, sign, note)
+        if waiting.get("id") in ("", work["id"]):
+            hold(queue, work, service, what)
+        else:   # asked for an ID that was given up since: the work as it is now does not wait for this service
+            event(work, "script", "{0}, on a page asked for {1}".format(what, waiting.get("id")))
+            tell_stop(queue, service)
     queue.save()
 
 
@@ -655,7 +692,7 @@ def offer(queue: Queue, work: dict, file: Path, source: str, version: Optional[s
             {"sha256": digest, "id": work["id"]}, "script")
         print("the owner decides: {0}".format(reasons))
         return work
-    attempt["outcome"] = "saving"
+    attempt["outcome"], attempt["before"] = "saving", records_of(queue, digest)
     event(work, "script", "saving {0}, version {1}".format(Path(file).name, verdict["version"]), "found")
     queue.save()  # before the save, so that a stop during it is settled from the store by the next command
     suffix = ".pdf" if data.lstrip()[:5] == b"%PDF-" else ".html"
@@ -776,7 +813,7 @@ def page(queue: Queue, work: dict, file: Optional[Path], options: dict) -> dict:
                         [address], "read the page and compare it with the citation", {"page": address, "sha256": digest},
                         "script")
                     return work
-            attempt = dict(tried, check=verdict, outcome="saving")
+            attempt = dict(tried, check=verdict, outcome="saving", before=records_of(queue, digest))
             work["offers"].append(attempt)
             event(work, "script", "saving {0}".format(Path(file).name))
             queue.save()  # before the save, so that a stop during it is settled from the store by the next command
@@ -807,7 +844,7 @@ def decide(queue: Queue, work: dict, words: str, then: str) -> None:
     if identity and then == "searching":
         raise QueueError("--then searching leaves open whether {0} is the cited work: give found when it is, and another work "
                          "when it is not.".format(work["id"] or "that record"))
-    if then == "another work" and not (work["id"] and (work["citation"] or work["cited"]["title"])):
+    if then == "another work" and not (work["id"] and (work["citation"] or any(work["cited"].values()))):
         raise QueueError("Work {0} has {1}, so another work is no answer here.".format(
             work["n"], "nothing but its ID to name it" if work["id"] else "no ID"))
     question["answer"], question["answered"], question["then"] = words, now(), then
@@ -818,19 +855,21 @@ def decide(queue: Queue, work: dict, words: str, then: str) -> None:
     queue.save()
 
 
-def allow(queue: Queue, service: str, when: str, words: str) -> list:
-    """The owner lets requests go to a service again after the refusal at when, the one the owner was shown; the works it
-    held go back to the state they had. A later refusal, from any queue on the store, stays."""
+def allow(queue: Queue, service: str, refusal: str, words: str) -> list:
+    """The owner lets requests go to a service again after the refusal with this ID, the one the owner was shown; the works it
+    held go back to the state they had. A later refusal, from any queue on the store, stays. Every project on the store gets the
+    service back, so the record names the queue that the words were given in."""
     with fetch.services(queue.store) as entries:
         entry = entries.get(service) or {}
         stop = entry.get("refused")
         if not stop:
             raise QueueError("{0} is not stopped.".format(service))
-        if stop["when"] != when:
-            raise QueueError("{0} refused a request at {1} ({2}: {3}), so the owner's words about another refusal do not allow "
-                             "it; show the owner this one.".format(service, stop["when"], stop["sign"], stop["note"]))
+        if fetch.refusal_id(stop) != refusal:
+            raise QueueError("{0} refused a request at {1} ({2}: {3}), refusal {4}, so the owner's words about another refusal do "
+                             "not allow it; show the owner this one.".format(
+                                 service, stop["when"], stop["sign"], stop["note"], fetch.refusal_id(stop)))
         for past in entry["refusals"]:
-            past.setdefault("allowed", {"when": now(), "words": words})
+            past.setdefault("allowed", {"when": now(), "words": words, "queue": queue.path.absolute().as_posix()})
         entry["refused"] = None
         fetch._stopped.pop(service, None)   # what this process met before counts no more either
     return queue.release()
@@ -976,6 +1015,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--request", type=int, required=True, help="the request's number, which request printed")
     sub.add_argument("--result", choices=RESULTS, required=True)
     sub.add_argument("--sign", choices=SIGNS, help="what the refusal looked like")
+    sub.add_argument("--at", help="the address the browser window ended at: always for a refusal, and otherwise when the page "
+                     "came from another site than the one requested")
     sub.add_argument("--note", required=True)
     sub = command("choose", "record the result taken for the work", "work")
     sub.add_argument("--address", required=True)
@@ -1004,7 +1045,9 @@ def build_parser() -> argparse.ArgumentParser:
                      "another work: the ID names another work, so it is given up; no free copy; not identifiable")
     sub = command("allow", "record that the owner lets requests go to a service again")
     sub.add_argument("--service", required=True)
-    sub.add_argument("--refused-at", required=True, help="the time of the refusal the owner was shown, as the stop gives it")
+    sub.add_argument("--refusal", required=True, help="the ID of the refusal the owner was shown, as the stop gives it")
+    sub.add_argument("--out-dir", type=Path, help="the research store, for a stop met without a queue; --queue then names a file "
+                     "that does not exist yet")
     sub.add_argument("--words", required=True)
     sub = command("interval", "record the owner's interval between a service's requests")
     sub.add_argument("--service", required=True)
@@ -1052,7 +1095,7 @@ def run_command(args) -> None:
             print("GO: open {0} once, then record its outcome with --work {1} --request {2}".format(
                 made["address"], work["n"], number_of(work, made)))
         elif args.command == "outcome":
-            outcome(queue, work, args.request, args.result, args.sign, args.note)
+            outcome(queue, work, args.request, args.result, args.sign, args.note, args.at)
         elif args.command == "choose":
             choose(queue, work, args.address, args.why)
         elif args.command == "offer":
@@ -1067,13 +1110,14 @@ def run_command(args) -> None:
             decide(queue, work, args.words, args.then)
         elif args.command == "allow":
             print("back in the queue: {0}".format(", ".join(str(w["n"]) for w in allow(
-                queue, args.service, args.refused_at, args.words)) or "none"))
+                queue, args.service, args.refusal, args.words)) or "none"))
         elif args.command == "interval":
             low, high = args.seconds
             if not 0 < low <= high:
                 raise QueueError("--seconds takes the shortest and the longest wait, in that order.")
             with fetch.services(queue.store) as entries:
-                fetch.service_entry(entries, args.service).update(interval=[low, high], set={"when": now(), "words": args.words})
+                fetch.service_entry(entries, args.service).update(interval=[low, high], set={
+                    "when": now(), "words": args.words, "queue": queue.path.absolute().as_posix()})
         elif args.command == "note":
             event(work, args.by, args.note)
             queue.save()
@@ -1183,15 +1227,18 @@ def run_self_test(work: Path) -> int:
         return folder if folder.suffix == ".json" else folder / "queue.json"
 
     def cli(folder: Path, *words) -> tuple:
-        """(exit code, stdout, stderr) of one command on the folder's queue. An outcome is that of the open request, and an
-        allowance that of the last refusal, unless the words name another."""
+        """(exit code, stdout, stderr) of one command on the folder's queue. An outcome is that of the open request, a refusal
+        that of the address asked, and an allowance that of the last refusal, unless the words name another."""
         words = list(words)
         if words[0] == "outcome" and "--request" not in words:
             made = state(folder, words[words.index("--work") + 1])["requests"]
             words += ["--request", next((n for n, r in enumerate(made, 1) if r["outcome"] is None), len(made))]
-        if words[0] == "allow" and "--refused-at" not in words:
+        if words[0] == "outcome" and "refused" in words and "--at" not in words:
+            made = state(folder, words[words.index("--work") + 1])["requests"]
+            words += ["--at", made[int(words[words.index("--request") + 1]) - 1]["address"]]
+        if words[0] == "allow" and "--refusal" not in words:
             entry = fetch.read_services(Queue(queue_file(folder)).store).get(words[words.index("--service") + 1]) or {}
-            words += ["--refused-at", (entry.get("refused") or {}).get("when", "never")]
+            words += ["--refusal", (entry.get("refused") or {}).get("id", "never")]
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
             code = main([str(words[0]), "--queue", str(queue_file(folder))] + [str(w) for w in words[1:]])
@@ -1391,6 +1438,14 @@ def run_self_test(work: Path) -> int:
         cli(folder, "start", "--work", 5, "--id", "10.5555/reviews", "--why", "the title")
         cli(folder, "decide", "--work", 5, "--words", "no", "--then", "another work")
         other_id = cli(folder, "start", "--work", 5, "--id", "W4000000001", "--why", "the title")
+        # The cited authors alone name a work to search for; an ID alone does not.
+        cli(folder, "add", "--id", "10.5555/defects", "--author", "Tom Hale")
+        cli(folder, "start", "--work", 6)
+        asked_again = state(folder, 6)["state"]
+        by_authors = cli(folder, "decide", "--work", 6, "--words", "no", "--then", "another work")
+        cli(folder, "add", "--id", "10.5555/alone")
+        cli(folder, "ask", "--work", 7, "--question", "Is it right?", "--recommend", "look")
+        by_id = cli(folder, "decide", "--work", 7, "--words", "no", "--then", "another work")
         return (asked == "needs owner" and vague[0] == 1 and "another work" in vague[2]
                 and (item["state"], item["id"], item["ids"], item["candidates"], item["title"], item["authors"]) == (
                     "searching", "", {}, [], "Reviews that teach", ["Tom Hale"])
@@ -1399,7 +1454,10 @@ def run_self_test(work: Path) -> int:
                 and open_again["id"] == "" and open_again["ids"] == {} and right[0] == 0
                 and state(folder)["ids"]["doi"] == "10.5555/hale" and state(folder)["state"] == "searching"
                 and second == "needs owner" and state(folder, 4)["state"] == "saved" and state(folder, 3)["state"] == "searching"
-                and other_id[0] == 1 and "not the cited" in other_id[2] and state(folder, 5)["id"] == "")
+                and other_id[0] == 1 and "not the cited" in other_id[2] and state(folder, 5)["id"] == ""
+                and asked_again == "needs owner" and by_authors[0] == 0
+                and (state(folder, 6)["state"], state(folder, 6)["id"], state(folder, 6)["authors"]) == ("searching", "", ["Tom Hale"])
+                and by_id[0] == 1 and "nothing but its ID" in by_id[2])
 
     @check("rejected_search", "what was asked for an ID that was given up does not count for the right one: its search and its "
                               "answers are needed again, while a search made before any ID still counts, unless the queue "
@@ -1508,7 +1566,8 @@ def run_self_test(work: Path) -> int:
                 and "before the owner allowed it: 0." in text and "allowed again: solved it, go on" in text)
 
     @check("allow_names_refusal", "allowing a service counts for the refusal the owner was shown: a later one, from "
-                                  "another queue, stays in force until it is allowed itself")
+                                  "another queue and in the same second, stays in force until it is allowed itself, and the "
+                                  "record names the queue that it was allowed in")
     def _():
         folder, store, _ = fresh("newer-stop", "10.5555/reviews")
         other = folder / "other"
@@ -1520,18 +1579,76 @@ def run_self_test(work: Path) -> int:
             cli(place, "request", "--work", 1, "--address", search)
         stop = lambda: fetch.read_services(store)["google"]["refused"]
         cli(folder, "outcome", "--work", 1, "--result", "refused", "--sign", "captcha", "--note", "picture puzzle")
-        shown = stop()["when"]
-        passed_time[0] += 5
-        cli(other, "outcome", "--work", 1, "--result", "refused", "--sign", "unusual-traffic", "--note", "blocked")
-        late = cli(folder, "allow", "--service", "google", "--refused-at", shown, "--words", "solved it")
+        shown = stop()
+        with mock.patch.object(time, "time", return_value=fetch.time.mktime(time.strptime(shown["when"][:19], "%Y-%m-%dT%H:%M:%S"))):
+            cli(other, "outcome", "--work", 1, "--result", "refused", "--sign", "unusual-traffic", "--note", "blocked")
+        late = cli(folder, "allow", "--service", "google", "--refusal", shown["id"], "--words", "solved it")
         still = stop()
-        named = still["when"] in late[2] and still["when"] in cli(folder, "status")[1]
-        done = cli(folder, "allow", "--service", "google", "--refused-at", still["when"], "--words", "both are solved")
-        again = cli(folder, "allow", "--service", "google", "--refused-at", still["when"], "--words", "once more")
+        named = still["id"] in late[2] and still["id"] in cli(folder, "status")[1]
+        done = cli(folder, "allow", "--service", "google", "--refusal", still["id"], "--words", "both are solved")
+        again = cli(folder, "allow", "--service", "google", "--refusal", still["id"], "--words", "once more")
         refusals = fetch.read_services(store)["google"]["refusals"]
-        return (late[0] == 1 and named and still["sign"] == "unusual-traffic" and still["when"] != shown and done[0] == 0
+        return (late[0] == 1 and named and still["sign"] == "unusual-traffic" and still["when"] == shown["when"] and done[0] == 0
+                and {r["allowed"]["queue"] for r in refusals} == {(folder / "queue.json").absolute().as_posix()}
                 and stop() is None and [r["allowed"]["words"] for r in refusals] == ["both are solved"] * 2
                 and again[0] == 1 and "is not stopped" in again[2])
+
+    @check("allow_without_queue", "a stop that study_fetch.py met on its own is allowed with the store's folder and a queue file "
+                                  "that does not exist yet, which is not written")
+    def _():
+        folder, store, _ = fresh("no-queue")
+        store.mkdir()
+        fetch.keep_refusal(store, "example.test", "http-403", "a request of study_fetch.py")
+        stop = fetch.read_services(store)["example.test"]["refused"]
+        words = ("allow", "--service", "example.test", "--refusal", stop["id"], "--words", "go on")
+        bare = cli(folder, *words)
+        code = cli(folder, *words, "--out-dir", store)
+        return (bare[0] == 1 and code[0] == 0 and fetch.read_services(store)["example.test"]["refused"] is None
+                and not (folder / "queue.json").exists())
+
+    @check("redirected_answer", "after a redirect the service that answered is the one that a refusal stops and that the interval "
+                                "counts for; a refusal needs the address the window shows")
+    def _():
+        folder, store, _ = fresh("redirected", "10.5555/reviews", "10.5555/defects")
+        for number in (1, 2):
+            cli(folder, "start", "--work", number)
+        asked, landed = "https://links.example/x", "https://journal.test/sign-in?from=x"
+        cli(folder, "request", "--work", 1, "--address", asked)
+        out = io.StringIO()
+        with mock.patch.object(sys, "stderr", out):
+            bare = main(["outcome", "--queue", str(folder / "queue.json"), "--work", "1", "--request", "1", "--result", "refused",
+                         "--sign", "sign-in", "--note", "a form"])
+        odd = cli(folder, "outcome", "--work", 1, "--result", "refused", "--sign", "sign-in", "--note", "a form", "--at", "the page")
+        still_open = state(folder)["requests"][0]["outcome"] is None
+        told = cli(folder, "outcome", "--work", 1, "--result", "refused", "--sign", "sign-in", "--note", "a form", "--at", landed)[1]
+        entries = fetch.read_services(store)
+        held_for = state(folder)["held"]["service"]
+        sleeps.clear()
+        go = cli(folder, "request", "--work", 2, "--address", "https://links.example/y")
+        cli(folder, "outcome", "--work", 2, "--result", "answered", "--note", "the page", "--at", "https://other.test/y")
+        sleeps.clear()
+        cli(folder, "request", "--work", 2, "--address", "https://other.test/z")
+        return (bare == 1 and "--at, the address" in out.getvalue() and odd[0] == 1 and still_open and "STOP: journal.test refused" in told
+                and entries["journal.test"]["refused"] and not entries["links.example"]["refused"] and held_for == "journal.test"
+                and go[0] == 0 and len(sleeps) == 1 and 20 < sleeps[0] <= 50)
+
+    @check("refused_meanwhile", "a refusal that another queue records while a request is written down stops the request before the "
+                                "page is opened, and the address can be asked again")
+    def _():
+        folder, store, _ = fresh("refused-meanwhile", "10.5555/reviews")
+        cli(folder, "start", "--work", 1)
+        real = fetch.take_turn
+
+        def overtaken(root, name, *rest, **more):
+            real(root, name, *rest, **more)
+            fetch.keep_refusal(store, name, "captcha", "another queue")
+        with mock.patch.object(fetch, "take_turn", side_effect=overtaken):
+            stopped = cli(folder, "request", "--work", 1, "--address", copy)
+        made = state(folder)["requests"][-1]
+        cli(folder, "allow", "--service", "author.example", "--words", "solved")
+        again = cli(folder, "request", "--work", 1, "--address", copy)
+        return (stopped[0] == 1 and "GO" not in stopped[1] and "until the owner allows it" in stopped[2]
+                and made["outcome"] == "stopped" and again[0] == 0 and "GO: open" in again[1])
 
     @check("outcome_names_request", "an outcome ends the request it names: a late or repeated one for an earlier request "
                                     "changes neither the open request nor its service")
@@ -1568,8 +1685,19 @@ def run_self_test(work: Path) -> int:
         waiting = state(folder, 2)["state"]
         answer = cli(folder, "decide", "--work", 2, "--words", "the first", "--then", "searching")
         stops = {name for name, entry in fetch.read_services(store).items() if entry["refused"]}
+        # A page asked for an ID that was given up since: the work goes on with its new ID.
+        cli(folder, "add", "--citation", "Hale, 2004, Reviews that teach", "--title", "Reviews that teach", "--author", "Tom Hale")
+        cli(folder, "start", "--work", 3, "--id", "10.5555/defects", "--why", "the first result")
+        cli(folder, "decide", "--work", 3, "--words", "yes", "--then", "found")
+        cli(folder, "request", "--work", 3, "--address", "https://old.test/defects")
+        cli(folder, "ask", "--work", 3, "--question", "Is it the cited one?", "--recommend", "no")
+        cli(folder, "decide", "--work", 3, "--words", "no", "--then", "another work")
+        cli(folder, "start", "--work", 3, "--id", "10.5555/hale", "--why", "the cited author")
+        gone = cli(folder, "outcome", "--work", 3, *refused)[1]
+        given_up = ("STOP: old.test refused" in gone and state(folder, 3)["state"] == "searching" and "held" not in state(folder, 3)
+                    and bool(fetch.read_services(store)["old.test"]["refused"]))
         return ("STOP: google refused" in told and state(folder)["state"] == "saved" and waiting == "needs owner"
-                and answer[0] == 0 and state(folder, 2)["state"] == "searching" and stops == {"google", "bing.com"})
+                and answer[0] == 0 and state(folder, 2)["state"] == "searching" and stops == {"google", "bing.com"} and given_up)
 
     @check("queues_share_services", "a second queue on the store sends nothing to a service that refused the first one's "
                                     "request, waits for its next free time, and allowing it there frees the first's work")
@@ -1786,6 +1914,20 @@ def run_self_test(work: Path) -> int:
         beside = store / first["folder"]
         both = {fetch.sha256_bytes(file.read_bytes()) for file in beside.glob("*.pdf")}
 
+        # The same, stopped after the store kept the file and before the queue wrote that down.
+        def overtaken_then_stopped(*args, **kwargs):
+            overtaken(*args, **kwargs)
+            raise KeyboardInterrupt
+        shutil.rmtree(store / "studies")
+        third = folder / "third"
+        third.mkdir()
+        cli(third, "add", "--out-dir", store, "--id", "10.5555/reviews")
+        cli(third, "start", "--work", 1)
+        with contextlib.suppress(KeyboardInterrupt), mock.patch.object(fetch, "save_study", side_effect=overtaken_then_stopped):
+            cli(third, *give)
+        cli(third, "status")
+        settled = state(third)
+
         def same_bytes(*args, **kwargs):
             real("10.5555/reviews", store, add_files=(str(folder / "good.pdf"),), downloaded_from=elsewhere)
             raise KeyboardInterrupt
@@ -1804,6 +1946,8 @@ def run_self_test(work: Path) -> int:
         return (first["state"] == "saved" and first["offers"][-1]["outcome"] == "kept beside" and both == {digest(good), digest(other)}
                 and (first["file"]["sha256"], first["file"]["from"]) == (digest(other), elsewhere)
                 and first["file"]["version"] == "accepted manuscript"
+                and settled["state"] == "saved" and settled["offers"][-1]["outcome"] == "kept beside"
+                and settled["file"]["sha256"] == digest(other) and "beside it" in settled["events"][-1]["what"]
                 and stopped["offers"][-1]["outcome"] == "interrupted" and stopped["state"] == "found"
                 and last["state"] == "saved" and (last["file"]["sha256"], last["file"]["from"]) == (digest(good), elsewhere))
 
@@ -1909,9 +2053,28 @@ def run_self_test(work: Path) -> int:
         cli(folder, "next")
         item = state(folder)
         record = json.loads(next(store.rglob("*.opinion.json")).read_text(encoding="utf-8"))
+        # The page is in the store already, and a save that gives it a new name is stopped before it writes, then after.
+        renamed = folder / "renamed"
+        renamed.mkdir()
+        shutil.copyfile(folder / "queue.json", renamed / "queue.json")
+        shutil.copyfile(kept, renamed / kept.name)
+        data = json.loads((renamed / "queue.json").read_text(encoding="utf-8"))
+        data["works"][0]["state"] = "searching"
+        (renamed / "queue.json").write_bytes(json.dumps(data).encode("utf-8"))
+
+        def not_started(*args, **kwargs):
+            raise KeyboardInterrupt
+        renames = []
+        for stop in (not_started, stopped):
+            with contextlib.suppress(KeyboardInterrupt), mock.patch.object(fetch, "save_study", side_effect=stop):
+                cli(renamed, *save, "--name", "goal-gaming")
+            cli(renamed, "next")
+            renames.append((state(renamed)["state"], state(renamed)["offers"][-1]["outcome"],
+                            next(store.rglob("*.opinion.json")).parent.name == "goal-gaming"))
         return (asked["state"] == again == "needs owner" and sent == [address] and "with page" in step
                 and changed[0] == 1 and "changed since it was fetched" in changed[2] and left
                 and unsettled == "saving" and item["state"] == "saved" and item["file"]["sha256"] == asked["page"]["sha256"]
+                and renames == [("searching", "interrupted", False), ("saved", "saved", True)]
                 and record["files"][0]["source"].startswith("downloaded from " + landed)
                 and (folder / "work-1.page.html").read_bytes() == b"the owner's own file")
 

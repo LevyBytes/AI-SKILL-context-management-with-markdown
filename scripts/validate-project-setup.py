@@ -274,6 +274,12 @@ def compare(report: Report, code: str, actual: Any, expected: Any, detail: str) 
         report.fail(code, f"{detail}; expected={expected!r}, actual={actual!r}")
 
 
+def check_codex_tmpdir(report: Report, shell_set: dict[str, Any], expected: str) -> None:
+    given = shell_set.get("TMPDIR")
+    compare(report, "codex_tmpdir", canonical(given) if isinstance(given, str) and given.strip() else "not set", expected,
+            "Codex TMPDIR matches the manifest, since its commands cannot write to /tmp")
+
+
 def interpreter_path(path: str | Path) -> str:
     """An interpreter's path with its folders resolved but the file itself not followed: a venv's python can be a
     symbolic link to the base Python, and each one selects its own environment."""
@@ -1617,8 +1623,7 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
             compare(report, "codex_temp", canonical(configured_temp), expected_temp, "Codex TEMP matches the manifest")
             compare(report, "codex_tmp", canonical(configured_tmp), expected_temp, "Codex TMP matches the manifest")
             if "TMPDIR" in CODEX_TEMP_VARIABLES and codex_contract.get("exclude_slash_tmp") is True:
-                compare(report, "codex_tmpdir", canonical(str(shell_set.get("TMPDIR") or root)), expected_temp,
-                        "Codex TMPDIR matches the manifest, since its commands cannot write to /tmp")
+                check_codex_tmpdir(report, shell_set, expected_temp)
             network_expected = codex_contract.get("network_access")
             if network_expected is None:
                 report.skip("codex_network", "manifest leaves Codex network access as a project decision")
@@ -2778,6 +2783,12 @@ def run_self_test(work: Path) -> int:
         "machine_missing", "project success cannot conceal missing machine state")
     (summary.pass_ if "--project-root ." in hook_command() and "-I -B" in hook_command() else summary.fail)(
         "resolved_command", hook_command())
+    temp_rows = Report()   # Codex reads TMPDIR only off Windows, and its temp folder can be the project folder itself
+    for given in (str(Path.cwd()), None, " ", str(temporary)):
+        check_codex_tmpdir(temp_rows, {} if given is None else {"TMPDIR": given}, canonical(Path.cwd()))
+    states = [row.status for row in temp_rows.checks]
+    (summary.pass_ if states == ["passed", "failed", "failed", "failed"] else summary.fail)(
+        "codex_tmpdir", f"a TMPDIR that is missing, empty or another folder is reported, also in the project folder ({states})")
     # A skill source's root may name its folder through an environment variable, which must hold an absolute folder.
     saved = os.environ.get("FIXTURE_SKILLS_ROOT")
     try:
@@ -2862,7 +2873,8 @@ def run_self_test(work: Path) -> int:
         rows = {"unguarded": unguarded, "off, still refusing": hook_rows(git_blocks=False)}
         (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(b"PreToolUse", b"Stop"))
         rows.update({"on, but only Stop": hook_rows(), "off, only Stop": hook_rows(git_blocks=False)})
-        (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(b"python context", b"python 'x " + GIT_FLAG.encode() + b"/context"))
+        (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(
+            b"context/scripts/context_hooks.py", b"'x " + GIT_FLAG.encode() + b"/context/scripts/context_hooks.py'"))
         rows["on, flag in a path"] = hook_rows()
         (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(options, b""))
         rows["on, without options"] = hook_rows()

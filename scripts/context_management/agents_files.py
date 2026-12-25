@@ -235,9 +235,26 @@ class Router:
         return text
 
 
+def without_code(text):
+    return re.sub(r"(`+)[\s\S]*?\1", lambda code: "`" * len(code.group()), text)
+
+
 def imported(text):
     """The routers a text takes in, read as Gemini CLI reads it: an @ word anywhere on a line, outside backtick code."""
-    return IMPORT.findall(re.sub(r"(`+)[\s\S]*?\1", lambda code: "`" * len(code.group()), text))
+    return IMPORT.findall(without_code(text))
+
+
+def imports_beside(text, source: Path, root: Path):
+    """The first file that a text imports by a relative path, as Claude Code and Gemini CLI read @docs/rules.md: one that is
+    there, seen from the text's own folder or, as a copy of the text would see it, from the project's. Any other @ word, such as
+    a name or a package, is only text."""
+    if source.parent == root:
+        return None
+    for word in re.findall(r"(?<!\S)@([^\s`]+)", without_code(text)):
+        if not word.startswith(("/", "\\", "~")) and not os.path.isabs(word) and any(
+                os.path.isfile(folder / name) for folder in (source.parent, root) for name in (word, word.rstrip(".,;:!?)"))):
+            return word
+    return None
 
 
 def copy_hash(lines):
@@ -245,7 +262,7 @@ def copy_hash(lines):
     return sha256("\n".join(lines).encode("utf-8"))
 
 
-def block(name, stored, source, route, today):
+def block(name, stored, source, route, today, root):
     """The expanded block's lines for one source file."""
     data = source.read_bytes()
     text = data.decode("utf-8")
@@ -255,6 +272,9 @@ def block(name, stored, source, route, today):
         raise Refusal("source_imports_router", f"{stored} imports {names[0]} from its own folder, and a copy of that line "
                       f"would import this project's {names[0]}", f"route the {names[0]} beside {stored} and expand that, or "
                       "keep this entry collapsed")
+    if word := imports_beside(text, source, root.resolve()):
+        raise Refusal("source_imports_file", f"{stored} imports {word} by a relative path, and a copy of that line would look "
+                      "for it in this project's folder", "keep this entry collapsed, so the agent opens the file where it is")
     lines = text.splitlines()
     while lines and not lines[0].strip():
         lines.pop(0)
@@ -472,7 +492,7 @@ def run_call(root: Path, call) -> dict:
             raise Refusal("missing_source", f"{hits[0]['path']} is no longer a file", "fix the route's path first")
         others = [i for i in found[0].entries if i["kind"] == "block"]
         new = {"kind": "block", "name": name, "path": hits[0]["path"],
-               "lines": block(name, hits[0]["path"], source, hits[0]["lines"][0], today)}
+               "lines": block(name, hits[0]["path"], source, hits[0]["lines"][0], today, root)}
         if others:
             size = sum(len("\n".join(i["lines"])) for i in others) + len("\n".join(new["lines"]))
             warnings.append(f"{', '.join(i['name'] for i in others)} {'is' if len(others) == 1 else 'are'} already "
@@ -493,7 +513,7 @@ def run_call(root: Path, call) -> dict:
                 raise Refusal("missing_source", f"{meta['source']} is no longer a file",
                               "collapse the entry and fix its path")
             new = {"kind": "block", "name": name, "path": meta["source"],
-                   "lines": block(name, meta["source"], source, meta["route"], today)}
+                   "lines": block(name, meta["source"], source, meta["route"], today, root)}
         texts = {r.path: r.render(replace(r, name, new)) for r in found}
     publish(texts)   # every text is built before the first write
     reply = {"ok": True, "action": action, "name": name, "routers": [p.name for p in texts]}
@@ -830,6 +850,22 @@ def self_test(work: Path) -> int:
     refused = answer(shared, {"action": "expand", "name": "gem"})
     expect("importing_source_refused", routed.get("ok") and refused.get("error") == "source_imports_router"
            and "agents-file begin" not in (shared / "CLAUDE.md").read_text(encoding="utf-8"), [routed, refused])
+    # So is a file that imports another one by a relative path, which the copy would look for in this project.
+    theirs, answers = work / "repos" / "beta", {}
+    (theirs / "docs").mkdir()
+    (theirs / "docs" / "rules.md").write_text("# Rules\n", encoding="utf-8", newline="\n")
+    (shared / "ours.md").write_text("# Ours\n", encoding="utf-8", newline="\n")
+    for case, line in (("beside", "@./docs/rules.md"), ("sentence", "Read @docs/rules.md, then go on."), ("ours", "@ours.md"),
+                       ("code", "Write `@docs/rules.md` there."), ("words", "Ask @beta, use @types/node or a@docs/rules.md."),
+                       ("absolute", f"@{(theirs / 'docs' / 'rules.md').as_posix()}")):
+        (theirs / "GEMINI.md").write_text(f"# Beta\n\n{line}\n", encoding="utf-8", newline="\n")
+        reply = answer(shared, {"action": "expand", "name": "gem"})
+        answers[case] = reply.get("error") or "expanded"
+        if reply["ok"]:
+            answer(shared, {"action": "collapse", "name": "gem"})
+    expect("importing_file_refused", answers == {"beside": "source_imports_file", "sentence": "source_imports_file",
+                                                 "ours": "source_imports_file", "code": "expanded", "words": "expanded",
+                                                 "absolute": "expanded"}, answers)
     # With a context of its own, one agent's router can hold an entry the others do not have.
     own = work / "own"
     own.mkdir()

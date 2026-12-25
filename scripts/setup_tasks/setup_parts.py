@@ -169,6 +169,7 @@ def run(build: Callable[[], Any], apply: bool, out: Callable[[str], None] = prin
     except (OSError, ValueError, KeyError) as exc:
         say("REFUSED", str(exc))
         return 2
+    I.check_places(plan)
     for kind, detail in plan.actions:
         say(kind, detail)
     for item in plan.conflicts:

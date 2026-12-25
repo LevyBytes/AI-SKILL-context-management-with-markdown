@@ -33,7 +33,7 @@ python context/scripts/agents_files.py --schema
 ```
 
 - `add` takes `name`, `source` and `trigger`, and writes the route line. The trigger is one line starting `Open when` or `Open before`.
-- `expand` takes `name` and replaces the route line with the file's full text. A file that itself imports a router, such as a `GEMINI.md` holding `@./AGENTS.md`, is refused with `source_imports_router`, since the copied line would import this project's router; route the imported file instead.
+- `expand` takes `name` and replaces the route line with the file's full text. A file that itself imports a router, such as a `GEMINI.md` holding `@./AGENTS.md`, is refused with `source_imports_router`, since the copied line would import this project's router; route the imported file instead. One in another folder that imports a file by a relative path, such as `@docs/rules.md`, is refused with `source_imports_file`, since the copied line would look for that file in this project; leave its entry collapsed.
 - `collapse` takes `name` and puts the route line back.
 - `refresh` takes `name` and copies the source's current text into an expanded entry again.
 - `remove` takes `name` and takes a collapsed entry's route line out.

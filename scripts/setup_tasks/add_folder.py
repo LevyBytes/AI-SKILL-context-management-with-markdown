@@ -85,6 +85,13 @@ def self_test(folder: Path, expect: P.Expect) -> None:
     no_harness, _ = P.attempt(build, root, parse_args(["--folder", str(extra)]))
     unchanged = P.files(root) == before
     only, _ = P.attempt(build, root, parse_args(["--folder", str(extra), "--workspace-only"]))
+    blocked = P.sample_project(folder / "blocked")
+    (blocked / ".claude").write_bytes(b"mine")
+    before, args = P.files(blocked), parse_args(["--folder", str(extra), "--harness", "claude"])
+    answers = [P.attempt(build, blocked, args, apply=apply) for apply in (False, True)]
+    expect("place_taken", all(status == 2 and any(line.startswith("CONFLICT .claude: a file is where") for line in lines)
+                              for status, lines in answers) and P.files(blocked) == before,
+           f"a file where the settings folder must be is a conflict before anything is written ({answers[0][1][-2:]})")
     expect("refusals", missing == 2 and no_harness == 2 and unchanged and only == 0,
            "a missing folder and a project with no agent settings are refused; --workspace-only needs no settings")
 
