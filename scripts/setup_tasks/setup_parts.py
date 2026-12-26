@@ -39,7 +39,7 @@ SETTINGS_FILES = {"claude": ".claude/settings.json", "codex": ".codex/config.tom
 TEMPLATE = V.strict_json((I.ASSETS / "setup-manifest.template.json").read_bytes(), "setup-manifest.template.json")
 DEFAULT_WORKSPACE = TEMPLATE["paths"]["workspace"]
 TEMP_FOLDERS = {name: TEMPLATE["providers"][name]["temp_dir"].removeprefix("__PROJECT_ROOT__/") for name in HARNESSES}
-INTERPRETER = re.compile(r"[/\\](?:Scripts[/\\]python\.exe|bin[/\\]python3?)$", re.IGNORECASE)
+INTERPRETER = re.compile(r"[/\\](?:Scripts[/\\]python[\d.]*\.exe|bin[/\\]python[\d.]*)$", re.IGNORECASE)
 CHANGES = ("CREATE", "UPDATE", "MKDIR", "LINK")
 
 
@@ -54,14 +54,14 @@ def workspace_file(root: Path, given: str | None, may_create: bool = False) -> s
     """The project's workspace file, relative to its folder: the one given, or the only one in it or one level down."""
     if given:
         path = Path(os.path.abspath(root / given))
-        if not V.is_within(root, path):
-            raise I.SetupError(f"{path} is outside the project folder {root}")
     else:
         found = sorted({*root.glob("*.code-workspace"), *root.glob("*/*.code-workspace")})
         if len(found) > 1:
             names = ", ".join(path.relative_to(root).as_posix() for path in found)
             raise I.SetupError(f"the project has several workspace files, so name one with --workspace: {names}")
         path = found[0] if found else root / DEFAULT_WORKSPACE
+    if not V.is_within(root, path):   # also through a link
+        raise I.SetupError(f"{path} is outside the project folder {root}")
     if not path.is_file() and not may_create:
         raise I.SetupError(f"{path} does not exist; name the workspace file with --workspace, or make it with "
                            "set_workspace.py")

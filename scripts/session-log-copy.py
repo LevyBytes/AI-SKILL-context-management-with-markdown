@@ -604,14 +604,16 @@ def run_self_test(work: Path) -> int:
             target.unlink()   # and again, with a link waiting under the temporary name
             mine = temporary / "mine.txt"
             mine.write_bytes(b"mine")
-            with contextlib.suppress(OSError):   # a volume without hard links has no link to check
+            try:
                 os.link(mine, partial)
+            except OSError as error:
+                print(f"SKIPPED  format_interrupted, a link under the temporary name: {error}")
             assert call_log(halted) == 0, quiet
             assert target.read_bytes() == paginated and not partial.exists() and mine.read_bytes() == b"mine"
             try:
                 os.link(target, partial)  # stopped after naming the new copy, before removing its temporary name
-            except OSError:
-                pass   # a volume without hard links: only this leftover case is left out
+            except OSError as error:   # a file system without hard links: only this leftover case is left out
+                print(f"SKIPPED  format_interrupted, a new copy still under its temporary name: {error}")
             else:
                 assert call_log(halted) == 0, quiet
                 assert not partial.exists() and target.read_bytes() == paginated

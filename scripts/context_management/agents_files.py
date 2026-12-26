@@ -490,14 +490,18 @@ def run_call(root: Path, call) -> dict:
         source = (root / hits[0]["path"]).resolve()
         if not source.is_file():
             raise Refusal("missing_source", f"{hits[0]['path']} is no longer a file", "fix the route's path first")
-        others = [i for i in found[0].entries if i["kind"] == "block"]
         new = {"kind": "block", "name": name, "path": hits[0]["path"],
                "lines": block(name, hits[0]["path"], source, hits[0]["lines"][0], today, root)}
-        if others:
-            size = sum(len("\n".join(i["lines"])) for i in others) + len("\n".join(new["lines"]))
-            warnings.append(f"{', '.join(i['name'] for i in others)} {'is' if len(others) == 1 else 'are'} already "
-                            f"expanded; the expanded entries now hold {size:,} characters in each router, loaded at "
-                            "every session start. Expand one repository at a time where you can.")
+        held = {}   # what a router has expanded already, with the size it reaches now, and the routers it is so in
+        for router in found:
+            others = [i for i in router.entries if i["kind"] == "block"]
+            if others:
+                size = sum(len("\n".join(i["lines"])) for i in [*others, new])
+                held.setdefault((tuple(i["name"] for i in others), size), []).append(router.path.name)
+        for (names, size), where in held.items():
+            warnings.append(f"{', '.join(names)} {'is' if len(names) == 1 else 'are'} already expanded in {', '.join(where)}; "
+                            f"the expanded entries there now hold {size:,} characters, loaded at every session start. Expand "
+                            "one repository at a time where you can.")
         texts = {r.path: r.render(replace(r, name, new)) for r in found}
     else:   # collapse or refresh
         hits = find(found, name, ("block",))
@@ -706,6 +710,8 @@ def self_test(work: Path) -> int:
                                 "trigger": "Open when alpha."})
         expect("linked_router_stays_linked", added["ok"] and (linked / "CLAUDE.md").is_symlink()
                and (linked / "AGENTS.md").read_text(encoding="utf-8").count("- alpha rules") == 1, added)
+    else:
+        skipped.append({"case": "linked_router_stays_linked", "why": "no symbolic links here"})
     # Nothing but this project's routers is written: a target that is not a router is refused before any write.
     outside_file = work / "outside_router.md"
     outside_file.write_text("keep me", encoding="utf-8")
@@ -889,6 +895,17 @@ def self_test(work: Path) -> int:
     expect("entry_of_one_router", all(step.get("routers") == ["GEMINI.md"] for step in steps) and kept
            and [(e["name"], e["state"], e["routers"]) for e in listed["entries"]] == [("beta", "expanded", ["GEMINI.md"])]
            and listed["routers_agree"] is False and everywhere.get("error") == "unknown_name", [steps, listed, everywhere])
+    # An entry that one router alone has expanded is warned about for that router, whichever router comes first.
+    (own / "rules.md").write_text("# Own rules\n", encoding="utf-8", newline="\n")
+    answer(own, {"action": "add", "source": beta, "trigger": "Open when beta.", **only})
+    answer(own, {"action": "expand", **only})
+    answer(own, {"action": "add", "name": "gamma", "source": "rules.md", "trigger": "Open when gamma."})
+    warned = answer(own, {"action": "expand", "name": "gamma"}).get("warnings", [])
+    sized = sum(len("\n".join(i["lines"])) for i in routers(own, ["GEMINI.md"])[0].entries if i["kind"] == "block")
+    answer(own, {"action": "collapse", "name": "gamma"})
+    alone = answer(own, {"action": "expand", "name": "gamma", "routers": ["CLAUDE.md", "AGENTS.md"]})
+    expect("warning_for_each_router", len(warned) == 1 and "beta is already expanded in GEMINI.md;" in warned[0]
+           and f"now hold {sized:,} characters" in warned[0] and alone["ok"] and "warnings" not in alone, [warned, sized, alone])
     for bad in ([], ["OTHER.md"], "GEMINI.md"):
         wrong = answer(own, {"action": "status", "routers": bad})
         expect("bad_routers", wrong.get("error") == "bad_routers", wrong)

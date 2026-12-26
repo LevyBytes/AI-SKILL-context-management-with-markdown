@@ -147,20 +147,22 @@ Notes for agents driving this script
     for it elsewhere, such as by a search engine or in a session's earlier fetches, each an address or {"url": ...,
     "found_by": ...}; a found_by of Bing gives the label "Bing link". The links supplement the platforms and never
     replace them: they are tried, in their order and then the PDFs their refused pages declare, only after every
-    platform above finds no copy, and the same way. One prefetch covers every DOI; works are saved one at a time,
-    those already stored first. The run ends by listing, for each work left without a copy, its arXiv and ResearchGate
+    platform above finds no copy, and the same way. The works are saved at the same time, each waiting only for the services
+    it needs, and a platform is asked about several of their DOIs in one request. The run ends by listing, for each work
+    left without a copy, its arXiv and ResearchGate
     addresses to download from in a browser.
   - References: a study's REFERENCES.json, written once, lists its references: the list its publisher filed with
     Crossref, in order, each with its DOI and text, and OpenAlex's ID, title and year for each cited DOI OpenAlex has;
     without a Crossref list, the works OpenAlex records as cited; without those, the list items under the references
     heading of the study's own HTML. With none, or when a platform fails, "references_search" records the date and
     why, and a later save tries again.
-  - Saving many studies: a caller importing this script calls prefetch(dois) first, which asks CORE about 25 DOIs a
+  - Saving many studies: a caller importing this script calls prefetch(dois, store) first, which asks CORE about 25 DOIs a
     search, Semantic Scholar about 50 a request and OpenAIRE about 10 a request, one request at a time, and keeps the
-    answers, then saves the studies one at a time. --links does the same for its works, and asks arXiv for their
-    records in one API request per 50 arXiv IDs.
-  - --plan prints the folder and every file the run would write or copy, and writes nothing. It reads the work's
+    answers, then saves the studies. --links asks for as many of its works in one request, once one of them needs the
+    platform, and asks arXiv for their records in one API request per 50 arXiv IDs.
+  - --plan prints the folder and every file the run would write or copy, and writes none of them. It reads the work's
     records but fetches no copy of the study: it lists the addresses a run would try first, OpenAlex's, and arXiv's for the browser.
+    Its lookups are requests like any other, so a store that is there records their turns and a service's refusal.
   - --without-body prints, for each stored work whose summary holds front matter only, the summary's path in the store,
     a tab and the work's title, and sends no request. A search of the summaries finds such a work only by its title,
     keywords and other front matter.
@@ -181,13 +183,13 @@ Notes for agents driving this script
     pass it with --page.
   - "Socket blocked (WinError 10013 / EACCES)": the OS refused this interpreter's connection; a sandboxed shell or a
     per-executable firewall rule.
-  - HTTP 429: the platform is limiting this IP address; wait until the time the message names, when it names one,
-    before the next request.
+  - "limits its requests and asks for none before": the platform named a wait longer than an hour, the longest that a run waits;
+    run the same command again after the time the message gives.
   - "headless browser": arXiv's API is read only through headless Microsoft Edge, or Google Chrome where Edge is
     missing, driven by Playwright for Python in this interpreter; install Playwright there, with the owner's yes, or
     save the arXiv work from a browser and add it with --add-file.
-  - "refused an earlier request" or "until the owner allows it": a service answered HTTP 429, 403 or 503, so the script
-    sends it nothing more, at any of its hosts or through a redirect, and retries nothing. The store, which is made for this
+  - "refused an earlier request" or "until the owner allows it": a service answered HTTP 403, or 429 or 503 without naming a
+    wait or right after one, so the script sends it nothing more, at any of its hosts or through a redirect. The store, which is made for this
     when there is none yet, keeps the refusal in .study_services.json, so later runs and every queue on the store keep to
     it as well; --plan keeps it there too, and only prints it when there is no store. Tell the owner, wait hours, not
     minutes, before one new request, and never fetch the same works from another address of the service to get around the
@@ -197,18 +199,16 @@ Notes for agents driving this script
   - "key record could not be read": the record was stored by another user or on another computer, or was changed,
     or this system has neither DPAPI nor systemd-creds 256; the owner stores the key again with api_keys.py store
     --replace, or sets the platform's environment variable.
-  Etiquette: a save starts a random 25 to 50 seconds (WORK_PAUSE) after the previous save in the same store ended,
-  whether it comes from another invocation, the next work of --links or a script that imports this one: the time the
-  last save ended is kept in the store's .study_fetch_last_save file, and the script waits out the rest. The pause
-  varies the way a person's does while finding one study after another from a list, and keeps a run of saves well
-  under each service's limits, since one save can send a platform two or three requests. The pause also slows down
-  and speeds up with the answers, kept in the same file across runs: a save in which a service refuses a request
-  (HTTP 403, 429 or 503) doubles the whole pause, both ends, up to eight times, and remembers that pace; each save
-  without a refusal makes it 1.2 times shorter, but not shorter than 1.25 times the refused pace until a re-test 5
-  minutes after the refusal, 10 and then 20 after refusals at a re-test; and a Retry-After the service gave is the
-  least time before the next save. Once a service refuses a request with HTTP 403, 429 or 503, the script sends it
-  nothing more, in that run or a later one on the same store, until the owner allows it, and never retries. Whatever a
-  service allows, no request asks it for more than 50 items (BATCH_MAX), and requests go one at a time. arXiv's API terms (https://info.arxiv.org/help/api/tou.html) allow one API request every three seconds
+  Etiquette: every service has a pace of its own, and none slows down another: saves in one store run at the same time, from
+  separate commands, the works of --links and scripts that import this one, and a request waits only for the service it goes
+  to. Two pages or PDFs from one site are a random 25 to 50 seconds (SITE_PAUSE) apart, or the owner's interval for the
+  site, counted from the answer, the way a person opens one study after another there; a platform's API keeps the interval
+  below. When a service limits its requests (HTTP 429 or 503) and names the wait, in Retry-After or X-RateLimit-Retry-After,
+  nothing on the store asks it sooner, and then the same request is sent again; a search for a copy first tries its other
+  sources. When it names no wait, limits the first request after one too, or refuses with HTTP 403 or 503, the script sends it
+  nothing more, in that run or a later one on the same store, until the owner allows it. The store's .study_services.json
+  keeps all of this across runs. Whatever a service allows, no request asks it for more than 50 items (BATCH_MAX), and its
+  requests start one after another. arXiv's API terms (https://info.arxiv.org/help/api/tou.html) allow one API request every three seconds
   over a single connection, across all the machines one controls, and forbid getting around the limit. arXiv limited the
   script's own Python client after about five answers even within that limit, while a headless browser was answered, so
   the script sends every request to arXiv's API through one headless Edge page that loads only its main document, every
@@ -238,12 +238,15 @@ from __future__ import annotations
 import argparse
 import atexit
 import codecs
+import concurrent.futures
 import contextlib
+import datetime
 import email.utils
 import hashlib
 import html.parser
 import json
 import os
+import queue
 import random
 import re
 import shutil
@@ -316,24 +319,16 @@ DOC_TIMEOUT = 30  # seconds a candidate copy of the study gets, so a site that h
 STUDY_MIN_WORDS = 1500
 BROWSER_CHANNELS = ("msedge", "chrome")  # the installed browsers Playwright drives for arXiv, Edge first
 BROWSER_TIMEOUT = 90  # seconds an arXiv API request through the browser gets
-# Seconds between the end of one save and the start of the next in the same store, chosen at random each time like a
-# person finding studies one after another; on 2026-12-21 arXiv refused the fifth of a run of saves 18 to 25 s apart.
-WORK_PAUSE = (25.0, 50.0)
-# The pace between saves, on the model of a client that backs off on refusals: the pause is WORK_PAUSE times a factor
-# of at least 1. A save that meets a refusal (HTTP 403, 429 or 503) doubles the factor, up to PAUSE_FACTOR_MAX, and
-# remembers the refused factor as the wall; each clean save divides it by PAUSE_SPEED_UP, but not below the wall times
-# PAUSE_WALL_MARGIN until the wall's re-test time, PAUSE_RETEST_FIRST seconds after the refusal, doubling after each
-# refusal at a re-test, up to PAUSE_RETEST_MAX. A Retry-After is a minimum before the next save, up to PAUSE_WAIT_MAX.
-PAUSE_SLOW_DOWN, PAUSE_SPEED_UP, PAUSE_FACTOR_MAX, PAUSE_WALL_MARGIN = 2.0, 1.2, 8.0, 1.25
-PAUSE_RETEST_FIRST, PAUSE_RETEST_MAX, PAUSE_WAIT_MAX = 300.0, 1200.0, 3600.0
-PAUSE_FILE = ".study_fetch_last_save"  # in the store: when its last save ended and the pace now in force
-STORE_LOCK = ".study_fetch.lock"  # in the store: held by a save from its wait to its last file, one save at a time
+# Seconds between two downloads of a page or a PDF from the same site, chosen at random each time like a person who opens one
+# study after another there; on 2026-12-21 arXiv refused the fifth of a run of saves 18 to 25 s apart. Other sites wait for nothing.
+SITE_PAUSE = (25.0, 50.0)
+PAUSE_WAIT_MAX = 3600.0  # the longest wait for a service that limits its requests: a longer one ends the request at once, saying when
+STORE_LOCK = ".study_fetch.lock"  # in the store: held while a save reads which works there are and while it writes its files
 # In the store: each service's next free time, the owner's interval for it and its refusals, which every queue and every
 # run on the store shares, so that two of them never ask a service sooner than one would, or after it refused the other.
 SERVICES_FILE = ".study_services.json"
 ARXIV_LOCK = ".study_arxiv.lock"  # in the store: held by a request to arXiv's API from its turn to its answer
 STAGE = ".study-stage-"  # starts the name of a file or folder a save is still writing
-_refusals = [0, 0.0]  # refusals answered in this process, and the longest Retry-After among them, in seconds
 # Sites whose pages are never requested as a study's copy. ScienceDirect, where doi.org sends Elsevier's DOIs through
 # linkinghub.elsevier.com, sells access to most studies it holds and refuses scripted requests. ResearchGate holds many
 # authors' own free copies but shows scripts a security check, so its PDF is downloaded in a browser and added.
@@ -573,16 +568,20 @@ class StudyError(Exception):
 
 
 class Refused(StudyError):
-    """A server's refusal, HTTP 403, 429 or 503, with the seconds its Retry-After header gives, when it gives them.
+    """A server's refusal, HTTP 403, 429 or 503, with the seconds to wait that its headers name, when they name them.
     HTTP 429 and 503 ask for a later request; a site's HTTP 403 mostly stands."""
 
     def __init__(self, message: str, code: int, retry_after: Optional[float] = None, at: str = ""):
         super().__init__(message)
         self.code, self.retry_after, self.temporary = code, retry_after, code in (429, 503)
         self.at = at  # the address that answered, after any redirect
-        _refusals[0] += 1  # the pause between saves widens after a save that met one
-        _refusals[1] = max(_refusals[1], retry_after or 0.0)
 
+
+
+class Paused(StudyError):
+    """A service limits its requests for longer than the one who asks waits."""
+
+    temporary = True
 
 
 def json_text(value) -> str:
@@ -891,7 +890,8 @@ def title_name(title: str, site: Optional[set] = None) -> str:
 
 def store_names(root: Path) -> set:
     """Every work folder name in the store, in every tree."""
-    return {folder.name for tree in TREES.values() for folder in work_folders(root / tree)}
+    with store_held(root):
+        return {folder.name for tree in TREES.values() for folder in work_folders(root / tree)}
 
 
 def work_folder_name(title: str, site: Optional[set], taken: set, given: Optional[str] = None) -> tuple:
@@ -924,36 +924,48 @@ _last_arxiv = [0.0]  # when the last request to any arXiv address ended
 _stopped = {}  # each service that refused a request, and why no later request goes to it in this process
 _on_refusal = [None]  # called with (service, HTTP code) at a refusal, so a caller such as the queue can keep it
 _arxiv_cache = {}  # prefetched API answers by arXiv ID, for this process
-# The store whose SERVICES_FILE this process keeps to, whether its requests are paced by it, and a store that is not there yet
-# when this run begins.
+# The store whose SERVICES_FILE this process keeps to, whether this run may make a store, and a store that is not there yet when
+# this run begins.
 _store = [None, True, None]
 _unkept = []  # each (service, HTTP code) refused before that store was there to keep it
+_keepers, _keeper_lock = [0, None], threading.Lock()   # the calls that keep to one store at the same time, and its folder
 _store_lock = threading.Lock()
+_store_turn, _holding = threading.Lock(), threading.local()   # the thread of this process that holds a store, see store_held
 _last_core = [0.0, "api.core.ac.uk"]  # when an API was last asked, and its name in SERVICES_FILE
 _last_s2 = [0.0, "api.semanticscholar.org"]
 _last_crossref = [0.0, "api.crossref.org"]
 _last_openalex = [0.0, "api.openalex.org"]
 _last_openaire = [0.0, "api.openaire.eu"]
 _last_pubmed = [0.0, "eutils.ncbi.nlm.nih.gov"]
+_last_sites = {}  # by service, the same for each site that a page or a PDF came from
+_paused = {}  # each service that limits its requests: when the wait it named ends, in this process's seconds
+_turn_locks = {}  # by service: one thread of this process waits for its turn, the others behind it
+_waiting = threading.local()   # longest: how long this thread waits for a service that limits its requests, see longest_wait
 _keys = {"folder": None, "read": {}}
 _pace_lock, _arxiv_lock, _crossref_lock = threading.Lock(), threading.Lock(), threading.Lock()
-_core_cache, _s2_cache, _openaire_cache = {}, {}, {}  # prefetched answers by lowercase DOI, for this process
+_core_cache, _s2_cache, _openaire_cache = {}, {}, {}  # the platforms' answers by lowercase DOI, for this process
+_batch = []  # the lowercase DOIs of a links file whose works are still being saved
+_batch_locks = {}  # by platform: one work asks for several, the others wait for its answer
+_browser_jobs = [None]  # while works are saved at the same time: (requests to arXiv, the thread that sends them)
 
 
 def _blocked(err: OSError) -> bool:
     return getattr(err, "winerror", None) == 10013 or getattr(err, "errno", None) == 13
 
 
-def http_get(url: str, label: str, accept: Optional[str] = None, timeout: float = 60) -> Optional[bytes]:
-    """GET a URL and return its bytes, None on HTTP 404, or raise StudyError without echoing the URL."""
-    answer = _request(url, label, accept, timeout=timeout)
+def http_get(url: str, label: str, accept: Optional[str] = None, timeout: float = 60, turn: Optional[Callable] = None,
+             site: Optional[bool] = None) -> Optional[bytes]:
+    """GET a URL and return its bytes, None on HTTP 404, or raise StudyError without echoing the URL. turn and site are as for
+    _request."""
+    answer = _request(url, label, accept, timeout=timeout, turn=turn, site=site)
     return None if answer is None else answer[0]
 
 
-def fetch_page(url: str, timeout: float = 60) -> tuple:
-    """GET a web article and return (bytes, the address it was served from, the charset its headers declare)."""
+def fetch_page(url: str, timeout: float = 60, site: bool = True) -> tuple:
+    """GET a web article and return (bytes, the address it was served from, the charset its headers declare). site is false
+    when the caller took the site's turn and counts it."""
     label = urllib.parse.urlsplit(url).hostname or "the site"
-    answer = _request(url, label, PAGE_ACCEPT, PAGE_MAX, timeout=timeout)
+    answer = _request(url, label, PAGE_ACCEPT, PAGE_MAX, timeout=timeout, site=site)
     if answer is None:
         raise StudyError("{0} has no page at that address (HTTP 404).".format(label))
     if len(answer[0]) > PAGE_MAX:
@@ -1000,7 +1012,7 @@ def stop_service(url: str, code: int) -> None:
             "arXiv" if service == "arxiv.org" else service, code)
         if _on_refusal[0]:
             _on_refusal[0](service, code)
-        elif current_store() is not None:  # also in a plan, which writes nothing else: every project keeps to it
+        elif current_store() is not None:  # also in a plan: every project keeps to it
             keep_refusal(_store[0], service, "http-{0}".format(code), "a request of study_fetch.py")
         elif _store[2] is not None:
             _unkept.append((service, code))
@@ -1024,11 +1036,11 @@ def check_service(url: str, known: bool = False) -> None:
 @contextlib.contextmanager
 def locked(path: Path, busy: str, wait: Optional[float] = None):
     """Hold the operating system's lock on a file for a whole step. It ends with the process, so a stopped one never
-    leaves it held. Without wait, say busy once and wait for the holder to end; with it, raise busy after so many
-    seconds."""
+    leaves it held. Without wait, say busy once, after a second, and wait for the holder to end; with it, raise busy after so
+    many seconds."""
     if _is_link(path):
         raise StudyError("The lock file must not be a link: {0}".format(path))
-    handle, told = os.open(os.fspath(path), os.O_RDWR | os.O_CREAT, 0o666), False
+    handle, told, begun = os.open(os.fspath(path), os.O_RDWR | os.O_CREAT, 0o666), False, time.monotonic()
     deadline = None if wait is None else time.monotonic() + wait
     try:
         while True:
@@ -1043,7 +1055,7 @@ def locked(path: Path, busy: str, wait: Optional[float] = None):
             except OSError:
                 if deadline is not None and time.monotonic() > deadline:
                     raise StudyError(busy)
-                if deadline is None and not told:
+                if deadline is None and not told and time.monotonic() - begun >= 1:
                     print(busy, file=sys.stderr, flush=True)
                     told = True
                 time.sleep(0.05)
@@ -1087,10 +1099,11 @@ def services(root: Path):
 
 
 def service_entry(entries: dict, name: str) -> dict:
-    """A service's entry: the owner's interval or None, the time its next request may start, the longest wait that the
-    command that set this time allows, and its refusals."""
-    return entries.setdefault(name, {"interval": None, "last": None, "next_at": 0.0, "longest": 0.0, "refused": None,
-                                     "refusals": []})
+    """A service's entry: the owner's interval or None, when it was last asked or answered, as text and in seconds, the time its
+    next request may start, the longest wait that the command that set this time allows, the limit it named (see rate_limited) and
+    its refusals."""
+    return entries.setdefault(name, {"interval": None, "last": None, "asked": 0.0, "next_at": 0.0, "longest": 0.0,
+                                     "limited": None, "refused": None, "refusals": []})
 
 
 def read_services(root: Path) -> dict:
@@ -1116,7 +1129,7 @@ def keep_refusal(root: Path, name: str, sign: str, note: str, key: Optional[str]
         entry = service_entry(entries, name)
         if any(refusal_id(past) == key for past in entry["refusals"]):
             return
-        entry["refused"] = stop   # the latest one, which the owner is shown and allows
+        entry["refused"], entry["limited"] = stop, None   # the latest one, which the owner is shown and allows
         entry["refusals"].append(stop)
 
 
@@ -1136,48 +1149,119 @@ def stopped_why(name: str, stop: dict) -> str:
         name, stop["when"], stop["sign"], refusal_id(stop))
 
 
+def rate_limited(url: str, code: int, seconds: Optional[float], sent: float) -> bool:
+    """Whether the service behind url may be asked again by itself after an HTTP 429 or 503: when it named the seconds to wait. They
+    are kept, so that nothing on the store asks it sooner, while every other service goes on. A limit that names no wait, or
+    that the first request after such a wait meets, is a refusal like any other, which only the owner ends. sent is when the
+    request started, in time.monotonic's seconds: one that was on its way when the wait began says nothing new."""
+    if code not in (429, 503) or seconds is None:
+        return False
+    name, store, now = service_of(url), current_store(), time.time()
+    if store is None:
+        if sent >= _paused.get(name, float("inf")):
+            return False
+    else:
+        with services(store) as entries:
+            entry = service_entry(entries, name)
+            limit = entry.get("limited")
+            if limit and sent + now - time.monotonic() >= limit["until"]:
+                return False
+            entry["limited"] = {"when": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)), "code": code,
+                                "until": max(now + seconds, limit["until"] if limit else 0.0),
+                                "seconds": max(seconds, limit["seconds"] if limit else 0.0)}
+    _paused[name] = max(_paused.get(name, 0.0), time.monotonic() + seconds)
+    return True
+
+
+def limit_over(url: str, sent: float) -> None:
+    """The service behind url answered a request sent after the wait it had named, so its limit has ended."""
+    name = service_of(url)
+    if sent < _paused.get(name, float("inf")):
+        return
+    _paused.pop(name, None)
+    if current_store() is not None:
+        with services(_store[0]) as entries:
+            if service_entry(entries, name).get("limited") and entries[name]["limited"]["until"] <= time.time():
+                entries[name]["limited"] = None
+
+
+def longest_wait() -> float:
+    """The most seconds that this thread waits for a service that limits its requests: none while a search has other sources left."""
+    return getattr(_waiting, "longest", PAUSE_WAIT_MAX)
+
+
+def limit_left(name: str, left: Optional[float] = None) -> float:
+    """The seconds until a service that limits its requests may be asked again: left, or as far as this process knows. Raises Paused
+    when this thread does not wait that long."""
+    left = max(0.0, _paused.get(name, 0.0) - time.monotonic() if left is None else left)
+    if left > longest_wait():
+        raise Paused("{0} limits its requests and asks for none before {1}, so none was sent; run this again after that.".format(
+            name, time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() + left))))
+    return left
+
+
+def interval_of(root: Optional[Path], name: str) -> tuple:
+    """The shortest and longest seconds between two pages or files from a site: the owner's for it, or SITE_PAUSE."""
+    return tuple((root is not None and read_services(root).get(name) or {}).get("interval") or SITE_PAUSE)
+
+
 def take_turn(root: Path, name: str, shortest: float, longest: Optional[float] = None,
               told: Optional[Callable] = None) -> None:
     """Wait for the next free time of the service that name, a host or a service, belongs to and take it in the store's
-    record; the turn after it starts at random from shortest to longest seconds later. A turn is taken only as it starts: of
-    several commands that waited for one time, one goes and the others wait again. A service that refused a request, before
-    or during a wait, gives no turn: that raises as check_service does. told is given the seconds before each wait. A clock
-    set back never makes a wait longer than this command, or the one that set the time, allows."""
+    record; the turn after it starts at random from shortest to longest seconds later. The browser and an API can ask one service
+    at intervals of their own, so a turn also starts no sooner than shortest seconds after the service was last asked. A turn is
+    taken only as it starts: of several commands that waited for one time, one goes and the others wait again. A service that
+    refused a request, before or during a wait, gives no turn: that raises as check_service does. One that limits its requests gives
+    none before the time it named, and raises when that is further away than this thread waits. told is given the seconds
+    before each wait. A clock set back never makes a wait longer than this command, or the one that set the time, allows."""
     longest, address = shortest if longest is None else longest, "https://{0}/".format(name)
     name = service_of(address)
     while True:
-        with services(root) as entries:
-            stop = (entries.get(name) or {}).get("refused")
-            if stop:
-                _stopped[name] = stopped_why(name, stop)
-            check_service(address, known=True)
-            entry, now = service_entry(entries, name), time.time()
-            entry["next_at"] = min(entry["next_at"], now + max(longest, entry.get("longest") or 0.0))
-            wait = entry["next_at"] - now
-            if wait <= 0:
-                entry["last"] = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now))
-                entry["next_at"], entry["longest"] = now + random.uniform(shortest, longest), longest
-                return
-        if told:
-            told(wait)
-        time.sleep(wait)
+        with _turn_locks.setdefault(name, threading.RLock()):
+            with services(root) as entries:
+                stop = (entries.get(name) or {}).get("refused")
+                if stop:
+                    _stopped[name] = stopped_why(name, stop)
+                check_service(address, known=True)
+                entry, now = service_entry(entries, name), time.time()
+                entry["next_at"] = min(entry["next_at"], now + max(longest, entry.get("longest") or 0.0))
+                entry["asked"] = min(entry.get("asked") or 0.0, now)
+                wait, limit = max(entry["next_at"], entry["asked"] + shortest) - now, entry.get("limited")
+                if limit:
+                    limit["until"] = min(limit["until"], now + limit["seconds"])
+                    # Kept for this process also when another one met the limit: the answer after it says whether it has ended.
+                    _paused[name] = time.monotonic() + max(0.0, limit["until"] - now)
+                    wait = max(wait, limit_left(name, limit["until"] - now))
+                if wait <= 0:
+                    entry["last"], entry["asked"] = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)), now
+                    entry["next_at"], entry["longest"] = now + random.uniform(shortest, longest), longest
+                    return
+            if told:
+                told(wait)
+            if not limit:
+                time.sleep(wait)
+        if limit:
+            time.sleep(wait)   # without the lock, so that a search with other sources is told at once
 
 
-def turn_ended(root: Path, name: str, shortest: float, longest: Optional[float] = None) -> None:
-    """Count a service's interval from its answer, so that a slow one never shortens it."""
+def turn_ended(root: Path, name: str, shortest: float, longest: Optional[float] = None, ended: Optional[float] = None,
+               free: Optional[float] = None) -> None:
+    """Count a service's interval from its answer, so that a slow one never shortens it. ended is when the answer came and free
+    when the next request may start, for a caller that keeps both, so that telling it again after a stop changes nothing."""
+    ended = time.time() if ended is None else ended
+    free = ended + random.uniform(shortest, longest or shortest) if free is None else free
     with services(root) as entries:
         entry = service_entry(entries, service_of("https://{0}/".format(name)))
-        free = time.time() + random.uniform(shortest, longest or shortest)
+        entry["asked"] = max(entry.get("asked") or 0.0, ended)
         if free > entry["next_at"]:
             entry["next_at"], entry["longest"] = free, longest or shortest
 
 
-def use_store(root: Optional[Path], paced: bool = True, later: Optional[Path] = None) -> None:
-    """Keep this process's requests to a store's record of its services, or, with None, to this process alone. A plan
-    is not paced by it, but sends nothing to a service that refused and keeps a refusal it meets. later names a store that is
-    not there yet: current_store turns to it once it is, and main keeps the refusals of a run in it at the end, also when no
-    save has made it."""
-    _store[:] = [root, paced, later]
+def use_store(root: Optional[Path], make: bool = True, later: Optional[Path] = None) -> None:
+    """Keep this process's requests to a store's record of its services, or, with None, to this process alone. later names a
+    store that is not there yet: current_store turns to it once it is, and end_store keeps the refusals of a run in it, also
+    when no save has made it, unless make is false, as for a plan."""
+    _store[:] = [root, make, later]
 
 
 def current_store() -> Optional[Path]:
@@ -1195,34 +1279,114 @@ def current_store() -> Optional[Path]:
 def use_named_store(root: Path, plan: bool) -> None:
     """use_store for the store that --out-dir names."""
     there = root.is_dir() and not _is_link(root)
-    use_store(root if there else None, not plan, None if plan or there or _is_link(root) else root)
+    use_store(root if there else None, not plan, None if there or _is_link(root) else root)
+
+
+def end_store(before: tuple = (None, True, None)) -> None:
+    """End a run that use_named_store began: keep the refusals it met before its store was there, and go back to before."""
+    try:
+        while _unkept and _store[2] is not None and current_store() is None:
+            if not _store[1]:
+                raise StudyError("a plan makes no store")
+            keep_refusal(_store[2], _unkept[0][0], "http-{0}".format(_unkept[0][1]), "a request of study_fetch.py")
+            del _unkept[0]
+    except (StudyError, OSError) as err:
+        for service, code in _unkept:
+            print("error: {0} refused a request (HTTP {1}), and {2} could not keep that: {3}. Ask it nothing until the owner "
+                  "allows it.".format(service, code, _store[2], err), file=sys.stderr)
+    _unkept.clear()
+    _store[:] = before
+
+
+@contextlib.contextmanager
+def keeping_to(root: Path, plan: bool = False):
+    """Keep the requests of one call to a store's record of its services, for a program that imports this module. main and
+    study_queue.py name their store once for all their calls, which stays. Of several calls at the same time, from threads of
+    the program, the last one to end lets the store go; they must all name the same one."""
+    root = Path(root)
+    with _keeper_lock:
+        if not _keepers[0] and root in (_store[0], _store[2]):
+            _keepers[1] = None   # named for longer than this call
+        elif not _keepers[0]:
+            _keepers[1:] = [root, tuple(_store), list(_unkept)]
+            _unkept.clear()
+            use_named_store(root, plan)
+        elif root != _keepers[1]:
+            raise StudyError("This program is saving to {0}; save to {1} once that has ended.".format(_keepers[1], root))
+        counted = _keepers[1] is not None
+        _keepers[0] += counted
+        _store[1] = _store[1] or not plan
+    try:
+        yield
+    finally:
+        with _keeper_lock:
+            _keepers[0] -= counted
+            if counted and not _keepers[0]:
+                end_store(_keepers[2])
+                _unkept.extend(_keepers[3])   # refusals that wait for the store named before
 
 
 def _request(url: str, label: str, accept: Optional[str] = None, limit: Optional[int] = None,
-             extra: Optional[dict] = None, timeout: float = 60, data: Optional[bytes] = None) -> Optional[tuple]:
+             extra: Optional[dict] = None, timeout: float = 60, data: Optional[bytes] = None,
+             turn: Optional[Callable] = None, site: Optional[bool] = None) -> Optional[tuple]:
+    """Send one request and return (bytes, the address that answered, its charset), or None on HTTP 404. A service that limits its
+    requests and names the wait is asked again after it, once (see rate_limited): turn waits for a platform's next turn, after
+    the caller took the first. site is true for a page or a file, which takes its site's turn here, false for one whose caller
+    took that turn and counts it, and None for a platform's request."""
     url = ascii_address(url)
+    if site:
+        site_turn(url)
+    while True:
+        sites = None if site is None else {service_of(url)}   # those that a page's request asked, each redirect's too
+        try:
+            return _send(url, label, accept, limit, extra, timeout, data, sites)
+        except Limited as err:
+            if turn is None and site is None:
+                raise err.refusal
+        finally:
+            for name in sites if site else ():
+                site_ended(name)
+        turn() if turn is not None else site_turn(url)
+
+
+class Limited(Exception):
+    """A service limits its requests and named the wait, so the request can be sent again after it."""
+
+    def __init__(self, refusal: Refused):
+        super().__init__(str(refusal))
+        self.refusal = refusal
+
+
+def _send(url: str, label: str, accept: Optional[str], limit: Optional[int], extra: Optional[dict], timeout: float,
+          data: Optional[bytes], sites: Optional[set]) -> Optional[tuple]:
+    """One attempt of _request."""
     check_service(url)
     request = urllib.request.Request(url, data=data, headers=dict(
         HEADERS, **({"Accept": accept} if accept else {}), **({"Content-Type": "application/json"} if data else {})))
+    request.sites = sites
     for name, value in (extra or {}).items():
         request.add_unredirected_header(name, value)  # an Authorization header never follows a redirect elsewhere
+    sent = time.monotonic()
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             data = response.read() if limit is None else response.read(limit + 1)
+            limit_over(response.geturl(), sent)
             return data, response.geturl(), response.headers.get_content_charset()
     except urllib.error.HTTPError as err:
+        if err.code not in (403, 429, 503):
+            limit_over(err.geturl() or url, sent)
         if err.code == 404:
             return None
-        headers = err.headers or {}
+        headers, at = err.headers or {}, err.geturl() or url  # the address that answered, after any redirect
         if err.code in (403, 429, 503):
-            stop_service(err.geturl() or url, err.code)  # the address that answered, after any redirect
-        if err.code == 429:
-            until = headers.get("x-ratelimit-retry-after") or headers.get("Retry-After") or ""
-            raise Refused("{0} is limiting this IP address (HTTP 429){1}; wait before the next request.".format(
-                label, " until " + until.strip() if until.strip() else ""), 429, retry_seconds(headers), err.geturl() or url)
-        if err.code in (403, 503):
-            raise Refused("{0} request failed (HTTP {1}).".format(label, err.code), err.code, retry_seconds(headers),
-                          err.geturl() or url)
+            until = (headers.get("x-ratelimit-retry-after") or headers.get("Retry-After") or "").strip()
+            refusal = Refused("{0} is limiting this IP address (HTTP 429){1}; wait before the next request.".format(
+                label, " until " + until if until else "") if err.code == 429 else "{0} request failed (HTTP {1}).".format(
+                    label, err.code), err.code, retry_seconds(headers), at)
+            if rate_limited(at, err.code, refusal.retry_after, sent):
+                raise Limited(refusal)
+            stop_service(at, err.code)
+            raise refusal
         raise StudyError("{0} request failed (HTTP {1}).".format(label, err.code))
     except urllib.error.URLError as err:
         if isinstance(err.reason, OSError) and _blocked(err.reason):
@@ -1235,34 +1399,80 @@ def _request(url: str, label: str, accept: Optional[str] = None, limit: Optional
 
 
 def retry_seconds(headers) -> Optional[float]:
-    """The seconds a Retry-After header asks for, given as a number or an HTTP date, or None when it gives neither."""
-    value = (headers.get("Retry-After") or "").strip() if headers else ""
-    if re.fullmatch(r"\d+(?:\.\d+)?", value):
-        return float(value)
-    try:
-        return max(0.0, float(email.utils.parsedate_to_datetime(value).timestamp() - time.time()))
-    except (TypeError, ValueError, OverflowError):
-        return None
+    """The seconds that a Retry-After header, or the X-RateLimit-Retry-After that CORE sends, asks for, given as a number, an HTTP
+    date or an ISO time, or None when neither names them."""
+    for name in ("Retry-After", "X-RateLimit-Retry-After"):
+        value = (headers.get(name) or "").strip() if headers else ""
+        if re.fullmatch(r"\d+(?:\.\d+)?", value):
+            return float(value)
+        for read in (email.utils.parsedate_to_datetime, _iso_time):
+            try:
+                return max(0.0, float(read(value).timestamp() - time.time()))
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return None
 
 
-def _reserve(last: list, interval: float, sleep: Optional[Callable], clock: Optional[Callable]) -> None:
-    """Wait for this caller's turn: turns start at least interval seconds apart, however many threads ask, and however
-    many commands on the store that use_store names. A service that refused a request is not waited for."""
-    if len(last) > 1:
+def _iso_time(value: str) -> datetime.datetime:
+    """An ISO time that names its zone, as Python 3.9 reads it too: Z and +0000 as +00:00."""
+    read = datetime.datetime.fromisoformat(re.sub(r"([+-]\d\d)(\d\d)$", r"\1:\2", re.sub(r"[Zz]$", "+00:00", value)))
+    if read.tzinfo is None:
+        raise ValueError("a time without its zone")
+    return read
+
+
+def _reserve(last: list, interval: float, sleep: Optional[Callable], clock: Optional[Callable],
+             longest: Optional[float] = None) -> None:
+    """Wait for this caller's turn: turns start at least interval seconds apart, or a random time from interval to longest, however
+    many threads ask, and however many commands on the store that use_store names. A service that refused a request is not
+    waited for, and one that limits its requests is not asked before the time it named."""
+    name = service_of("https://{0}/".format(last[1])) if len(last) > 1 else ""
+    if name:
         check_service("https://{0}/".format(last[1]))
-    if len(last) > 1 and sleep is None and clock is None and _store[1] and current_store() is not None:
+    apart = random.uniform(interval, longest) if longest else interval
+    if name and sleep is None and clock is None and current_store() is not None:
         if last[0]:  # a request of this process from before the store was there
-            time.sleep(max(0.0, last[0] + interval - time.monotonic()))
-        take_turn(_store[0], last[1], interval, told=lambda wait: wait <= interval or print(
+            time.sleep(max(limit_left(name), last[0] + apart - time.monotonic()))
+        take_turn(_store[0], last[1], interval, longest, told=lambda wait: wait <= interval and not longest or print(
             "waiting {0:.0f} s before the next request to {1}".format(wait, last[1]), file=sys.stderr, flush=True))
         return
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     with _pace_lock:
         now = clock()
-        start = max(now, last[0] + interval) if last[0] else now
+        start = max(now + limit_left(name), last[0] + apart if last[0] else now)
         last[0] = start
     if start > now:
         sleep(start - now)
+
+
+def last_of(name: str) -> list:
+    """When this process last asked a service, whose platform's API and pages share one record."""
+    if not _last_sites:
+        _last_sites.update({service_of("https://{0}/".format(last[1])): last for last in (
+            _last_core, _last_s2, _last_crossref, _last_openalex, _last_openaire, _last_pubmed)})
+    return _last_sites.setdefault(name, [0.0, name])
+
+
+def site_turn(url: str) -> None:
+    """Wait until the site that url belongs to may send the next page or file: interval_of's seconds after the last one, whatever
+    other sites do meanwhile. doi.org holds no page and only sends a request on, to a site that has its own turn (see
+    UnrequestedRedirects), so its requests are spaced as Crossref's are."""
+    name = service_of(url)
+    if name == "doi.org":
+        _reserve(last_of(name), CROSSREF_INTERVAL, None, None)
+    else:
+        shortest, longest = interval_of(current_store(), name)
+        _reserve(last_of(name), shortest, None, None, longest)
+
+
+def site_ended(name: str) -> None:
+    """Count a site's seconds from its answer, so that a slow one never shortens them."""
+    if name == "doi.org":
+        return
+    if current_store() is None:
+        last_of(name)[0] = time.monotonic()
+    else:
+        turn_ended(_store[0], name, *interval_of(_store[0], name))
 
 
 def is_arxiv_address(url: str) -> bool:
@@ -1292,7 +1502,11 @@ def close_browser() -> None:
 def _browser_page():
     """The headless browser page that sends arXiv requests, started once per process: Microsoft Edge, or Google Chrome
     where Edge is missing, driven by Playwright for Python. The page lets only its own main-frame navigation through;
-    every image, style, script and frame request is aborted before it is sent."""
+    every image, style, script and frame request is aborted before it is sent. Playwright's driver answers only the thread that
+    started it."""
+    if _browser.get("thread", threading.get_ident()) != threading.get_ident():
+        raise StudyError("arXiv's requests must all come from one thread of a program: another one started the headless browser "
+                         "that sends them, and it answers only that thread.")
     if "page" in _browser:
         return _browser["page"]
     try:
@@ -1302,7 +1516,7 @@ def _browser_page():
                          "in {0}; install it there, with the owner's yes, or save the arXiv work from a browser and "
                          "add it with --add-file.".format(sys.executable))
     driver = sync_playwright().start()
-    _browser["driver"] = driver
+    _browser["driver"], _browser["thread"] = driver, threading.get_ident()
     atexit.register(close_browser)
     failures = []
     for channel in BROWSER_CHANNELS:
@@ -1355,34 +1569,49 @@ def browser_get(url: str, label: str = "arXiv", accept: Optional[str] = None, **
             label, str(err).strip().splitlines()[0] if str(err).strip() else type(err).__name__))
 
 
+def in_browser_thread(ask: Callable):
+    """What ask returns or raises, run in the one thread that may use the headless browser: while works are saved at the same
+    time, the one that started them (see _save_linked), else this one."""
+    if _browser_jobs[0] is None or _browser_jobs[0][1] == threading.get_ident():
+        return ask()
+    answer = concurrent.futures.Future()
+    _browser_jobs[0][0].put((ask, answer))
+    return answer.result()
+
+
 def arxiv_get(url: str, sleep: Optional[Callable] = None, clock: Optional[Callable] = None):
-    """Send one request to arXiv's API and return browser_get's bytes. Requests go one at a time from any thread, and from
-    any command on the store, ARXIV_INTERVAL seconds after the previous one ends, as arXiv's API terms ask. A refusal, HTTP
-    403, 429 or 503, is never retried: no later arXiv request is sent in this process, and each raises the reason
-    instead."""
-    store = current_store() if _store[1] and sleep is None and clock is None else None
+    """Send one request to arXiv's API and return browser_get's bytes. Requests go one at a time, all from the thread that sent
+    the first one, ARXIV_INTERVAL seconds after the previous one ends, also when another command on the store sent it, as
+    arXiv's API terms ask. A limit that names its wait is waited out, once (see rate_limited). After any other refusal, HTTP
+    403, 429 or 503, no later arXiv request is sent in this process, and each raises the reason instead."""
+    store = current_store() if sleep is None and clock is None else None
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     one = contextlib.nullcontext() if store is None else locked(
         opened_store(store) / ARXIV_LOCK, "another command is asking arXiv; waiting for its answer")
     with _arxiv_lock, one:
-        check_service(url)
-        if store is not None:
-            take_turn(store, "export.arxiv.org", ARXIV_INTERVAL)
-        now = clock()
-        start = _last_arxiv[0] + ARXIV_INTERVAL if _last_arxiv[0] else now
-        if start > now:
-            sleep(start - now)
-        check_service(url)  # another command may have met a refusal during the wait
-        try:
-            return browser_get(url, "arXiv")
-        except Refused as err:
-            stop_service(url, err.code)
-            err.temporary = True  # arXiv's HTTP 403 is a pace refusal too, which ends after hours
-            raise
-        finally:
-            _last_arxiv[0] = clock()
+        while True:
+            check_service(url)
             if store is not None:
-                turn_ended(store, "export.arxiv.org", ARXIV_INTERVAL)
+                take_turn(store, "export.arxiv.org", ARXIV_INTERVAL)
+            now = clock()
+            start = max(_last_arxiv[0] + ARXIV_INTERVAL if _last_arxiv[0] else now, now + limit_left("arxiv.org"))
+            if start > now:
+                sleep(start - now)
+            check_service(url)  # another command may have met a refusal during the wait
+            sent = clock()
+            try:
+                answer = browser_get(url, "arXiv")
+                limit_over(url, sent)
+                return answer
+            except Refused as err:
+                if not rate_limited(url, err.code, err.retry_after, sent):
+                    stop_service(url, err.code)
+                    err.temporary = True  # arXiv's HTTP 403 is a pace refusal too, which ends after hours
+                    raise
+            finally:
+                _last_arxiv[0] = clock()
+                if store is not None:
+                    turn_ended(store, "export.arxiv.org", ARXIV_INTERVAL)
 
 
 def use_keys(folder: Optional[Path]) -> None:
@@ -1421,15 +1650,17 @@ def openalex_get(key: str) -> Optional[bytes]:
     api_key = platform_key("openalex", "OPENALEX_API_KEY")
     if api_key:
         url += "?api_key=" + urllib.parse.quote(api_key, safe="")
-    _reserve(_last_openalex, OPENALEX_INTERVAL, None, None)
-    return http_get(url, "OpenAlex")
+    turn = lambda: _reserve(_last_openalex, OPENALEX_INTERVAL, None, None)
+    turn()
+    return http_get(url, "OpenAlex", turn=turn)
 
 
 def pubmed_journal(pmid: str, sleep: Optional[Callable] = None, clock: Optional[Callable] = None) -> str:
     """PubMed's abbreviation of the journal that published pmid, its esummary "source" (such as "AMIA Annu Symp
     Proc"), or "" when PubMed has none; requests start PUBMED_INTERVAL seconds apart and carry no contact details."""
-    _reserve(_last_pubmed, PUBMED_INTERVAL, sleep, clock)
-    raw = http_get(PUBMED_SUMMARY.format(pmid=urllib.parse.quote(str(pmid), safe="")), "PubMed")
+    turn = lambda: _reserve(_last_pubmed, PUBMED_INTERVAL, sleep, clock)
+    turn()
+    raw = http_get(PUBMED_SUMMARY.format(pmid=urllib.parse.quote(str(pmid), safe="")), "PubMed", turn=turn)
     try:
         found = ((json.loads(raw.decode("utf-8")).get("result") or {}).get(str(pmid)) or {}) if raw else {}
     except ValueError:
@@ -1443,8 +1674,9 @@ def core_get(url: str, sleep: Optional[Callable] = None, clock: Optional[Callabl
     may overlap; its key, from the core record or CORE_API_KEY, is a bearer token no redirect carries, never printed."""
     api_key = platform_key("core", "CORE_API_KEY")
     headers = {"Authorization": "Bearer " + api_key} if api_key else None
-    _reserve(_last_core, CORE_INTERVAL, sleep, clock)
-    answer = _request(url, "CORE", accept, None, headers, CORE_TIMEOUT)
+    turn = lambda: _reserve(_last_core, CORE_INTERVAL, sleep, clock)
+    turn()
+    answer = _request(url, "CORE", accept, None, headers, CORE_TIMEOUT, turn=turn)
     return None if answer is None else answer[0]
 
 
@@ -1454,16 +1686,18 @@ def s2_get(url: str, data: Optional[bytes] = None, sleep: Optional[Callable] = N
     semanticscholar record or S2_API_KEY, goes in the x-api-key header and is never printed."""
     api_key = platform_key("semanticscholar", "S2_API_KEY")
     headers = {"x-api-key": api_key} if api_key else None
-    _reserve(_last_s2, S2_INTERVAL, sleep, clock)
-    answer = _request(url, "Semantic Scholar", JSON_ACCEPT, None, headers, 60, data)
+    turn = lambda: _reserve(_last_s2, S2_INTERVAL, sleep, clock)
+    turn()
+    answer = _request(url, "Semantic Scholar", JSON_ACCEPT, None, headers, 60, data, turn=turn)
     return None if answer is None else answer[0]
 
 
 def openaire_get(url: str, sleep: Optional[Callable] = None, clock: Optional[Callable] = None) -> Optional[bytes]:
     """GET OpenAIRE's Graph API, a search engine over the repositories and publishers OpenAIRE harvests, its requests
     starting OPENAIRE_INTERVAL seconds apart from any thread."""
-    _reserve(_last_openaire, OPENAIRE_INTERVAL, sleep, clock)
-    return http_get(url, "OpenAIRE", JSON_ACCEPT)
+    turn = lambda: _reserve(_last_openaire, OPENAIRE_INTERVAL, sleep, clock)
+    turn()
+    return http_get(url, "OpenAIRE", JSON_ACCEPT, turn=turn)
 
 
 def parse_arxiv_entry(xml: bytes, arxiv_id: str) -> dict:
@@ -1673,6 +1907,13 @@ def unrequested(url: str) -> str:
     return ""
 
 
+def is_arxiv_help(url: str) -> bool:
+    """A page about arXiv itself, which is read as any web page is: its help, now on info.arxiv.org."""
+    parts = urllib.parse.urlsplit(url or "")
+    host = (parts.hostname or "").lower().rstrip(".")
+    return host == "info.arxiv.org" or host in ("arxiv.org", "www.arxiv.org") and re.match(r"/help(?:/|$)", parts.path) is not None
+
+
 class UnrequestedRedirect(StudyError):
     """A redirect to a page the script never requests, with that page's address and why it is not requested."""
 
@@ -1717,14 +1958,27 @@ def tried_entry(label: str, url: str, why: str) -> dict:
 
 class UnrequestedRedirects(urllib.request.HTTPRedirectHandler):
     """Follow a redirect only to an address the script requests: one to ScienceDirect, ResearchGate or arXiv, or to a
-    service that refused an earlier request, is not followed, and the request ends with why."""
+    service that refused an earlier request, is not followed, and the request ends with why. One to another service first waits
+    for that service's turn, a page's as site_turn has it and a DOI's record as Crossref's requests do."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        why = unrequested(newurl)
+        why = "" if is_arxiv_help(newurl) else unrequested(newurl)
         if why:
             raise UnrequestedRedirect(req.full_url, newurl, why)
         check_service(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        name, sites = service_of(newurl), getattr(req, "sites", None)
+        moved = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if moved is not None:
+            moved.sites = sites
+        if name != service_of(req.full_url) and (sites is None or name not in sites):
+            if fp is not None:
+                fp.close()   # the wait can take long
+            if sites is None:
+                _reserve(last_of(name), CROSSREF_INTERVAL, None, None)
+            else:
+                site_turn(newurl)
+                sites.add(name)
+        return moved
 
 
 def document_sources(ids: dict, arxiv_meta: dict, openalex: dict) -> tuple:
@@ -1759,11 +2013,15 @@ def _s2_pdf(paper) -> str:
     return url if isinstance(url, str) and url.startswith(("http://", "https://")) else ""
 
 
-def prefetch(dois) -> dict:
+def prefetch(dois, store: Optional[Path] = None) -> dict:
     """Ask CORE about several DOIs at once, CORE_BATCH to a search, Semantic Scholar's batch endpoint S2_BATCH_SIZE to
     a request and OpenAIRE OPENAIRE_BATCH to a request, one request at a time, keeping the answers for this process
-    so that saving many studies waits on a few searches instead of one per study. A DOI a full page of CORE or
-    OpenAIRE results may have cut off is left to its own search. Returns counts of the searches made and failed."""
+    so that saving many studies waits on a few searches instead of one per study. store is the one the studies are saved to,
+    whose record of its services the requests keep to. --links asks as its works need it instead (see batched). Returns counts of
+    the searches made and failed."""
+    if store is not None:
+        with keeping_to(store):
+            return prefetch(dois)
     wanted = sorted({d.lower() for d in dois if d and DOI_QUERY_RE.match(d)})
     report = {"dois": len(wanted), "core_searches": 0, "core_failed": 0, "s2_requests": 0, "s2_failed": 0,
               "openaire_requests": 0, "openaire_failed": 0}
@@ -1774,41 +2032,69 @@ def prefetch(dois) -> dict:
         except StudyError:
             report["openaire_failed"] += 1
 
-    def core_chunk(chunk: list) -> dict:
-        results = _core_search(" OR ".join('doi:"{0}"'.format(d) for d in chunk), CORE_BATCH_SEARCH)
-        found = {d: [] for d in chunk}
-        for result in results:
-            doi = (result.get("doi") or "").lower()
-            if doi in found:
-                found[doi].append(result)
-        return found if len(results) < CORE_PAGE else {d: rows for d, rows in found.items() if rows}
-
     for i in range(0, len(wanted), CORE_BATCH):
         try:
-            _core_cache.update(core_chunk(wanted[i:i + CORE_BATCH]))
+            _core_cache.update(core_results(wanted[i:i + CORE_BATCH]))
             report["core_searches"] += 1
         except StudyError:
             report["core_failed"] += 1
     for i in range(0, len(wanted), S2_BATCH_SIZE):
-        part = wanted[i:i + S2_BATCH_SIZE]
         try:
-            raw = s2_get(S2_BATCH, json.dumps({"ids": ["DOI:" + d for d in part]}).encode("utf-8"))
-            papers = json.loads(raw.decode("utf-8")) if raw else []
-            if isinstance(papers, list) and len(papers) == len(part):
-                _s2_cache.update({d: _s2_pdf(paper) for d, paper in zip(part, papers)})
-                report["s2_requests"] += 1
-            else:
-                report["s2_failed"] += 1
-        except (StudyError, ValueError):
-            report["s2_failed"] += 1
+            answers = s2_papers(wanted[i:i + S2_BATCH_SIZE])
+        except StudyError:
+            answers = {}
+        _s2_cache.update(answers)
+        report["s2_requests" if answers else "s2_failed"] += 1
     return report
 
 
-def prefetch_arxiv(arxiv_ids) -> dict:
+def core_results(dois: list) -> dict:
+    """Ask CORE about DOIs in one search; return {lowercase DOI: [its records]}. When a full page of results may have cut some
+    off, only the DOIs found are returned, so the rest are asked again alone."""
+    results = _core_search(" OR ".join('doi:"{0}"'.format(d) for d in dois), CORE_BATCH_SEARCH)
+    found = {d: [] for d in dois}
+    for result in results:
+        doi = (result.get("doi") or "").lower()
+        if doi in found:
+            found[doi].append(result)
+    return found if len(results) < CORE_PAGE else {d: rows for d, rows in found.items() if rows}
+
+
+def s2_papers(dois: list) -> dict:
+    """Ask Semantic Scholar about DOIs in one request; return {lowercase DOI: its open access PDF or ""}, or {} when the answer
+    does not fit the question."""
+    raw = s2_get(S2_BATCH, json.dumps({"ids": ["DOI:" + d for d in dois]}).encode("utf-8"))
+    try:
+        papers = json.loads(raw.decode("utf-8")) if raw else []
+    except ValueError:
+        papers = []
+    return {d: _s2_pdf(paper) for d, paper in zip(dois, papers)} if isinstance(papers, list) and len(papers) == len(dois) else {}
+
+
+def batched(last: list, cache: dict, doi: str, size: int, ask: Callable, ask_one: Callable):
+    """A platform's answer about a DOI: from cache, or asked together with up to size - 1 DOIs of the links file whose works have
+    not ended and that have no answer yet, so that one request serves them all, or alone. Works that need the same platform
+    meanwhile wait for this answer; those that do not need it wait for nothing. last is the platform's, as _reserve takes it."""
+    key = doi.lower()
+    if key not in cache:
+        limit_left(service_of("https://{0}/".format(last[1])))   # before the lock, which a work that waits for the platform can hold
+    with _batch_locks.setdefault(id(cache), threading.Lock()):
+        others = [d for d in list(_batch) if d != key and d not in cache][:size - 1] if key not in cache else []
+        if others and DOI_QUERY_RE.match(key):
+            cache.update(ask([key] + others))
+        if key not in cache:
+            cache[key] = ask_one(key)
+        return cache[key]
+
+
+def prefetch_arxiv(arxiv_ids, store: Optional[Path] = None) -> dict:
     """Ask arXiv's API for many records at once, ARXIV_BATCH IDs to a request through id_list, and keep each answer
     for this process, so that saving many arXiv works sends a few API requests instead of one per work. An ID the
     answer lacks is left to its own request. A refusal ends the prefetch, and the works then name it without a
-    request. Returns counts of the requests made and failed."""
+    request. store is as for prefetch. Returns counts of the requests made and failed."""
+    if store is not None:
+        with keeping_to(store):
+            return prefetch_arxiv(arxiv_ids)
     wanted = sorted({i for i in arxiv_ids if i})
     report = {"arxiv_ids": len(wanted), "arxiv_requests": 0, "arxiv_failed": 0}
     for i in range(0, len(wanted), ARXIV_BATCH):
@@ -1835,15 +2121,14 @@ def prefetch_arxiv(arxiv_ids) -> dict:
 
 def s2_sources(doi: str) -> list:
     """PDF candidates from Semantic Scholar's open access PDF for a DOI, from prefetch or one lookup."""
-    key = doi.lower()
-    if key not in _s2_cache:
+    def one(_: str) -> str:
         raw = s2_get(S2_PAPER.format(doi=urllib.parse.quote(doi, safe="/")))
         try:
-            paper = json.loads(raw.decode("utf-8")) if raw else {}
+            return _s2_pdf(json.loads(raw.decode("utf-8")) if raw else {})
         except ValueError:
-            paper = {}
-        _s2_cache[key] = _s2_pdf(paper)
-    return [("Semantic Scholar", _s2_cache[key])] if _s2_cache[key] else []
+            return ""
+    found = batched(_last_s2, _s2_cache, doi, S2_BATCH_SIZE, s2_papers, one)
+    return [("Semantic Scholar", found)] if found else []
 
 
 def _product_dois(product: dict) -> set:
@@ -1877,11 +2162,10 @@ def openaire_products(dois: list) -> dict:
 def openaire_sources(doi: str) -> tuple:
     """Return (HTML candidates, PDF candidates) from OpenAIRE's copies of a DOI: repository records, PubMed and
     publisher pages, from prefetch or one request."""
-    key = doi.lower()
-    if key not in _openaire_cache:
-        _openaire_cache.update(openaire_products([doi]))
+    found = batched(_last_openaire, _openaire_cache, doi, OPENAIRE_BATCH, openaire_products,
+                    lambda key: openaire_products([doi]).get(key))
     html_urls, pdf_urls = [], []
-    for product in _openaire_cache.get(key) or []:
+    for product in found or []:
         for instance in product.get("instances") or []:
             if not isinstance(instance, dict):
                 continue
@@ -1895,9 +2179,7 @@ def openaire_sources(doi: str) -> tuple:
 def core_sources(doi: str) -> tuple:
     """Return (HTML candidates, PDF candidates) from CORE's records of a DOI: full-text links and repository files,
     from prefetch or one search."""
-    results = _core_cache.get(doi.lower())
-    if results is None:
-        results = _core_search('doi:"{0}"'.format(doi))
+    results = batched(_last_core, _core_cache, doi, CORE_BATCH, core_results, lambda _: _core_search('doi:"{0}"'.format(doi)))
     results = [r for r in results if isinstance(r, dict) and (r.get("doi") or "").lower() == doi.lower()]
     html_urls, pdf_urls = [], []
     for result in results:
@@ -1943,9 +2225,11 @@ def fetch_document(label: str, url: str, want: str, declared: Optional[list] = N
             data, served, charset = fetch_page(url, timeout=DOC_TIMEOUT)
         else:
             data, charset = http_get(url, urllib.parse.urlsplit(url).hostname or "the site", PDF_ACCEPT,
-                                     timeout=DOC_TIMEOUT), None
+                                     timeout=DOC_TIMEOUT, site=True), None
     except UnrequestedRedirect as err:
         return None, Redirected(err.why, err.target)
+    except Paused:
+        raise   # find_document tries it again
     except StudyError as err:
         return None, Unanswered(err) if err.temporary else str(err)
     if data is None:
@@ -1980,8 +2264,8 @@ def find_document(ids: dict, arxiv_meta: dict, openalex: dict, links: tuple = ()
     or in a session's fetches, in their order, followed by the PDFs their refused pages declare. A paywalled
     publisher's page, a ResearchGate page or an arXiv full text is never requested and is listed once with why. A copy
     check_identity does not match with record is listed with why and never returned; the returned copy's verdict goes
-    into checks under "found". Return ((extension, bytes, source URL) or None, [tried candidates with what each turned
-    out to be])."""
+    into checks under "found". A service that limits its requests is left for the end, and its wait is waited out only when no
+    other source has a copy. Return ((extension, bytes, source URL) or None, [tried candidates with what each turned out to be])."""
     tried, noted = [], set()
 
     def accepted(label: str, url: str, found: tuple) -> bool:
@@ -2004,66 +2288,77 @@ def find_document(ids: dict, arxiv_meta: dict, openalex: dict, links: tuple = ()
         return bool(why)
     html_urls, pdf_urls = document_sources(ids, arxiv_meta, openalex)
     stages = [(html_urls, "html"), (pdf_urls, "pdf"), ("Semantic Scholar", "pdf"), ("OpenAIRE", "html"),
-              ("OpenAIRE", "pdf"), (None, "html"), (None, "pdf")]
-    core, openaire, declared, attempted = None, None, [], set()
-    for urls, want in stages:
-        if urls == "Semantic Scholar":
-            urls = []
-            if ids.get("doi"):
-                try:
-                    urls = s2_sources(ids["doi"])
-                except StudyError as err:
-                    tried.append({"source": "Semantic Scholar", "url": "", "result": Unanswered(err)})
-        elif urls == "OpenAIRE":
-            if openaire is None:
-                openaire = ([], [])
-                if ids.get("doi"):
-                    try:
-                        openaire = openaire_sources(ids["doi"])
-                    except StudyError as err:
-                        tried.append({"source": "OpenAIRE", "url": "", "result": Unanswered(err)})
-            urls = openaire[0] if want == "html" else openaire[1]
-        elif urls is None:
-            if not ids.get("doi"):
-                continue
-            if core is None:
-                try:
-                    core = core_sources(ids["doi"])
-                    if not core[0] and not core[1]:
-                        tried.append({"source": "CORE", "url": "", "result": "no record of the DOI with a copy"})
-                except StudyError as err:
-                    tried.append({"source": "CORE", "url": "", "result": Unanswered(err)})
-                    core = ([], [])
-            urls = core[0] if want == "html" else core[1]
-        if want == "pdf":  # the PDFs refused landing pages declared follow the source's own PDFs
-            urls, declared = list(urls) + declared, []
-        for label, url in urls:
-            if (want, url) in attempted:
-                continue
-            attempted.add((want, url))
-            if skipped(label, url):
-                continue
-            found, why = fetch_document(label, url, want, declared if want == "html" else None)
-            if found and accepted(label, url, found):
-                return (found[0], found[1], url), tried
-            if not found:
-                tried.append(tried_entry(label, url, why))
-    # The given links supplement the platforms: tried last, each a page or a PDF by its address.
-    declared = []
-    for stage in (list(links), declared):
-        for label, url in list(stage):
-            want = "pdf" if stage is declared or urllib.parse.urlsplit(url).path.lower().endswith(".pdf") else "html"
-            if (want, url) in attempted:
-                continue
-            attempted.add((want, url))
-            if skipped(label, url):
-                continue
-            found, why = fetch_document(label, url, want, declared if stage is not declared else None)
-            if found and accepted(label, url, found):
-                return (found[0], found[1], url), tried
-            if not found:
-                tried.append(tried_entry(label, url, why))
-    return None, tried
+              ("OpenAIRE", "pdf"), ("CORE", "html"), ("CORE", "pdf")]
+    platforms = {"Semantic Scholar": lambda doi: ([], s2_sources(doi)), "OpenAIRE": openaire_sources, "CORE": core_sources}
+    listed, attempted, later = {}, set(), []
+
+    def put_off(stage: tuple) -> bool:
+        """Leave a stage whose service limits its requests for the end, unless this is the end."""
+        if longest_wait():
+            return False
+        later.append(stage)
+        return True
+
+    def addresses(source, want: str) -> list:
+        """One stage's addresses, for a platform those that it lists for the DOI."""
+        if not isinstance(source, str):
+            return source
+        if source not in listed and ids.get("doi"):
+            try:
+                listed[source] = platforms[source](ids["doi"])
+                if source == "CORE" and not any(listed[source]):
+                    tried.append({"source": "CORE", "url": "", "result": "no record of the DOI with a copy"})
+            except StudyError as err:
+                if isinstance(err, Paused) and put_off((source, want)):
+                    return []
+                tried.append({"source": source, "url": "", "result": Unanswered(err)})
+                listed[source] = ([], [])
+        return listed.get(source, ([], []))[want == "pdf"]
+
+    def fetched(label: str, url: str, want: str, declared: Optional[list]) -> Optional[tuple]:
+        if (want, url) in attempted:
+            return None
+        attempted.add((want, url))
+        if skipped(label, url):
+            return None
+        try:
+            found, why = fetch_document(label, url, want, declared)
+        except Paused as err:
+            if put_off(([(label, url)], want)):
+                attempted.discard((want, url))
+                return None
+            found, why = None, Unanswered(err)
+        if found and accepted(label, url, found):
+            return found[0], found[1], url
+        if not found:
+            tried.append(tried_entry(label, url, why))
+        return None
+
+    def search(stages: list, links: tuple) -> Optional[tuple]:
+        declared = []
+        for source, want in stages:
+            urls = addresses(source, want)
+            if want == "pdf":  # the PDFs refused landing pages declared follow the source's own PDFs
+                urls, declared = list(urls) + declared, []
+            for label, url in urls:
+                found = fetched(label, url, want, declared if want == "html" else None)
+                if found:
+                    return found
+        # The given links supplement the platforms: tried last, each a page or a PDF by its address.
+        declared = []
+        for stage in (list(links), declared):
+            for label, url in list(stage):
+                want = "pdf" if stage is declared or urllib.parse.urlsplit(url).path.lower().endswith(".pdf") else "html"
+                found = fetched(label, url, want, declared if stage is not declared else None)
+                if found:
+                    return found
+        return None
+    _waiting.longest = 0.0
+    try:
+        found = search(stages, links)
+    finally:
+        del _waiting.longest
+    return found or search(list(later), ()), tried
 
 
 def held_document(available: dict) -> Optional[str]:
@@ -2221,15 +2516,16 @@ def tree_of(root: Path, folder: Path) -> str:
 def index_store(root: Path) -> dict:
     """Map every stored ID key to the set of work folders, in every tree, whose record holds it."""
     index = {}
-    for tree in TREES.values():
-        tree_dir = root / tree
-        if _is_link(tree_dir):
-            raise StudyError("The {0} tree must not be a symlink or junction: {1}".format(tree, tree_dir))
-        for study_dir in work_folders(tree_dir):
-            for record_path in record_files(study_dir):
-                record = json.loads(record_path.read_text(encoding="utf-8"))
-                for key in id_keys(record.get("ids") or {}):
-                    index.setdefault(key, set()).add(study_dir)
+    with store_held(root):
+        for tree in TREES.values():
+            tree_dir = root / tree
+            if _is_link(tree_dir):
+                raise StudyError("The {0} tree must not be a symlink or junction: {1}".format(tree, tree_dir))
+            for study_dir in work_folders(tree_dir):
+                for record_path in record_files(study_dir):
+                    record = json.loads(record_path.read_text(encoding="utf-8"))
+                    for key in id_keys(record.get("ids") or {}):
+                        index.setdefault(key, set()).add(study_dir)
     return index
 
 
@@ -2242,6 +2538,14 @@ def find_existing(root: Path, ids: dict) -> Optional[Path]:
         raise StudyError("The work's IDs point to {0} folders; merge them first: {1}".format(
             len(folders), ", ".join(str(f) for f in sorted(folders))))
     return next(iter(folders)) if folders else None
+
+
+def folder_state(folder: Optional[Path]) -> Optional[dict]:
+    """The files of a work's folder with their sizes and times, which show whether another save wrote there since."""
+    if folder is None:
+        return None
+    found = {path.name: path.stat() for path in folder.iterdir() if not path.name.startswith(STAGE)}
+    return {name: (stat_of.st_size, stat_of.st_mtime_ns) for name, stat_of in found.items()}
 
 
 def _require_plain(path: Path, label: str, root: Path) -> None:
@@ -2335,9 +2639,10 @@ def check_keys() -> list:
 def crossref_get(doi: str) -> Optional[dict]:
     """Crossref's record of a DOI, its requests sent one at a time and CROSSREF_INTERVAL seconds apart, as its public
     pool allows; no contact details are sent."""
+    turn = lambda: _reserve(_last_crossref, CROSSREF_INTERVAL, None, None)
     with _crossref_lock:
-        _reserve(_last_crossref, CROSSREF_INTERVAL, None, None)
-        raw = http_get(CROSSREF_WORK.format(doi=urllib.parse.quote(doi, safe="/")), "Crossref", JSON_ACCEPT)
+        turn()
+        raw = http_get(CROSSREF_WORK.format(doi=urllib.parse.quote(doi, safe="/")), "Crossref", JSON_ACCEPT, turn=turn)
     try:
         return (json.loads(raw.decode("utf-8")).get("message") or {}) if raw else None
     except ValueError:
@@ -2356,8 +2661,9 @@ def openalex_works(kind: str, values: list) -> dict:
         url = OPENALEX_LIST.format(filter=urllib.parse.quote("{0}:{1}".format(kind, "|".join(part)), safe=":|/"))
         if api_key:
             url += "&api_key=" + urllib.parse.quote(api_key, safe="")
-        _reserve(_last_openalex, OPENALEX_INTERVAL, None, None)
-        raw = http_get(url, "OpenAlex")
+        turn = lambda: _reserve(_last_openalex, OPENALEX_INTERVAL, None, None)
+        turn()
+        raw = http_get(url, "OpenAlex", turn=turn)
         try:
             results = json.loads(raw.decode("utf-8")).get("results") or [] if raw else []
         except ValueError:
@@ -2495,7 +2801,7 @@ def _write(path: Path, data: bytes) -> None:
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
-        os.replace(temp, os.fspath(path))
+        _patiently(os.replace, temp, os.fspath(path))
     except Exception:
         if os.path.lexists(temp):
             os.unlink(temp)
@@ -2504,9 +2810,14 @@ def _write(path: Path, data: bytes) -> None:
 
 def _rename(old: Path, new: Path) -> None:
     """Rename a folder just written; on Windows a scanner that still reads a file in it delays the rename."""
+    _patiently(os.rename, os.fspath(old), os.fspath(new))
+
+
+def _patiently(step: Callable, *names) -> None:
+    """Do one step on a file or folder, which Windows refuses for as long as another program or save reads it."""
     for attempt in range(50):
         try:
-            os.rename(os.fspath(old), os.fspath(new))
+            step(*names)
             return
         except PermissionError:
             if attempt == 49:
@@ -2522,8 +2833,8 @@ def gather(identifier: dict) -> dict:
     fetched = {"arxiv_xml": None, "arxiv": None, "openalex_raw": None, "openalex": None, "csl": None}
     arxiv_id = identifier["value"] if identifier["type"] == "arxiv" else None
     if arxiv_id:
-        xml = (_arxiv_cache.get(arxiv_id)
-               or arxiv_get(ARXIV_API.format(arxiv_id=urllib.parse.quote(arxiv_id, safe="/."))))
+        xml = in_browser_thread(lambda: _arxiv_cache.get(arxiv_id)
+                                or arxiv_get(ARXIV_API.format(arxiv_id=urllib.parse.quote(arxiv_id, safe="/."))))
         if xml is None:
             raise StudyError("arXiv's API did not answer for {0}.".format(arxiv_id))
         fetched["arxiv_xml"], fetched["arxiv"] = xml, parse_arxiv_entry(xml, arxiv_id)
@@ -2536,7 +2847,11 @@ def gather(identifier: dict) -> dict:
     if raw is not None:
         fetched["openalex_raw"], fetched["openalex"] = raw, json.loads(raw.decode("utf-8"))
     elif identifier["type"] == "doi":
-        csl = http_get(DOI_CSL.format(doi=urllib.parse.quote(identifier["value"], safe="/")), "doi.org", CSL_ACCEPT)
+        address = DOI_CSL.format(doi=urllib.parse.quote(identifier["value"], safe="/"))
+        turn = lambda: site_turn(address)   # the agency that doi.org sends the request on to has a turn of its own
+        with _crossref_lock:
+            turn()
+            csl = http_get(address, "doi.org", CSL_ACCEPT, turn=turn)
         if csl is None:
             raise StudyError("{0} was found on neither OpenAlex nor doi.org.".format(identifier["value"]))
         try:
@@ -2715,103 +3030,20 @@ def work_published(fetched: dict) -> str:
             or csl_date(fetched.get("csl") or {}) or "")
 
 
-def _pause_state(root: Path) -> dict:
-    """The store root's PAUSE_FILE, checked: when its last save ended, the pace factor, the wall and its re-test, and
-    the time no save may start before; {} when it is missing or not a pace this script wrote."""
-    try:
-        state = json.loads((Path(root) / PAUSE_FILE).read_text(encoding="utf-8"))
-        checked = {"ended": float(state["ended"]), "factor": float(state["factor"]),
-                   "wall": None if state["wall"] is None else float(state["wall"]),
-                   "retest_after": float(state["retest_after"]),
-                   "retest_at": None if state["retest_at"] is None else float(state["retest_at"]),
-                   "not_before": float(state["not_before"])}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return {}
-    factors_ok = 1.0 <= checked["factor"] <= PAUSE_FACTOR_MAX and (
-        checked["wall"] is None or 1.0 <= checked["wall"] <= PAUSE_FACTOR_MAX)
-    retest_ok = PAUSE_RETEST_FIRST <= checked["retest_after"] <= PAUSE_RETEST_MAX
-    return checked if factors_ok and retest_ok and all(
-        v is None or v == v and abs(v) != float("inf") for v in checked.values()) else {}
-
-
-def pause_before_work(root: Path, sleep: Optional[Callable] = None, clock: Optional[Callable] = None,
-                      pick: Optional[Callable] = None) -> float:
-    """Wait until a random WORK_PAUSE times the pace factor after the previous save in the store root ended, and no
-    sooner than a Retry-After asked, as its PAUSE_FILE records; return the seconds waited: none for a store without
-    one or when that time has passed. A clock set back never makes a wait longer than the pause or PAUSE_WAIT_MAX."""
-    sleep, clock, pick = sleep or time.sleep, clock or time.time, pick or random.uniform
-    state = _pause_state(root)
-    if not state:
-        return 0.0
-    low, high = WORK_PAUSE[0] * state["factor"], WORK_PAUSE[1] * state["factor"]
-    now = clock()
-    wait = max(state["ended"] + pick(low, high) - now, state["not_before"] - now)
-    wait = min(wait, max(high, min(state["not_before"] - state["ended"], PAUSE_WAIT_MAX)))
-    if wait <= 0:
-        return 0.0
-    print("waiting {0:.0f} s after the previous save (pauses now {1:.0f} to {2:.0f} s), as a person finding one study "
-          "after another would".format(wait, low, high), file=sys.stderr)
-    sleep(wait)
-    return wait
-
-
-def mark_work_done(root: Path, refused: bool = False, retry_after: float = 0.0,
-                   clock: Optional[Callable] = None) -> None:
-    """Record in the store root's PAUSE_FILE that a save has just ended, when the store exists, with the pace for the
-    next saves. After a refusal the factor doubles, up to PAUSE_FACTOR_MAX, the refused factor becomes the wall, the
-    re-test time is set, doubled first when the refusal came below a remembered wall, and a Retry-After becomes the
-    earliest next start. After a clean save the factor is divided by PAUSE_SPEED_UP, held at the wall times
-    PAUSE_WALL_MARGIN until the re-test time, and once it is at or below the wall after that time the wall is forgotten. At
-    PAUSE_FACTOR_MAX a refused factor is its own wall, so there the time alone tells a re-test. A tree folder given as the
-    store, which the save refuses, gets nothing."""
-    root = Path(root)
-    if not root.is_dir() or root.name.lower() in TREES.values():
-        return
-    now = (clock or time.time)()
-    state = _pause_state(root) or {"factor": 1.0, "wall": None, "retest_after": PAUSE_RETEST_FIRST, "retest_at": None,
-                                   "not_before": 0.0}
-    factor, wall, retest_after, retest_at = state["factor"], state["wall"], state["retest_after"], state["retest_at"]
-    not_before = state["not_before"]
-    retesting = wall is not None and factor <= wall  # this save ran at or below the remembered refused pace
-    if refused:
-        if retesting:  # the re-test failed, so the next one waits twice as long
-            retest_after = min(PAUSE_RETEST_MAX, retest_after * 2)
-        wall, factor = factor, min(PAUSE_FACTOR_MAX, factor * PAUSE_SLOW_DOWN)
-        retest_at = now + retest_after
-        if retry_after > 0:  # the service named the least time before it wants to be asked again
-            not_before = max(not_before, now + min(retry_after, PAUSE_WAIT_MAX))
-    elif retesting and (retest_at is None or now >= retest_at):  # the re-test passed: the refused pace is forgotten
-        wall, retest_after, retest_at = None, PAUSE_RETEST_FIRST, None
-        factor = max(1.0, factor / PAUSE_SPEED_UP)
-    else:
-        holding = wall is not None and retest_at is not None and now < retest_at
-        floor = min(PAUSE_FACTOR_MAX, wall * PAUSE_WALL_MARGIN) if holding else 1.0
-        factor = max(1.0, floor, factor / PAUSE_SPEED_UP)
-    factor = 1.0 if factor < 1.02 else factor
-    record = {"ended": round(now, 3), "factor": round(factor, 4), "wall": wall, "retest_after": retest_after,
-              "retest_at": None if retest_at is None else round(retest_at, 3), "not_before": round(not_before, 3)}
-    _write(root / PAUSE_FILE, (json.dumps(record) + "\n").encode("utf-8"))
-
-
 @contextlib.contextmanager
-def store_turn(root: Path, record: bool = True):
-    """One turn in a store: wait for a save another command has running there, then as pause_before_work says, and
-    record at the end when it ended and whether a service refused a request during it; record False keeps only a refusal.
-    A store that does not exist yet has no turns: the save makes it, and takes the lock before it writes there. Yields
-    whether the turn holds the lock."""
-    root = Path(root)
-    check_store(root)
-    busy = "another save in {0} is running; waiting for it to end".format(root)
-    held = root.is_dir()
-    with locked(root / STORE_LOCK, busy) if held else contextlib.nullcontext():
-        pause_before_work(root)
-        refusals, _refusals[1] = _refusals[0], 0.0
+def store_held(root: Path, write: bool = False):
+    """Hold the store while its works are looked up or, with write, while a save writes its files, so that no command reads what
+    another one is writing. A store that no save has locked yet is read without the lock. What a thread does under the lock can ask
+    for it again."""
+    if getattr(_holding, "store", None) == root or not (write or os.path.lexists(root / STORE_LOCK)):
+        yield
+        return
+    with _store_turn, locked(root / STORE_LOCK, "another save in {0} is writing; waiting for it to end".format(root)):
+        _holding.store = root
         try:
-            yield held
+            yield
         finally:
-            refused = _refusals[0] > refusals
-            if refused or record:
-                mark_work_done(root, refused=refused, retry_after=_refusals[1])
+            _holding.store = None
 
 
 def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files: tuple = (), want_document: bool = True,
@@ -2820,32 +3052,45 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
                title: Optional[str] = None, downloaded_from: Optional[str] = None,
                page_address: Optional[str] = None, confirmed: Optional[str] = None,
                version: Optional[str] = None, page_from: Optional[dict] = None) -> dict:
-    """Save one work as _save_one does, in a turn of its own in the store (see store_turn), starting a random pause after
-    the previous save there ended and recording when this one ends and whether a service refused a request during it,
-    whether it succeeds or fails; --plan neither waits nor records."""
+    """Save one work as _save_one does. Saves in one store, also from other threads and commands, run at the same time: only each
+    service's own turns hold a request back, as the store's record of its services has them. When another save changed what this
+    one had read, it is planned again with the answers it has."""
     options = dict(field=field, add_files=add_files, want_document=want_document, plan=plan, today=today, kind=kind,
                    page=page, name=name, links=links, title=title, downloaded_from=downloaded_from,
                    page_address=page_address, confirmed=confirmed, version=version, page_from=page_from)
-    if plan:
-        return _save_one(value, out_dir, **options)
-    with store_turn(Path(out_dir)) as held:
-        return _save_one(value, out_dir, new_store=not held, **options)
+    check_store(Path(out_dir))
+    answers = {}
+    with keeping_to(Path(out_dir), plan):
+        while True:
+            answers.pop("changed", None)
+            try:
+                saved = _save_one(value, out_dir, answers, **options)
+            except (StudyError, OSError):
+                changed = answers.pop("changed", None)
+                if changed is None or not changed():
+                    raise
+            else:
+                if saved is not None:
+                    return saved
 
 
-def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files: tuple = (), want_document: bool = True,
+def _save_one(value: str, out_dir: Path, answers: dict, field: Optional[str] = None, add_files: tuple = (), want_document: bool = True,
               plan: bool = False, today: Optional[str] = None, kind: Optional[str] = None,
               page: Optional[str] = None, name: Optional[str] = None, links: tuple = (),
               title: Optional[str] = None, downloaded_from: Optional[str] = None,
               page_address: Optional[str] = None, confirmed: Optional[str] = None,
-              version: Optional[str] = None, page_from: Optional[dict] = None, new_store: bool = False) -> dict:
-    """Fetch one study, opinion or documentation page and save or update its folder; return what was written. links,
+              version: Optional[str] = None, page_from: Optional[dict] = None) -> Optional[dict]:
+    """Fetch one study, opinion or documentation page and save or update its folder; return what was written, or None when
+    another save changed meanwhile what this one had read: nothing is written then, and answers, which holds what the services
+    said, keeps the next try from asking again. links,
     (label, address) pairs, are tried for the study itself after the platforms find no copy. title, the work's title
     as published, replaces the source's and is recorded as given. downloaded_from, the web address the added files
     were downloaded from, such as a ResearchGate page, is recorded in each added file's source. page_address,
     "declared" or "served", settles which address names a web page (see page_url and find_page). An added file that
     becomes the study itself must match the record (see check_identity): another work's is refused, and a doubtful one
     is saved only with confirmed, who decided that it is the study and why. version names the version of that file, one
-    of study_identity.VERSIONS, when a person or an agent read it there. An added file is a path, (name, path) or (name,
+    of study_identity.VERSIONS, when a person or an agent read it there. Both go into the record's document_check, or, when
+    another file stays the study, into the added file's own entry. An added file is a path, (name, path) or (name,
     path, its SHA-256 when it was checked); page_from says as much about page, as gather_web takes it."""
     given_name = name
     given_title = None if title is None else re.sub(r"\s+", " ", title).strip()
@@ -2875,6 +3120,7 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
     for value_given, flag in ((confirmed, "--confirmed"), (version, "--copy-version")):
         if value_given is not None and not (value_given.strip() and add_files):
             raise StudyError("{0} says something about the file --add-file brings; give both.".format(flag))
+    told = {key: value.strip() for key, value in (("version", version), ("confirmed", confirmed)) if value}
     locals_read = []
     for item in add_files:
         name, path, digest = (item + (None,))[:3] if isinstance(item, tuple) else (None, item, None)
@@ -2890,11 +3136,35 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
         if reason:
             raise StudyError("--add-file {0} is {1}, not the work; nothing was saved.".format(path, reason))
         locals_read.append((name, data, Path(os.path.abspath(source)).as_posix()))
-    fetched = (gather_web(identifier, page, page_address, page_from) if identifier["type"] == "web"
-               else gather(identifier))
+
+    def once(what: str, ask: Callable):
+        """What the services said to one question of this save, asked the first time."""
+        if what not in answers:
+            answers[what] = ask()
+        return answers[what]
+    fetched = dict(once("record", lambda: gather_web(identifier, page, page_address, page_from)
+                        if identifier["type"] == "web" else gather(identifier)))
     web = fetched.get("web")
     ids = build_ids(identifier, fetched)
-    existing, moves = find_page(root, fetched, ids, page_address) if web else (find_existing(root, ids), False)
+
+    def look_up() -> tuple:
+        return find_page(root, fetched, ids, page_address) if web else (find_existing(root, ids), False)
+    folder_name = None
+    with store_held(root):
+        existing, moves = look_up()
+        state = folder_state(existing)
+
+    def changed() -> bool:
+        """Whether another save has written, since this one read them, the work's folder or one that has the name chosen for it."""
+        with store_held(root, write=root.is_dir()):
+            try:
+                if look_up() != (existing, moves) or folder_state(existing) != state:
+                    return True
+            except (StudyError, OSError):
+                return True
+            return folder_name in store_names(root) - {existing.name if existing is not None else None}
+    if not plan:
+        answers["changed"] = changed
     id_kind, folder_id = primary_id(ids)
 
     def classify(custom: Optional[str], title: str) -> tuple:
@@ -2902,7 +3172,7 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
             return web_kind(web, custom)
         return (custom, "custom") if custom else resolve_kind(title, ids, fetched["openalex"], fetched["csl"])
 
-    record, record_path, moved_from, old_id = None, None, None, None
+    record, record_path, moved_from, old_id, left = None, None, None, None, []
     if existing is not None:
         records = record_files(existing)
         if len(records) != 1:
@@ -2916,6 +3186,9 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
         for key, stored in (record.get("ids") or {}).items():
             if stored and ids.get(key) and stored.lower() != ids[key].lower():
                 raise StudyError("Stored {0} {1} differs from fetched {2} in {3}".format(key, stored, ids[key], existing))
+        # The names that a save which was stopped had given up already: they go now, unless their files were changed since.
+        left = [old for old in record.pop("replaced", []) if (existing / old["name"]).is_file() and not _is_link(existing / old["name"])
+                and sha256_bytes((existing / old["name"]).read_bytes()) == old["sha256"]]
         record["ids"] = {k: (record["ids"].get(k) or ids.get(k)) for k in ID_KINDS}
         folder_id = record["id"]
         tree_kind = tree_of(root, existing)
@@ -3090,8 +3363,10 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
                       for label, url in html_urls + pdf_urls + list(links)]
             record["document"] = ""
         else:
-            found, searched = find_document(record["ids"], arxiv_meta, openalex, links, record, found_check)
+            found, searched, checked = once("document", lambda: (*find_document(
+                record["ids"], arxiv_meta, openalex, links, record, found_check), found_check))
             tried += searched
+            found_check.update(checked)
             record["document"] = ""
             if found:
                 # The first name that no file has, on a disk that takes A.pdf for a.pdf too, unless it is this very copy, left
@@ -3126,10 +3401,13 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
             if data is None and (current_dir / source_name).is_file():
                 data = (current_dir / source_name).read_bytes()
             document = (doc_name, data) if data is not None else None
-        try:
-            references, why = build_references(record, openalex, document, today), "no reference list was found"
-        except StudyError as err:
-            references, why = None, str(err)
+
+        def list_references() -> tuple:
+            try:
+                return build_references(record, openalex, document, today), "no reference list was found"
+            except StudyError as err:
+                return None, str(err)
+        references, why = once("references", list_references)
         if references:
             writes.append((REFERENCES_FILE, json_text(references).encode("utf-8"), references["source"]))
             record.pop("references_search", None)
@@ -3153,6 +3431,9 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
         elif downloaded_from not in recorded:   # each address once; the earlier ones stay
             files[final] = dict(held, source="downloaded from {0}".format(downloaded_from)
                                + (", " + held["source"] if held["source"] else ""))
+    if told:   # what was said of a file that is kept beside the study belongs to that file
+        for name in {dict(renames).get(n, n) for n in given} & files.keys() - {record.get("document")}:
+            files[name] = dict(files[name], **told)
     kept = {n for n, _, _ in writes + copies} | {new for _, new in renames}
     record["files"] = sorted((f for n, f in files.items() if n in kept or (current_dir / n).is_file()),
                              key=lambda f: f["name"])
@@ -3168,23 +3449,22 @@ def _save_one(value: str, out_dir: Path, field: Optional[str] = None, add_files:
     if plan:
         return result
 
-    first = contextlib.nullcontext()
-    if new_store:   # planned without the lock, since there was no store to hold it in
-        root.mkdir(parents=True, exist_ok=True)
-        first = locked(root / STORE_LOCK, "another save in {0} is running; waiting for it to end".format(root))
+    root.mkdir(parents=True, exist_ok=True)
     _require_plain(root, "research store root", root)
-    with first:
-        if new_store and any((root / tree).exists() for tree in TREES.values()):
-            raise StudyError("Another command saved a work in the new store {0} meanwhile; run this save again.".format(root))
-        _publish(root, root / TREES[new_kind], study_dir, moved_from, renames, outputs, record_path)
+    with store_held(root, write=True):
+        if changed():
+            return None
+        del answers["changed"]   # from here on what changes is this save's own doing
+        _publish(root, root / TREES[new_kind], study_dir, moved_from, renames, outputs, record_path, left)
     return result
 
 
 def _publish(root: Path, tree_dir: Path, study_dir: Path, moved_from: Optional[Path], renames: list, outputs: list,
-             record_path: Optional[Path]) -> None:
+             record_path: Optional[Path], left: list) -> None:
     """Write a planned save. outputs, (name, bytes, source), end with the record. A new work's folder appears whole. In a
     stored work's folder the record is written last and in place of the old one, so until then the old record and all it
-    names are still there, and a save that was stopped is made again from them. Only after it do the old names go."""
+    names are still there, and a save that was stopped is made again from them. Only after it do the old names go, with those in
+    left, which a stopped save gave up: until they are gone the record lists them under replaced, so that the next save removes them."""
     levels = [(tree_dir, "tree folder")]
     for part in study_dir.parent.relative_to(tree_dir).parts:
         levels.append((levels[-1][0] / part, "field folder"))
@@ -3194,7 +3474,7 @@ def _publish(root: Path, tree_dir: Path, study_dir: Path, moved_from: Optional[P
             folder_path.mkdir()
     if moved_from is not None:
         old_tree = root / TREES[tree_of(root, moved_from)]
-        os.rename(os.fspath(moved_from), os.fspath(study_dir))
+        _patiently(os.rename, os.fspath(moved_from), os.fspath(study_dir))
         parent = moved_from.parent
         while parent != old_tree:
             try:
@@ -3229,13 +3509,16 @@ def _publish(root: Path, tree_dir: Path, study_dir: Path, moved_from: Optional[P
             raise StudyError("Not a plain file: {0}".format(target))
     for name, data in files.items():
         _write(study_dir / name, data)
+    gone = [{"name": old, "sha256": sha256_bytes((study_dir / old).read_bytes())} for old, _ in renames if old not in files]
+    gone += [old for old in left if old["name"] not in files and old not in gone]
     current = study_dir / (record_path.name if record_path is not None else record_name)
-    _write(current, record_data)
+    _write(current, json_text(dict(json.loads(record_data.decode("utf-8")), replaced=gone)).encode("utf-8") if gone else record_data)
     if current.name != record_name:   # one step, so the folder never holds two records
-        os.replace(os.fspath(current), os.fspath(study_dir / record_name))
-    for old, _ in renames:
-        if old not in files:
-            (study_dir / old).unlink()
+        _patiently(os.replace, os.fspath(current), os.fspath(study_dir / record_name))
+    if gone:
+        for old in gone:
+            _patiently(lambda name: (study_dir / name).unlink(missing_ok=True), old["name"])
+        _write(study_dir / record_name, record_data)
 
 
 def read_links(path: Path) -> dict:
@@ -3269,28 +3552,53 @@ def read_links(path: Path) -> dict:
 
 
 def save_linked(path: Path, out_dir: Path, plan: bool = False) -> list:
-    """Save every work a links file names with its links (see save_study), one at a time, works already stored first,
-    after one prefetch of their DOIs and of their arXiv records. Return [(ID, result or None, why it failed or "")],
-    one failure never stopping the rest; once arXiv refuses, the works still to come name the refusal without asking
-    arXiv again."""
+    """Save every work a links file names with its links (see save_study), all at the same time, so that a work waits only for
+    the services it needs itself. A platform is asked about several of their DOIs in one request (see batched), and arXiv about
+    all their records first. Return [(ID, result or None, why it failed or "")], the works already stored first; one failure
+    never stops the rest, and once arXiv refuses, the works that need it name the refusal without asking arXiv again."""
     entries = read_links(path)
+    with keeping_to(Path(out_dir), plan):
+        return _save_linked(entries, Path(out_dir), plan)
+
+
+def _save_linked(entries: dict, root: Path, plan: bool) -> list:
     idents = {value: parse_identifier(value) for value in entries}
-    root = Path(out_dir)
-    # The batch's own requests wait their turn too, and a refusal of one slows the saves that follow.
-    with contextlib.nullcontext() if plan else store_turn(root, record=False):
-        prefetch([ident["value"] for ident in idents.values() if ident["type"] == "doi"])
-        prefetch_arxiv([ident["value"] for ident in idents.values() if ident["type"] == "arxiv"])
     index = index_store(root) if root.is_dir() else {}
     stored = [v for v in entries if any(index.get(key) for key in id_keys({idents[v]["type"]: idents[v]["value"]}))]
-    results = []
-    for value in stored + [v for v in entries if v not in stored]:
+    results = {value: None for value in stored + [v for v in entries if v not in stored]}
+    dois = {v: ident["value"].lower() for v, ident in idents.items()
+            if ident["type"] == "doi" and DOI_QUERY_RE.match(ident["value"].lower())}
+
+    def save(value: str) -> None:
         try:
-            results.append((value, save_study(value, root, plan=plan, links=tuple(entries[value])), ""))
+            results[value] = (value, save_study(value, root, plan=plan, links=tuple(entries[value])), "")
         except StudyError as err:
-            results.append((value, None, str(err)))
+            results[value] = (value, None, str(err))
         except Exception as err:  # one work's failure is reported and the batch goes on
-            results.append((value, None, "{0}: {1}".format(type(err).__name__, err)))
-    return results
+            results[value] = (value, None, "{0}: {1}".format(type(err).__name__, err))
+        finally:
+            if value in dois:
+                _batch.remove(dois[value])
+    # A thread for each work: most of them only wait for a service, and those that wait for one hold up no other. They end with
+    # the command, also when it is stopped. arXiv's requests come back to this thread, the only one its browser answers.
+    savers = [threading.Thread(target=save, args=(value,), daemon=True) for value in results]
+    jobs = queue.SimpleQueue()
+    _batch[:], _browser_jobs[0] = dois.values(), (jobs, threading.get_ident())
+    try:
+        for saver in savers:
+            saver.start()
+        prefetch_arxiv([ident["value"] for ident in idents.values() if ident["type"] == "arxiv"])
+        while any(saver.is_alive() for saver in savers) or not jobs.empty():
+            with contextlib.suppress(queue.Empty):
+                ask, answer = jobs.get(timeout=0.1)
+                try:
+                    answer.set_result(ask())
+                except Exception as err:
+                    answer.set_exception(err)
+    finally:
+        _browser_jobs[0] = None
+        _batch.clear()
+    return list(results.values())
 
 
 def main(argv=None) -> int:
@@ -3298,13 +3606,7 @@ def main(argv=None) -> int:
     try:
         return run_command(argv)
     finally:
-        try:   # also into a store that no save has made, so that the next run knows
-            for service, code in _unkept:
-                keep_refusal(_store[2], service, "http-{0}".format(code), "a request of study_fetch.py")
-        except (StudyError, OSError) as err:
-            print("error: {0} refused a request (HTTP {1}), and {2} could not keep that: {3}. Ask it nothing until the owner "
-                  "allows it.".format(service, code, _store[2], err), file=sys.stderr)
-        use_store(None)
+        end_store()   # also into a store that no save has made, so that the next run knows
 
 
 def run_command(argv: Optional[list]) -> int:
@@ -3352,7 +3654,8 @@ def run_command(argv: Optional[list]) -> int:
     parser.add_argument("--without-body", action="store_true",
                         help="list the stored works whose summary has no body yet, each summary's path and title, and "
                              "save nothing")
-    parser.add_argument("--plan", action="store_true", help="print the folder and files without writing them; only a service's refusal is kept")
+    parser.add_argument("--plan", action="store_true", help="print the folder and files without writing them; a store that is there still records "
+                        "the turns of its lookups and a service's refusal")
     parser.add_argument("--self-test", action="store_true", help="run the self-test offline under --work and exit")
     parser.add_argument("--work", type=Path, help="an approved folder for the self-test's sample files")
     args = parser.parse_args(argv)
@@ -3490,11 +3793,12 @@ def run_command(argv: Optional[list]) -> int:
 
 def run_self_test(work: Path) -> int:
     """Run the self-test offline, with cases that must pass and cases that must be refused, in an approved folder."""
+    import email.message
+    import io
     import types
     from unittest import mock
 
     real_browser_page = _browser_page  # the browser checks drive the real function against a fake Playwright
-    real_pause, real_mark = pause_before_work, mark_work_done  # the pause check drives them with a fake clock
     real_identity = check_identity  # most fixtures hold no study's text, so only the identity checks drive the real one
     module = sys.modules[__name__]
     work = Path(os.path.abspath(work))
@@ -3586,6 +3890,8 @@ def run_self_test(work: Path) -> int:
         _last_arxiv[0] = _last_core[0] = _last_s2[0] = _last_crossref[0] = _last_openalex[0] = _last_openaire[0] = 0.0
         _last_pubmed[0] = 0.0
         _stopped.clear()
+        _paused.clear()
+        _last_sites.clear()
         _arxiv_cache.clear()
         _core_cache.clear()
         _s2_cache.clear()
@@ -4002,18 +4308,28 @@ def run_self_test(work: Path) -> int:
             if str(new_name).endswith(new + ".documentation.json"):
                 raise KeyboardInterrupt
             real_replace(old_name, new_name)
-        between = []
-        for target, name, broken in ((module, "_write", stopped), (os, "replace", unnamed)):
+        between, real_unlink = [], Path.unlink
+
+        def left(path, missing_ok=False):   # a stop before the old names go
+            if old in path.name and not path.name.endswith(".json"):
+                raise KeyboardInterrupt
+            real_unlink(path, missing_ok=missing_ok)
+        for target, name, broken in ((module, "_write", stopped), (os, "replace", unnamed), (Path, "unlink", left)):
             try:
-                with mock.patch.object(target, name, side_effect=broken):
+                with mock.patch.object(target, name, new=broken):
                     save_page(root, pages, "/color", page_address="served")
             except KeyboardInterrupt:
                 between.append((len(record_files(first["directory"])), summary.is_file()))
+        other_root = temporary / "wrong-address-edited"   # the same, but the owner wrote in the old summary after the stop
+        shutil.copytree(root, other_root)
+        edited = other_root / summary.relative_to(root)
+        edited.write_bytes(edited.read_bytes() + b"Written since.\n")
+        kept_edit = save_page(other_root, pages, "/color")["directory"]
+        kept_edit = (edited.is_file() and not (kept_edit / (old + ".page.html")).exists()
+                     and "replaced" not in json.loads(record_files(kept_edit)[0].read_text(encoding="utf-8")))
         moved = save_page(root, pages, "/color", page_address="served")
-        for name in (old + ".page.html", "SUMMARY_{0}.md".format(old)):   # left by the second stop, and named by no record
-            (first["directory"] / name).unlink(missing_ok=True)
-        record = moved["record"]
-        return (between == [(1, True), (1, True)]
+        record = json.loads(record_files(moved["directory"])[0].read_text(encoding="utf-8"))
+        return (between == [(1, True)] * 3 and kept_edit and "replaced" not in record
                 and first["id"] == kept["id"] == old and "keeps it" in kept["address_note"] and not other["existing"]
                 and planned["id"] == new and unmoved and moved["id"] == new and moved["directory"] == first["directory"]
                 and sorted(p.name for p in moved["directory"].iterdir()) == sorted(
@@ -4363,7 +4679,12 @@ def run_self_test(work: Path) -> int:
         own = save("own.pdf", root)["record"]
         confirmed = save("retitled.pdf", temporary / "identity-confirmed", confirmed="the owner: the 2016 working paper",
                          version="preprint")["record"]
+        # What is said of a file that is kept beside the study goes to that file, and the study keeps what was said of it.
+        second = save("retitled.pdf", root, confirmed="the owner: the 2016 working paper", version="preprint")["record"]
+        beside = {f["name"]: (f.get("version"), f.get("confirmed")) for f in second["files"] if f["name"].endswith(".pdf")}
         return (wrong and forced and doubtful and untouched and own["document"] == "10.1509_jmr.13.0350.pdf"
+                and beside == {"10.1509_jmr.13.0350.pdf": (None, None), "retitled.pdf": ("preprint", "the owner: the 2016 working paper")}
+                and second["document_check"] == own["document_check"] and second["document"] == own["document"]
                 and (own["document_check"]["verdict"], own["document_check"]["version"]) == ("match", "published")
                 and own["document_check"]["authors"] == "2 of 2" and "confirmed" not in own["document_check"]
                 and confirmed["document_check"]["confirmed"] == "the owner: the 2016 working paper"
@@ -4523,6 +4844,14 @@ def run_self_test(work: Path) -> int:
             request = urllib.request.Request("https://doi.org/10.1/x")
             blocked = raises(lambda: handler.redirect_request(request, None, 302, "Found", {}, "https://one.ac.uk/c"),
                              "refused an earlier request")
+            # arXiv's help is a page like any other, but a work there is downloaded in a browser, whatever its address looks like.
+            for target in ("https://info.arxiv.org/help/api/user-manual", "https://arxiv.org/help", "https://www.arxiv.org/help/x"):
+                blocked = blocked and handler.redirect_request(request, None, 301, "Moved", {}, target).full_url == target
+            for target in ("https://arxiv.org/pdf/2407.01407", "https://export.arxiv.org/e-print/2407.01407", "https://arxiv.org/helpful/2407.01407",
+                           "https://arxiv.org/abs/2407.01407?u=info.arxiv.org/help", "https://doi.org/10.48550/arXiv.2407.01407"):
+                blocked = blocked and raises(lambda: handler.redirect_request(request, None, 301, "Moved", {}, target), "which is not requested")
+            _stopped["arxiv.org"] = "arXiv refused an earlier request"
+            blocked = blocked and raises(lambda: handler.redirect_request(request, None, 301, "Moved", {}, "https://info.arxiv.org/help"), "refused")
         _stopped.clear()
         names = {"https://scholar.google.com/x": "google", "https://www.google.co.uk/x": "google",
                  "https://doi.org/10.48550/arXiv.1": "arxiv.org", "https://export.arxiv.org/api": "arxiv.org",
@@ -4707,6 +5036,11 @@ def run_self_test(work: Path) -> int:
                 refused = None
             except Refused as err:
                 refused = (err.code, err.retry_after)
+            other = []   # a call from another thread says why it cannot be answered
+            thread = threading.Thread(target=lambda: other.append(raises(
+                lambda: browser_get("https://export.arxiv.org/api/none"), "must all come from one thread")))
+            thread.start()
+            thread.join()
             close_browser()
         closed = events[-2:] == ["browser closed", "driver stopped"] and not _browser
         with mock.patch.dict(sys.modules, {"playwright": None, "playwright.sync_api": None}), \
@@ -4715,124 +5049,250 @@ def run_self_test(work: Path) -> int:
                                    "Playwright for Python is not installed")
         return (got == b"<feed/>" and missing is None and refused == (429, 5.0)
                 and events[:2] == ["launch msedge True", "launch chrome True"]
-                and events.count("continue") == 1 and events.count("abort") == 2 and closed and no_playwright)
+                and events.count("continue") == 1 and events.count("abort") == 2 and closed and no_playwright and other == [True])
 
-    @check("work_pause", "a save starts a random 25 to 50 seconds times the pace factor after the previous save in the "
-                         "store ended, kept across runs in the store's pause file; a refusal doubles the factor and "
-                         "sets a wall held at 1.25 times until its re-test, which doubles after a failed re-test; a "
-                         "Retry-After is a minimum; a save records its end even when it fails; --plan neither waits "
-                         "nor records")
+    @contextlib.contextmanager
+    def served_by(answer: Callable):
+        """A clock that only a wait or a slow answer moves, and a network whose answers come from answer(request): bytes, or the code
+        and headers of an HTTP error. Yields the list of (seconds since the start, address) of the requests sent."""
+        moved, sent, begun = [0.0], [], time.time()
+
+        def fake_open(request, timeout=60):
+            sent.append((moved[0], request.full_url))
+            said = answer(request, moved)
+            if isinstance(said, tuple):
+                headers = email.message.Message()
+                for name, value in said[1].items():
+                    headers[name] = value
+                raise urllib.error.HTTPError(getattr(request, "at", request.full_url), said[0], "no", headers, None)
+            response = mock.MagicMock()
+            response.__enter__.return_value = response
+            response.read.return_value, response.geturl.return_value = said, getattr(request, "at", request.full_url)
+            return response
+        clear()
+        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open), \
+                mock.patch.object(time, "sleep", side_effect=lambda seconds: moved.__setitem__(0, moved[0] + seconds)), \
+                mock.patch.object(time, "time", side_effect=lambda: begun + moved[0]), \
+                mock.patch.object(time, "monotonic", side_effect=lambda: 1000 + moved[0]), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            try:
+                yield sent
+            finally:
+                use_store(None)
+                clear()
+
+    def clear() -> None:
+        for kept in (_stopped, _paused, _last_sites):
+            kept.clear()
+        for last in (_last_core, _last_s2, _last_crossref, _last_openalex, _last_openaire, _last_pubmed, _last_arxiv):
+            last[0] = 0.0
+
+    @check("site_spacing", "two downloads from one site are a random 25 to 50 seconds apart, counted from the answer, or the "
+                           "owner's interval, while other sites wait for nothing; a redirect takes the turn of the site it leads "
+                           "to, and doi.org, which only sends requests on, has no such pause")
     def _():
-        def store_at(name: str) -> Path:
-            folder = temporary / name
-            folder.mkdir()
-            return folder
+        def answer(request, moved):
+            moved[0] += 10   # a slow answer
+            if request.full_url.startswith("https://doi.org/"):
+                target, follow = request.full_url.replace("https://doi.org/", "https://"), UnrequestedRedirects().redirect_request
+                before = moved[0]
+                again = follow(request, None, 302, "Found", {}, target)
+                hops.append(moved[0] - before)
+                before = moved[0]   # over another site and back, within one page: no second turn
+                again = follow(again, None, 302, "Found", {}, "https://login{0}.test/x".format(len(sent)))
+                follow(follow(again, None, 302, "Found", {}, target), None, 302, "Found", {}, target + "/full")
+                backs.append(moved[0] - before)
+                moved[0] += 10   # the site that the redirect leads to is slow too
+                request.at = target
+            return b"page"
+        kept, backs = [], []
+        for store in (temporary / "sites", None):
+            hops = []
+            if store:
+                store.mkdir()
+                with services(store) as entries:
+                    service_entry(entries, "owner.test")["interval"] = [2, 3]
+            pause = 25 if store else 50
+            with served_by(answer) as sent, mock.patch.object(random, "uniform", side_effect=min if store else max):
+                use_store(store)
+                for address in ("https://a.test/1", "https://b.test/1", "https://www.a.test/2", "https://owner.test/1", "https://owner.test/2",
+                                "https://doi.org/c.test/1", "https://doi.org/b.test/2", "https://doi.org/c.test/3", "https://doi.org/c.test/4"):
+                    (http_get(address, "the site", site=True) if address.endswith("2") else fetch_page(address))
+                at = {address: moment for moment, address in sent}
+                gap = lambda first, second: at[second] - at[first] - 10   # since the first one's answer
+                kept.append(at["https://b.test/1"] == at["https://a.test/1"] + 10
+                            and round(gap("https://a.test/1", "https://www.a.test/2"), 3) == pause
+                            and round(gap("https://owner.test/1", "https://owner.test/2"), 3) == (2 if store else 50)
+                            and hops[0] == hops[1] == 0 and round(hops[3] + 10, 3) == pause   # doi.org's slow answer in between
+                            and gap("https://doi.org/c.test/1", "https://doi.org/b.test/2") == 10 and backs[-4:] == [0] * 4)
+                before = sent[-1][0]
+                request = urllib.request.Request("https://doi.org/10.5555/x")   # a DOI's record: its agency's own interval
+                last_of("crossref.org")[0] = time.monotonic() if store is None else 0.0
+                if store:
+                    turn_ended(store, "crossref.org", CROSSREF_INTERVAL)
+                begun = time.monotonic()
+                UnrequestedRedirects().redirect_request(request, None, 302, "Found", {}, "https://api.crossref.org/x")
+                kept.append(0.2 < time.monotonic() - begun <= CROSSREF_INTERVAL + 0.1)
+        return SITE_PAUSE == (25.0, 50.0) and kept == [True] * 4
 
-        def pace(folder: Path) -> tuple:
-            state = _pause_state(folder)
-            return state["factor"], state["wall"], state["retest_after"], state["retest_at"], state["not_before"]
-        store = store_at("pause-store")
-        sleeps, picks = [], []
-
-        def pick(low: float, high: float) -> float:
-            picks.append((low, high))
-            return high
-        first = real_pause(store, sleep=sleeps.append, clock=lambda: 1000.0, pick=pick)
-        real_mark(store, clock=lambda: 1000.0)
-        fresh = pace(store) == (1.0, None, 300.0, None, 0.0)
-        waited = real_pause(store, sleep=sleeps.append, clock=lambda: 1010.0, pick=pick)
-        passed = real_pause(store, sleep=sleeps.append, clock=lambda: 1060.0, pick=pick)
-        set_back = real_pause(store, sleep=sleeps.append, clock=lambda: 10.0, pick=pick)
-        real_mark(store, refused=True, retry_after=120.0, clock=lambda: 2000.0)
-        braked = pace(store) == (2.0, 1.0, 300.0, 2300.0, 2120.0)
-        retry_after = real_pause(store, sleep=sleeps.append, clock=lambda: 2010.0, pick=lambda low, high: low)
-        factors = []
-        for moment in (2200.0, 2250.0, 2280.0, 2400.0, 2450.0):
-            real_mark(store, clock=lambda moment=moment: moment)
-            factors.append(pace(store)[0])
-        held = pace(store)[1] == 1.0
-        passed_store, failed_store = store_at("pause-retest-passed"), store_at("pause-retest-failed")
-        for folder in (passed_store, failed_store):
-            (folder / PAUSE_FILE).write_bytes((store / PAUSE_FILE).read_bytes())
-        real_mark(passed_store, clock=lambda: 2500.0)
-        real_mark(failed_store, refused=True, clock=lambda: 2500.0)
-        slowed = real_pause(failed_store, sleep=sleeps.append, clock=lambda: 2510.0, pick=pick)  # both ends doubled
-        slowed_range = picks[-1]
-        capped, capped_paces = store_at("pause-capped"), []   # at the slowest pace a save before the re-test time is no re-test
-        for moment, was_refused in ((100.0, True), (200.0, True), (300.0, True), (400.0, True), (699.0, False), (700.0, False)):
-            real_mark(capped, refused=was_refused, clock=lambda moment=moment: moment)
-            capped_paces.append(pace(capped)[:4])
-        (store_at("pause-bad") / PAUSE_FILE).write_text('{"ended": 1, "factor": 99}', encoding="utf-8")
-        tree = temporary / "pause-tree" / "studies"
-        tree.mkdir(parents=True)
-        real_mark(tree, clock=lambda: 1.0)
-        order, marks = [], []
-
-        def fake_save(*args, **kwargs):
-            order.append("save")
-            Refused("arXiv is limiting this IP address (HTTP 429).", 429, 30.0)  # a refusal met during the save
-            return {}
-        with mock.patch.object(module, "pause_before_work", side_effect=lambda root: order.append("pause") or 0.0), \
-                mock.patch.object(module, "mark_work_done", side_effect=lambda root, refused=False, retry_after=0.0:
-                                  marks.append((refused, retry_after)) or order.append("mark")), \
-                mock.patch.object(module, "_save_one", side_effect=fake_save):
-            save_study("10.1509/jmr.13.0350", store)
-            save_study("10.1509/jmr.13.0350", store, plan=True)
-            # A links file's own requests wait first, and a refusal of one of them counts, with its Retry-After.
-            links = temporary / "pause-links.json"
-            links.write_text('{"10.1509/jmr.13.0350": []}', encoding="utf-8")
-            batch, order[:] = list(order), []
-            seen, marks[:] = list(marks), []
-            with mock.patch.object(module, "prefetch", side_effect=lambda dois: order.append("prefetch") or Refused(
-                    "CORE is limiting this IP address (HTTP 429).", 429, 60.0)), \
-                    mock.patch.object(module, "prefetch_arxiv"):
-                save_linked(links, store)
-            batch_order, batch_marks = list(order), list(marks)
-            order[:], marks[:] = [], []
-            with mock.patch.object(module, "prefetch", side_effect=lambda dois: order.append("prefetch")), \
-                    mock.patch.object(module, "prefetch_arxiv"):
-                save_linked(links, store)
-            quiet_order = list(order)
-            order[:], marks[:] = batch, seen
-        failing = []
-        with mock.patch.object(module, "pause_before_work", return_value=0.0), \
-                mock.patch.object(module, "mark_work_done", side_effect=lambda root, refused=False, retry_after=0.0:
-                                  failing.append(refused)), \
-                mock.patch.object(module, "_save_one", side_effect=StudyError("no such work")):
-            raises(lambda: save_study("10.1509/jmr.13.0350", store), "no such work")
-        return (WORK_PAUSE == (25.0, 50.0) and first == 0.0 and fresh and waited == 40.0 and passed == 0.0
-                and set_back == 50.0 and braked and retry_after == 110.0 and picks[2] == (25.0, 50.0)
-                and slowed == 90.0 and slowed_range == (50.0, 100.0)
-                and factors == [1.6667, 1.3889, 1.25, 1.0417, 1.0] and held
-                and pace(passed_store)[1:4] == (None, 300.0, None)
-                and pace(failed_store) == (2.0, 1.0, 600.0, 3100.0, 2120.0)
-                and capped_paces[3:] == [(8.0, 8.0, 300.0, 700.0)] * 2 + [(6.6667, None, 300.0, None)]
-                and _pause_state(temporary / "pause-bad") == {} and not (tree / PAUSE_FILE).exists()
-                and order == ["pause", "save", "mark", "save"] and marks == [(True, 30.0)] and failing == [False]
-                and batch_order == ["pause", "prefetch", "mark", "pause", "save", "mark"]
-                and batch_marks == [(True, 60.0), (True, 30.0)]
-                and quiet_order == ["pause", "prefetch", "pause", "save", "mark"])
-
-    @check("one_save_at_a_time", "a second save in the store waits for the first to end, and a store that is a link is "
-                                 "refused with nothing written through it")
+    @check("rate_limit", "a limit that names its wait holds back that service alone, on the whole store, and the request is sent again "
+                         "after it; one that names none, or that comes again right after the wait, and every other refusal, "
+                         "stops the service until the owner allows it")
     def _():
-        import io
-        store, order = temporary / "turns", []
-        store.mkdir()
+        plan = {}
 
-        def slow(value, *args, **kwargs):
-            order.append("begin")
-            time.sleep(0.2)
-            order.append("end")
-            return {}
-        with mock.patch.object(module, "_save_one", side_effect=slow), \
-                mock.patch.object(sys, "stderr", new=io.StringIO()) as said:
-            savers = [threading.Thread(target=save_study, args=("10.1509/jmr.13.0350", store)) for _ in range(3)]
+        def answer(request, moved):
+            moved[0] += plan.get("takes", 0)
+            said = plan.get(request.full_url)
+            return said.pop(0) if said else b"page"
+
+        def ask(address):
+            try:
+                return http_get(address, "the site", site=True)
+            except StudyError as err:
+                return str(err), err.temporary
+        seen = {}
+        for name in ("limits", None):
+            store = temporary / name if name else None
+            if store:
+                store.mkdir()
+            with served_by(answer) as sent:
+                use_store(store)
+                plan.update({"https://a.test/1": [(429, {"Retry-After": "120"})], "https://c.test/1": [(503, {"Retry-After": "60"})] * 2,
+                             "https://d.test/1": [(429, {})], "https://e.test/1": [(403, {"Retry-After": "60"})],
+                             "https://f.test/1": [(503, {})], "https://g.test/1": [(429, {"Retry-After": "7200"})]})
+                got = ask("https://a.test/1")
+                waited = [moment for moment, address in sent if address == "https://a.test/1"]
+                over = store is None or read_services(store)["a.test"]["limited"] is None
+                seen[name] = [got == b"page" and 119 < waited[1] - waited[0] < 121 and "a.test" not in _paused and over]
+                # The second limit right after the wait, one without a wait and other refusals stop the service, and it is asked no more.
+                for site, times in (("c", 2), ("d", 1), ("e", 1), ("f", 1)):
+                    ask("https://{0}.test/1".format(site))
+                    count = len(sent)
+                    again = ask("https://{0}.test/2".format(site))
+                    seen[name].append(site + ".test" in _stopped and len(sent) == count and "refused" in again[0]
+                                      and sum(site + ".test" in address for _, address in sent) == times)
+                began, count = sent[-1][0], len(sent)
+                far = [ask("https://g.test/1"), ask("https://g.test/2")]   # longer than a command waits: said at once
+                seen[name].append(all(said[1] and "run this again after that" in said[0] for said in far) and len(sent) == count + 1
+                                  and "g.test" not in _stopped and ask("https://h.test/1") == b"page" and sent[-1][0] - began < 1)
+                if store is None:
+                    continue
+                # Another command on the store waits out what this one was told, and an answer to a request sent before says nothing new.
+                plan["https://i.test/1"] = [(429, {"X-RateLimit-Retry-After": time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime(time.time() + 90))})]
+                begun = time.monotonic()
+                paused = raises(lambda: _request("https://i.test/1", "the API"), "limiting") and "i.test" not in _stopped
+                late = rate_limited("https://i.test/1", 429, 30.0, begun) and not refusal_of(store, "i.test")
+                limit_over("https://i.test/1", begun)
+                late = late and read_services(store)["i.test"]["limited"]["until"] > time.time() + 85 and "i.test" in _paused
+                _paused.clear()   # as in a new process
+                before = time.monotonic()
+                shared = ask("https://i.test/2") == b"page" and 85 <= time.monotonic() - before <= 91
+                shared = shared and read_services(store)["i.test"]["limited"] is None
+                with services(store) as entries:   # a clock that was set back never makes the wait longer than the one named
+                    service_entry(entries, "j.test")["limited"] = {"when": "", "code": 429, "until": time.time() + 9e6, "seconds": 30.0}
+                before = time.monotonic()
+                back = ask("https://j.test/1") == b"page" and time.monotonic() - before <= 31
+                # A platform's own request and arXiv's wait in the same way.
+                moment, tries = time.monotonic(), [Refused("limited", 503, 40.0), None]
+                plan["https://api.openalex.org/works/W1"] = [(429, {"Retry-After": "15"})]
+                with mock.patch.object(module, "platform_key", return_value=""):
+                    api = openalex_get("W1") == b"page" and 14.5 < time.monotonic() - moment < 16
+
+                def browser(url, label):
+                    said = tries.pop(0)
+                    if said:
+                        raise said
+                    return b"atom"
+                moment = time.monotonic()
+                with mock.patch.object(module, "browser_get", side_effect=browser):
+                    api = api and arxiv_get("https://export.arxiv.org/api/query?id_list=x") == b"atom" and 39.5 < time.monotonic() - moment < 41
+                    over = "arxiv.org" not in _paused and not _stopped.get("arxiv.org")
+                    tries += [Refused("limited", 429, 40.0), Refused("limited", 429, 40.0)]
+                    over = over and raises(lambda: arxiv_get("https://export.arxiv.org/api/query?id_list=y"), "limited") and not tries
+                seen[name] += [paused, late, shared, back, api, over and "arxiv.org" in _stopped]
+        return all(seen["limits"]) and all(seen[None]) and [len(seen[name]) for name in ("limits", None)] == [12, 6]
+
+    @check("limit_put_off", "a search for a copy leaves a source that limits its requests for the end: another source's copy is taken at "
+                            "once, and the wait is waited out only when no other source has one")
+    def _():
+        limits, free = {}, []
+
+        def answer(request, moved):
+            host = urllib.parse.urlsplit(request.full_url).hostname
+            if limits.get(host):
+                return 429, {"Retry-After": str(limits.pop(host))}
+            if host == "api.openaire.eu":
+                return json.dumps({"results": [{"pids": [{"scheme": "doi", "value": "10.5555/x"}], "instances": [{"urls": free}]}]}).encode("utf-8")
+            return b"{}" if host.startswith("api.") else fixture_pdf
+        look = lambda one: find_document({"doi": "10.5555/x"}, {}, {"locations": [{"is_oa": True, "pdf_url": one}]} if one else {})
+        outcomes = []
+        with mock.patch.object(module, "platform_key", return_value=""):
+            one = "https://one.test/a.pdf"
+            for waits, others in (({"one.test": 600}, ["https://two.test/a.pdf"]), ({"one.test": 600}, []),
+                                  ({"api.openaire.eu": 900, "one.test": 600}, ["https://two.test/a.pdf"]), ({"one.test": 7200}, []),
+                                  ({"api.openaire.eu": 900}, ["https://two.test/a.pdf"])):
+                store = temporary / "put-off-{0}".format(len(outcomes))
+                store.mkdir()
+                limits.update(waits)
+                free[:] = others
+                for cache in (_core_cache, _s2_cache, _openaire_cache):
+                    cache.clear()
+                with served_by(answer) as sent:
+                    use_store(store)
+                    found, tried = look(one if len(outcomes) < 4 else "")
+                    outcomes.append((found and found[2], int(sent[-1][0]), [entry["result"] for entry in tried if "limits" in entry["result"]]))
+        return (outcomes[0][0] == "https://two.test/a.pdf" and outcomes[0][1] < 130 and outcomes[0][2] == []
+                and outcomes[1][0] == "https://one.test/a.pdf" and 600 <= outcomes[1][1] < 660 and outcomes[1][2] == []
+                and outcomes[2][0] == "https://one.test/a.pdf" and 600 <= outcomes[2][1] < 660
+                and outcomes[4][0] == "https://two.test/a.pdf" and 900 <= outcomes[4][1] < 960 and outcomes[4][2] == []
+                and outcomes[3][0] is None and outcomes[3][1] < 130 and len(outcomes[3][2]) == 1
+                and isinstance(outcomes[3][2][0], Unanswered) and not hasattr(_waiting, "longest"))
+
+    @check("limit_of_redirect", "a page whose redirect leads to a site that limits its requests is asked for again after that site's wait")
+    def _():
+        limits = [True]
+
+        def answer(request, moved):
+            UnrequestedRedirects().redirect_request(request, None, 302, "Found", {}, "https://k.test/1")
+            request.at = "https://k.test/1"
+            return (429, {"Retry-After": "300"}) if limits and limits.pop() else b"page"
+        with served_by(answer) as sent:
+            got = fetch_page("https://doi.org/10.5555/k")
+        return got[0] == b"page" and len(sent) == 2 and sent[0][0] == 0 and sent[1][0] < 60 and not _stopped
+
+    @check("saves_at_once", "saves in one store run at the same time and still give each work one folder and each folder one work, "
+                            "and a store that is a link is refused with nothing written through it")
+    def _():
+        root, meet = temporary / "at-once", threading.Barrier(4, timeout=20)
+        root.mkdir()
+        same = dict(work_doi, id="https://openalex.org/W99", doi="https://doi.org/10.5555/other")   # another work of the same title
+        works, calls = {"doi:10.1509/jmr.13.0350": work_doi, "doi:10.5555/other": same}, []
+        net, ended = network(works, calls), []
+
+        def together_now(url, label, *args, **more):
+            if label == "OpenAlex" and "filter=" not in url:
+                meet.wait()   # every save has asked before one of them goes on
+            return net.kwargs["side_effect"](url, label, *args, **more)
+
+        def save(doi: str) -> None:
+            try:
+                ended.append((doi, save_study(doi, root, want_document=False)["existing"]))
+            except StudyError as err:
+                ended.append((doi, str(err)))
+
+        def all_of_them() -> None:
+            savers = [threading.Thread(target=save, args=(doi,)) for doi in ["10.1509/jmr.13.0350"] * 3 + ["10.5555/other"]]
             for saver in savers:
                 saver.start()
             for saver in savers:
-                saver.join(20)
-            waited = said.getvalue()
+                saver.join(30)
+        run(mock.patch.object(module, "http_get", side_effect=together_now), all_of_them)
+        folders = [folder for tree in TREES.values() for folder in work_folders(root / tree)]
+        first = sorted(str(said) for doi, said in ended if doi != "10.5555/other")
+        other = [said for doi, said in ended if doi == "10.5555/other"]
+        one = (first == ["False", "True", "True"] and "already named valuable-virality" in str(other[0])
+               or sorted(map(str, first)) != ["False", "True", "True"] and other == [False] and all("already named" in said for said in first))
         target, linked = temporary / "turns-target", temporary / "turns-link"
         target.mkdir()
         try:
@@ -4843,10 +5303,51 @@ def run_self_test(work: Path) -> int:
                 os.symlink(str(target), str(linked), target_is_directory=True)
         except (AttributeError, ImportError, NotImplementedError, OSError):
             return None
-        with mock.patch.object(module, "mark_work_done", new=real_mark):
-            refused = raises(lambda: save_study("10.1509/jmr.13.0350", linked), "symlink or junction")
+        refused = raises(lambda: save_study("10.1509/jmr.13.0350", linked), "symlink or junction")
         os.rmdir(linked) if os.name == "nt" else os.unlink(linked)
-        return (order == ["begin", "end"] * 3 and "another save in" in waited and refused and not list(target.iterdir()))
+        return (len(ended) == 4 and one and [len(record_files(folder)) for folder in folders] == [1] and refused
+                and not list(target.iterdir()))
+
+    @check("links_at_once", "the works of a links file wait only for the services they need: one platform's slow answer holds up "
+                            "no work that needs another, serves several works at once, and arXiv is asked from one thread")
+    def _():
+        root, links = temporary / "links-at-once", temporary / "links-at-once.json"
+        copy, threads, asked, held_up, left = "https://repository.example/fast.pdf", set(), [], [], []
+        works = {"doi:10.5555/work.{0}".format(n): dict(work_doi, id="https://openalex.org/W{0}000".format(n), display_name="Study number " + word,
+                                                       doi="https://doi.org/10.5555/work.{0}".format(n))
+                 for n, word in enumerate(("zero", "one", "two", "three"))}
+        works["doi:10.5555/work.3"]["best_oa_location"] = {"is_oa": True, "pdf_url": copy}
+        works["doi:10.48550/arxiv.2609.26532"] = work_arxiv
+        names = ["10.5555/work.{0}".format(n) for n in range(4)] + ["2609.26532"]
+        links.write_text(json.dumps({name: [] for name in names}), encoding="utf-8")
+
+        def slow_openaire(url, **_):   # answers only once the work that has no need of it is stored
+            asked.append(urllib.parse.unquote(url).count("10.5555/"))
+            limit = time_ends()
+            while not find_existing(root, {"doi": "10.5555/work.3"}):
+                if limit():
+                    held_up.append(url)
+                    break
+            while "10.5555/work.3" in _batch and not limit():   # a work that has ended is asked for no more
+                pass
+            left.append("10.5555/work.3" in _batch)
+            return json.dumps({"results": []}).encode("utf-8")
+
+        def time_ends() -> Callable:
+            import time as clock
+            until = clock.monotonic() + 20
+            return lambda: clock.sleep(0.02) or clock.monotonic() > until
+
+        def arxiv(url, *_, **__):
+            threads.add(threading.get_ident())
+            return None if "max_results" in url else atom   # the batch has no answer, so the work asks for itself
+        results = run(together(network(works, served={copy: fixture_pdf}), mock.patch.object(module, "s2_get", return_value=None),
+                               mock.patch.object(module, "core_get", return_value=None), mock.patch.object(module, "arxiv_get", side_effect=arxiv),
+                               mock.patch.object(module, "openaire_get", side_effect=slow_openaire)), lambda: save_linked(links, root))
+        documents = [bool(result and result["record"].get("document")) for _, result, _ in results]
+        return ([name for name, _, _ in results] == names and [why for _, _, why in results] == [""] * 5 and not held_up
+                and documents == [False, False, False, True, False] and len(asked) == 1 and asked[0] >= 3 and left == [False]
+                and threads == {threading.get_ident()} and not _batch and _browser_jobs == [None])
 
     @check("stopped_save", "a stop while a new work is written leaves no folder, and one while a stored work is written "
                            "leaves it incomplete until it is saved again, without keeping the same file twice")
@@ -4915,7 +5416,7 @@ def run_self_test(work: Path) -> int:
                 and confirmed["document_check"]["confirmed"] == "the owner: the working paper"
                 and kept["document_check"]["version"] == "accepted manuscript" and kept["document_check"]["confirmed"]
                 and (reworded["version"], reworded["confirmed"]) == ("accepted manuscript", "the owner: the 2016 paper")
-                and corrected["document_check"]["version"] == "published" and len(kept["files"]) == 1
+                and corrected["document_check"]["version"] == "published" and len(kept["files"]) == 1 and "version" not in kept["files"][0]
                 and raises(lambda: save("again-other", "other.pdf", confirmed="the owner"), "is another work"))
 
     @check("approved_bytes", "a file or page that changed after it was checked is not saved, and a page keeps the address "
@@ -4941,7 +5442,7 @@ def run_self_test(work: Path) -> int:
         return changed and other_page and raises(lambda: give(), "changed after it was checked")
 
     @check("shared_services", "requests from two commands on a store start an API's interval apart, a refusal one queue "
-                              "recorded stops the other's requests, a plan writes nothing, and a damaged record stops all")
+                              "recorded stops the other's requests, and a damaged record stops all")
     def _():
         import io
         store, waits, real, during = temporary / "services", [], time.time, []
@@ -4984,6 +5485,9 @@ def run_self_test(work: Path) -> int:
             turn_ended(store, "later.test", 40, 60)   # a page whose turn this command did not take, such as after a redirect
             take_turn(store, "later.test", 1)
             shared, waits[:] = shared and 39 < sum(waits) <= 60, []
+            take_turn(store, "unanswered.test", 40, 60)   # a turn whose answer has not come yet holds a shorter interval back too
+            take_turn(store, "unanswered.test", 1)
+            shared, waits[:] = shared and 39 < sum(waits) <= 60, []
             # A refusal that another command meets during the wait stops the request that waited.
             def refused() -> None:
                 with services(store) as entries:
@@ -5012,7 +5516,7 @@ def run_self_test(work: Path) -> int:
         with services(store) as entries:
             service_entry(entries, "example.test")["refused"] = {"when": "2026-12-23T07:00:00", "sign": "captcha", "note": ""}
         before = (store / SERVICES_FILE).read_bytes()
-        use_store(store, paced=False)
+        use_store(store, make=False)
         _stopped.clear()
         _reserve(_last_openaire, OPENAIRE_INTERVAL, None, lambda: 100.0)
         stopped = raises(lambda: check_service("https://www.example.test/a"), "until the owner allows it\\.$")
@@ -5047,16 +5551,169 @@ def run_self_test(work: Path) -> int:
             keep_refusal(store, "two.test", "captcha", "another queue's")
             second = raises(lambda: _request("https://two.test/b", "the site"), "until the owner allows it")
             _reserve(_last_openaire, OPENAIRE_INTERVAL, None, None)   # one interval after the turn taken before the store was there
-        entries = read_services(store)
-        plan = temporary / "plan-meanwhile"
-        use_named_store(plan, True)
-        plan.mkdir()
-        apart = current_store() is None   # a plan makes no store and turns to none
-        use_store(None)
+            entries = read_services(store)
+            plan = temporary / "plan-meanwhile"
+            use_named_store(plan, True)
+            _stopped.clear()
+            planned = raises(lambda: _request("https://one.example.test/a", "the site"), "HTTP 403") and not plan.exists()
+            plan.mkdir()   # a plan makes no store, but keeps to one that another command makes meanwhile
+            end_store()
+        planned = planned and "HTTP 403" not in read_services(plan)["example.test"]["refused"]["note"] and _store == [None, True, None]
         _stopped.clear()
         _last_openaire[0] = 0.0
-        return (first and second and asked == ["https://one.example.test/a"] and len(entries["example.test"]["refusals"]) == 1 and not _unkept
-                and waits[:1] == [OPENAIRE_INTERVAL] and "openaire.eu" in entries and apart)
+        return (first and second and asked == ["https://one.example.test/a"] * 2 and len(entries["example.test"]["refusals"]) == 1 and not _unkept
+                and waits[:1] == [OPENAIRE_INTERVAL] and "openaire.eu" in entries and planned)
+
+    @check("own_interval", "a command waits out its own interval after a service was last asked or answered, also when the one that "
+                           "asked it takes a shorter one, and so does a plan; an answer told again after a stop moves nothing")
+    def _():
+        store, waits, moved, real = temporary / "own-interval", [], [0.0], time.time
+        store.mkdir()
+
+        def wait(seconds: float) -> None:
+            waits.append(seconds)
+            moved[0] += seconds
+
+        def api() -> float:   # what a new process waits before it asks the API
+            waits[:], _last_openaire[0] = [], 0.0
+            _reserve(_last_openaire, OPENAIRE_INTERVAL, None, None)
+            return sum(waits)
+        with mock.patch.object(time, "sleep", side_effect=wait), mock.patch.object(time, "time", side_effect=lambda: real() + moved[0]), \
+                mock.patch.object(sys, "stderr"):
+            use_store(store)
+            take_turn(store, "openaire.eu", 2, 3)   # the browser, at the owner's interval
+            after_turn = api()
+            take_turn(store, "openaire.eu", 2, 3)
+            moved[0] += 30   # a slow page
+            turn_ended(store, "openaire.eu", 2, 3)
+            use_store(store, make=False)
+            after_answer = api()
+            with services(store) as entries:   # written by an earlier version
+                entries["openaire.eu"].pop("asked")
+                entries["openaire.eu"]["next_at"] = 0.0
+            earlier = api()
+            ended = time.time()
+            turn_ended(store, "openaire.eu", 2, 3, ended, ended + 200)
+            once = read_services(store)
+            moved[0] += 60
+            turn_ended(store, "openaire.eu", 2, 3, ended, ended + 200)
+            again = read_services(store) == once
+        use_store(None)
+        _last_openaire[0] = 0.0
+        return (all(OPENAIRE_INTERVAL - 1 < seconds <= OPENAIRE_INTERVAL for seconds in (after_turn, after_answer)) and not earlier and again)
+
+    @check("imported_calls", "a program that imports this module and never names the store sends nothing to a service that the store "
+                             "holds as refused, and what it named before stays named after")
+    def _():
+        store, new, asked = temporary / "imported", temporary / "imported-new", []
+        store.mkdir()
+        for service in ("openalex.org", "core.ac.uk", "openaire.eu", "semanticscholar.org", "arxiv.org"):
+            keep_refusal(store, service, "http-429", "another project's")
+        links = temporary / "imported-links.json"
+        links.write_text(json.dumps({"10.5555/new": ["https://one.example.test/a.pdf"]}), encoding="utf-8")
+
+        def fake_open(request, timeout=60):
+            asked.append(request.full_url)
+            raise urllib.error.HTTPError(request.full_url, 403, "Refused", {}, None)
+        told, stopped = [], []
+        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open), mock.patch.object(module, "browser_get", side_effect=fake_open), \
+                mock.patch.object(module, "platform_key", return_value=""), mock.patch.object(time, "sleep"):
+            for call in (lambda: save_study("10.5555/new", store), lambda: save_study("10.5555/new", store, plan=True),
+                         lambda: save_linked(links, store), lambda: prefetch(["10.5555/new"], store), lambda: prefetch_arxiv(["2609.26532"], store)):
+                _stopped.clear()
+                try:
+                    stopped.append(call())
+                except StudyError as err:
+                    stopped.append("until the owner allows it" in str(err))
+            unasked, _stopped_before = not asked, _stopped.clear()
+            use_store(temporary / "another")
+            _on_refusal[0] = lambda service, code: told.append(service)
+            try:
+                raises(lambda: save_study("10.5555/new", new), "HTTP 403")
+                kept = _store == [temporary / "another", True, None] and told == ["openalex.org"] and not new.exists()
+            finally:
+                _on_refusal[0] = None
+                use_store(None)
+            _stopped.clear()
+            raises(lambda: save_study("10.5555/new", new), "HTTP 403")
+            kept = kept and bool(refusal_of(new, "openalex.org")) and _store == [None, True, None] and not _unkept
+            later = temporary / "imported-later"   # a store that is not there yet, whose refusal waits for it
+            use_named_store(later, False)
+            _unkept.append(("one.test", 403))
+            _stopped.clear()
+            raises(lambda: save_study("10.5555/new", new), "HTTP 403")
+            kept = kept and _unkept == [("one.test", 403)] and "one.test" not in read_services(new)
+            end_store()
+            kept = kept and bool(refusal_of(later, "one.test")) and not _unkept
+        _stopped.clear()
+        return (unasked and kept and stopped[:2] == [True, True] and "until the owner allows it" in stopped[2][0][2]
+                and stopped[3]["core_failed"] == stopped[3]["s2_failed"] == stopped[3]["openaire_failed"] == 1 and stopped[4]["arxiv_failed"] == 1)
+
+    @check("limit_told_at_once", "a search with other sources is told of a limit at once, also while another work waits it out for the "
+                                 "same service or the same platform")
+    def _():
+        store, asleep, go, real_sleep, told = temporary / "told-at-once", threading.Event(), threading.Event(), time.sleep, []
+        answers = {}
+        store.mkdir()
+
+        def sleep(seconds: float) -> None:
+            if seconds > 100:
+                asleep.set()
+                go.wait(20)
+                raise StudyError("woken")
+            real_sleep(seconds)
+
+        def ask(_: str) -> None:
+            take_turn(store, "api.core.ac.uk", 1)
+
+        def waits(call: Callable) -> threading.Thread:
+            asleep.clear()
+            waiter = threading.Thread(target=lambda: raises(call, "woken"))
+            waiter.start()
+            return waiter if asleep.wait(20) else None
+
+        def hurried(call: Callable) -> None:
+            _waiting.longest = 0.0
+            told.append(raises(call, "asks for none before") and not go.is_set())
+
+        def at_once(call: Callable) -> None:   # one that waited too would end only after go
+            hasty = threading.Thread(target=hurried, args=(call,))
+            hasty.start()
+            hasty.join(5)
+        use_store(store)
+        try:
+            with mock.patch.object(time, "sleep", side_effect=sleep):
+                for name, call in (("p.test", lambda: take_turn(store, "p.test", 1)),
+                                   ("core.ac.uk", lambda: batched(_last_core, answers, "10.5555/x", 5, ask, ask))):
+                    go.clear()
+                    rate_limited("https://{0}/".format(name), 429, 600.0, time.monotonic())
+                    waiter = waits(call)
+                    at_once(call)
+                    go.set()
+                    waiter.join(20)
+        finally:
+            use_store(None)
+        return told == [True, True]
+
+    @check("calls_at_once", "of several calls that a program makes from its threads, the last one to end lets the store go, and two "
+                            "stores at the same time are refused")
+    def _():
+        store, seen = temporary / "calls-at-once", []
+        store.mkdir()
+        first, second = keeping_to(store, plan=True), keeping_to(store)
+        first.__enter__()
+        second.__enter__()
+        other = raises(lambda: keeping_to(temporary / "calls-other").__enter__(), "once that has ended")
+        first.__exit__(None, None, None)
+        seen.append(list(_store))
+        second.__exit__(None, None, None)
+        seen.append(list(_store))
+        use_store(store)
+        with keeping_to(store):
+            pass
+        seen.append(_store[0])
+        use_store(None)
+        return other and seen == [[store, True, None], [None, True, None], store] and _keepers[0] == 0
 
     @check("refusal_kept_once", "a refusal reported again under its request's ID is kept once: it neither comes back after the owner "
                                 "allowed it nor takes the place of a newer one")
@@ -5089,14 +5746,14 @@ def run_self_test(work: Path) -> int:
             _stopped.clear()
             return raises(lambda: _request(url, "the site"), "HTTP 403|until the owner allows it")
         with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open):
-            use_store(store, paced=False)
+            use_store(store, make=False)
             planned = ask("https://one.example.test/a") and bool(refusal_of(store, "example.test"))
             use_store(store)
             answers = [ask("https://one.example.test/a"), ask("https://two.example.test/b")]
             entry = read_services(store)["example.test"]
             # A copy of the store without the lock file: a plan reads the stop and still makes nothing.
             (store / (SERVICES_FILE + ".lock")).unlink()
-            use_store(store, paced=False)
+            use_store(store, make=False)
             answers.append(ask("https://one.example.test/a"))
             unmade = [path.name for path in store.iterdir()] == [SERVICES_FILE]
             made, unkept = temporary / "kept-new", temporary / "kept-never"
@@ -5167,50 +5824,109 @@ def run_self_test(work: Path) -> int:
         another()
         return answer == b"answer" and seen == [True, "free"] and ARXIV_INTERVAL - 1 < left <= ARXIV_INTERVAL
 
-    @check("new_store_raced", "the first save in a new store that finds another command's work there writes nothing over it "
-                              "and asks to be run again")
+    @check("raced_saves", "a save that another one overtakes plans again from what the store holds now, asks no service twice and "
+                          "loses nothing the other wrote, in a new store too; one whose stored work was moved meanwhile finds it again")
     def _():
-        root, local, real = temporary / "raced", temporary / "raced.pdf", render_summary
+        root, local, real, calls = temporary / "raced", temporary / "raced.pdf", render_summary, []
         local.write_bytes(b"%PDF-1.4 the study\n%%EOF")
         save = lambda **more: save_study("10.1509/jmr.13.0350", root, **more)
-        saved = []
+        net = lambda: network({"doi:10.1509/jmr.13.0350": work_doi}, calls)
 
-        def overtaken(*args):   # another command saves the same work after this save was planned
-            if not saved:
-                saved.append(None)
-                save(want_document=False)
-                saved[:] = [{p: p.read_bytes() for p in root.rglob("*.*") if p.is_file()}]
-            return real(*args)
+        def overtaken_by(other: Callable, **options) -> dict:   # another save ends after this one was planned, before it writes
+            waiting = [other]
 
-        def first():
-            with mock.patch.object(module, "render_summary", side_effect=overtaken):
-                return save(add_files=(str(local),))
-        net = lambda: network({"doi:10.1509/jmr.13.0350": work_doi})
-        stopped = raises(lambda: run(net(), first), "meanwhile; run this save again")
-        kept = len(saved[0]) >= 2 and all(p.read_bytes() == data for p, data in saved[0].items())
-        again = run(net(), lambda: save(add_files=(str(local),)))["record"]["document"]
-        # Another command makes the store just as this save's turn begins: the turn takes the lock, and the save not again.
-        early, real_turn, real_lock, held_now = temporary / "raced-early", store_turn, locked, set()
+            def overtake(*args):
+                if waiting:
+                    waiting.pop()()
+                return real(*args)
 
-        @contextlib.contextmanager
-        def made_meanwhile(path, *args, **more):
-            path.mkdir()
-            with real_turn(path, *args, **more) as held:
-                yield held
+            def first():
+                with mock.patch.object(module, "render_summary", side_effect=overtake):
+                    return save(**options)
+            return run(net(), first)
+        first = overtaken_by(lambda: save(want_document=False), add_files=(str(local),))
+        asked = calls.count("OpenAlex")   # each of the two saves asked once
+        summary = first["directory"] / "SUMMARY_10.1509_jmr.13.0350.md"
 
-        @contextlib.contextmanager
-        def lock_once(path, *args):   # fails where the real lock would wait for itself without end
-            if path in held_now:
-                raise AssertionError("{0} is taken twice".format(path.name))
-            held_now.add(path)
+        def written_by_hand() -> None:
+            summary.write_text(summary.read_text(encoding="utf-8") + "\nRead and summarized meanwhile.\n", encoding="utf-8")
+        second = overtaken_by(written_by_hand, title="Valuable Virality: Given")
+        kept = "summarized meanwhile" in summary.read_text(encoding="utf-8") and second["record"]["title"] == "Valuable Virality: Given"
+        moved = overtaken_by(lambda: save(name="virality-moved"), title="Valuable Virality: Again")
+        # The files that a plan reads can go while it reads them: that is no failure of its own.
+        real_split, gone = split_summary, [None]
+
+        def vanish(body: str) -> str:
+            if gone:
+                gone.pop()
+                save(name="virality-again")
+                raise FileNotFoundError("moved away")
+            return real_split(body)
+
+        def reading() -> dict:
+            with mock.patch.object(module, "split_summary", side_effect=vanish):
+                return save(title="Valuable Virality: Last")
+        last = run(net(), reading)
+        folders = [folder.name for tree in TREES.values() for folder in work_folders(root / tree)]
+        root = temporary / "raced-name"   # the other one gives the same work a name of its own
+        named = overtaken_by(lambda: save(name="virality-first"), want_document=False)
+        folders += [folder.name for tree in TREES.values() for folder in work_folders(root / tree)]
+        failing = []
+
+        def fails(*args) -> None:
+            failing.append(None)
+            raise OSError("the disk is full")
+        with mock.patch.object(module, "_publish", side_effect=fails):   # its own failure to write is no reason to plan again
             try:
-                with real_lock(path, *args):
-                    yield
-            finally:
-                held_now.discard(path)
-        with mock.patch.object(module, "store_turn", new=made_meanwhile), mock.patch.object(module, "locked", new=lock_once):
-            result = run(net(), lambda: save_study("10.1509/jmr.13.0350", early, add_files=(str(local),)))
-        return stopped and kept and again and result["record"]["document"]
+                run(net(), lambda: save(title="Never written"))
+            except OSError as err:
+                failing.append(str(err))
+        return (first["existing"] and first["record"]["document"] and asked == 2 and kept
+                and moved["directory"].name == "virality-moved" and moved["record"]["title"] == "Valuable Virality: Again"
+                and last["directory"].name == "virality-again" and last["record"]["title"] == "Valuable Virality: Last"
+                and folders == ["virality-again", "virality-first"] and named["existing"] and failing == [None, "the disk is full"])
+
+    @check("store_held", "a reader of the whole store waits for the save that writes there, a writer waits for a program that has a "
+                         "file open, and a lock says that it waits only when that takes longer than a second")
+    def _():
+        store, seen, begun = temporary / "held", [], threading.Event()
+        store.mkdir()
+
+        def read() -> None:
+            begun.set()
+            seen.append(len(index_store(store)))
+        with store_held(store, write=True):
+            with store_held(store):   # the thread that holds it goes on
+                reader = threading.Thread(target=read)
+                reader.start()
+                begun.wait(10)
+                reader.join(0.3)
+                seen.append("written")
+        reader.join(10)
+        tries, naps = [PermissionError(), PermissionError(), None], []
+
+        def step(name: str) -> None:
+            said = tries.pop(0)
+            if said:
+                raise said
+            naps.append(name)
+        with mock.patch.object(time, "sleep", side_effect=naps.append):
+            _patiently(step, "done")
+        said = []
+        for seconds in (0.5, 1.5):
+            clock, holder = [0.0], locked(store / "other.lock", "held")
+            holder.__enter__()
+
+            def nap(length: float) -> None:
+                clock[0] += length
+                if clock[0] >= seconds and holder is not None:
+                    ends.pop()() if ends else None
+            ends = [lambda: holder.__exit__(None, None, None)]
+            with mock.patch.object(time, "sleep", side_effect=nap), mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]), \
+                    mock.patch.object(sys, "stderr", io.StringIO()) as stderr:
+                with locked(store / "other.lock", "another one has it"):
+                    said.append(stderr.getvalue().count("another one has it"))
+        return seen == ["written", 0] and naps == [0.1, 0.1, "done"] and said == [0, 1]
 
     @check("s2_supplement", "Semantic Scholar's open access PDF is tried after OpenAlex's copies and before CORE")
     def _():
@@ -5632,7 +6348,7 @@ def run_self_test(work: Path) -> int:
     def _():
         seen = []
 
-        def fake(url, label, accept=None, limit=None, extra=None, timeout=60):
+        def fake(url, label, accept=None, limit=None, extra=None, timeout=60, **_):
             seen.append((url, extra, timeout))
             raise StudyError("CORE request failed (HTTP 500).")
         with mock.patch.dict(os.environ, {"CORE_API_KEY": "core-secret"}), \
@@ -5654,7 +6370,7 @@ def run_self_test(work: Path) -> int:
             reads.append((Path(folder).name, name))
             return "record-core-key" if name == "core" else None
 
-        def fake(url, label, accept=None, limit=None, extra=None, timeout=60):
+        def fake(url, label, accept=None, limit=None, extra=None, timeout=60, **_):
             sent.append((url, extra))
             return b"{}", url, None
         try:
@@ -5734,8 +6450,7 @@ def run_self_test(work: Path) -> int:
         return (keyed[1] == [("CORE", "https://core.example/42.pdf"),
                              ("CORE API", "https://api.core.ac.uk/v3/outputs/42/download")]
                 and keyless[1] == [("CORE", "https://core.example/42.pdf")]
-                and fetched == (("pdf", fixture_pdf), "") and accepts[-2] == (CORE_DOWNLOAD.format(output=42),
-                                                                              PDF_ACCEPT))
+                and fetched == (("pdf", fixture_pdf), "") and accepts[1:] == [(CORE_DOWNLOAD.format(output=42), PDF_ACCEPT)])
 
     @check("check_keys", "--check-keys sends one request per platform with a key, reports PASS, FAIL with the reason "
                          "or no key, exits 1 on a failure, and never prints a key")
@@ -5745,7 +6460,7 @@ def run_self_test(work: Path) -> int:
         env = {"OPENALEX_API_KEY": "alex-secret", "CORE_API_KEY": "core-secret", "S2_API_KEY": ""}
         sent = []
 
-        def fake_request(url, label, accept=None, limit=None, extra=None, timeout=60, data=None):
+        def fake_request(url, label, accept=None, limit=None, extra=None, timeout=60, data=None, **_):
             sent.append((label, url, extra))
             if label == "CORE":
                 raise StudyError("CORE request failed (HTTP 401).")
@@ -5849,8 +6564,8 @@ def run_self_test(work: Path) -> int:
         fresh_arxiv()
         return sleeps == [ARXIV_INTERVAL - 1.0]
 
-    @check("arxiv_refusal_stops", "after arXiv refuses with HTTP 429, 403 or 503 no further arXiv request is sent in "
-                                  "the run, whatever Retry-After it gives")
+    @check("arxiv_refusal_stops", "after arXiv refuses with HTTP 429, 403 or 503 and names no wait, no further arXiv request "
+                                  "is sent in the run")
     def _():
         def attempt(answers: list, calls: int = 2) -> tuple:
             fresh_arxiv()
@@ -5890,8 +6605,8 @@ def run_self_test(work: Path) -> int:
         sent, _, outcomes = attempt([limited(), b"never sent"])
         stopped = (len(sent) == 1 and "limiting this IP address" in outcomes[0]
                    and "refused an earlier request in this run (HTTP 429)" in outcomes[1])
-        sent, sleeps, outcomes = attempt([limited(5.0), b"never sent"])
-        not_retried = len(sent) == 1 and 5.0 not in sleeps and "refused an earlier request" in outcomes[1]
+        sent, _, outcomes = attempt([Refused("arXiv request failed (HTTP 403).", 403, 5.0), b"never sent"])
+        not_retried = len(sent) == 1 and "refused an earlier request" in outcomes[1]
         sent, _, outcomes = attempt([Refused("arXiv request failed (HTTP 403).", 403), b"never sent"])
         denied = len(sent) == 1 and "(HTTP 403)" in outcomes[1]
         fresh_arxiv()
@@ -6055,13 +6770,11 @@ def run_self_test(work: Path) -> int:
 
     results = []
     no_browser = mock.patch.object(module, "_browser_page", side_effect=AssertionError("the self-test started a browser"))
-    no_pause = mock.patch.object(module, "pause_before_work", return_value=0.0)  # no check waits between its saves
-    no_mark = mock.patch.object(module, "mark_work_done")
     try:
         no_browser.start()
-        no_pause.start()
-        no_mark.start()
         for code, detail, func in checks:
+            for kept in (_core_cache, _s2_cache, _openaire_cache, _paused, _last_sites):
+                kept.clear()   # no check starts with what another one was told
             try:
                 outcome = func()
             except Exception as exc:  # an exception fails only its own check
@@ -6070,8 +6783,6 @@ def run_self_test(work: Path) -> int:
             results.append(("skipped" if outcome is None else "passed" if outcome else "failed", code, detail))
     finally:
         no_browser.stop()
-        no_pause.stop()
-        no_mark.stop()
         if os.path.commonpath((os.path.realpath(work), os.path.realpath(temporary))) == os.path.realpath(work):
             shutil.rmtree(temporary, ignore_errors=True)
     for status, code, detail in results:

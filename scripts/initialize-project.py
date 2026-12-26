@@ -743,6 +743,10 @@ def check_places(plan: Plan) -> None:
     placed = [*plan.writes, *(location for location, _ in plan.links)]
     folders = {folder for path in (*plan.folders, *plan.venvs) for folder in (path, *path.parents)}
     folders.update(folder for path in placed for folder in path.parents)
+    for folder in plan.venvs:
+        above = next((path for path in (folder, *folder.parents) if os.path.lexists(path)), None)
+        if above is not None and not above.is_dir():
+            plan.conflict(above, "a file is where a folder of the project's venv must be; move it or give another folder")
     for path in placed:
         if path in folders:
             plan.conflict(path, "the plan makes both a folder and a file or link here; give one of them another place")
@@ -1307,15 +1311,22 @@ def with_name_prefix(manifest: Any, root: Path, prefix: str) -> tuple[Path, dict
     return new_root, None if updated == manifest else updated
 
 
-def our_missing_events(harness: str, raw: bytes) -> list[str] | None:
-    """The events at which a hook file, read as its harness reads it, does not run context_hooks.py; None when it never does."""
+def our_hooks_problem(harness: str, raw: bytes, root: Path, blocks: bool) -> str | None:
+    """What a hook file that runs context_hooks.py, read as its harness reads it, does not do for this project, "" when it does all;
+    None when it never runs that script."""
     try:
         data = json.loads(raw.decode("utf-8"))
     except ValueError:
         return None
     if not isinstance(data, dict) or not V.HOOK_CHECKER.mentions_script(data.get("hooks")):
         return None
-    return V.HOOK_CHECKER.missing_events(harness, data)
+    if missing := V.HOOK_CHECKER.missing_events(harness, data, root):
+        return f"its hooks do not run this project's context_hooks.py at {', '.join(missing)}"
+    state = V.HOOK_CHECKER.git_hook(harness, data, root)
+    if state == ("on" if blocks else "off"):
+        return ""
+    does = {"on": "refuse Git changes", "off": "let agents change Git"}.get(state, "do not see every shell command, so they refuse no Git change")
+    return f"its hooks {does}, but git_blocks is {json.dumps(blocks)} for this project"
 
 
 def plan_hooks(plan: Plan, manifest: dict[str, Any], hooked: list[str]) -> None:
@@ -1328,9 +1339,13 @@ def plan_hooks(plan: Plan, manifest: dict[str, Any], hooked: list[str]) -> None:
             continue
         # The manifest can name the same file for the agent's settings, which are planned already and stay in it.
         planned = next((key for key in plan.writes if V.same_path(key, path)), None)
-        pending = plan.writes[planned] if planned is not None else None
-        action, _, data, detail = V.HOOK_CHECKER.install_plan(harness, plan.root.resolve(), False,
-                                                              git_changes=not V.git_blocks(manifest), pending=pending)
+        if planned is not None and os.path.normcase(planned) != os.path.normcase(path):   # each write would put a file in the link's place
+            plan.conflict(path, f"a link makes this the same file as {plan.label(planned)}, which setup writes too; name one path for both "
+                                "in the manifest, or remove the link")
+            continue
+        pending, blocks = plan.writes[planned] if planned is not None else None, V.git_blocks(manifest)
+        flag = "" if blocks else f" {V.GIT_FLAG}"
+        action, _, data, detail = V.HOOK_CHECKER.install_plan(harness, plan.root.resolve(), False, git_changes=not blocks, pending=pending)
         if data is not None:
             plan.writes.pop(planned, None)   # so that it is still written last
             plan.writes[path] = data
@@ -1339,12 +1354,11 @@ def plan_hooks(plan: Plan, manifest: dict[str, Any], hooked: list[str]) -> None:
         if action == "KEEP":
             plan.act("KEEP", path, detail)
             continue
-        missing = our_missing_events(harness, path.read_bytes() if pending is None and path.is_file() else pending or b"")
-        if missing:
-            plan.conflict(path, f"its hooks run context_hooks.py, but not at {', '.join(missing)}; compare them with check_hooks.py "
-                                f"--print-expected {harness}, replace them with --install {harness} --replace --apply, or leave "
-                                f"{harness} out of context.hook_clients")
-        elif missing is not None:
+        problem = our_hooks_problem(harness, path.read_bytes() if pending is None and path.is_file() else pending or b"", plan.root, blocks)
+        if problem:
+            plan.conflict(path, f"{problem}; compare them with check_hooks.py --print-expected {harness}{flag}, replace them with "
+                                f"--install {harness}{flag} --replace --apply, or leave {harness} out of context.hook_clients")
+        elif problem is not None:
             plan.act("KEEP", path, "it already runs context_hooks.py at every event; check_hooks.py compares each handler")
         else:
             plan.conflict(path, f"setup cannot add the project's hooks: {detail.rpartition(';')[0]}; put that right, or leave "
@@ -1808,21 +1822,46 @@ def run_self_test(work: Path) -> int:
         def conflict(found: tuple[list[str], list[str], bytes], words: str) -> bool:
             return not found[0] and not found[2] and len(found[1]) == 1 and words in found[1][0]
 
-        ours = {harness: json_bytes(V.HOOK_CHECKER.expected(harness, temporary / "elsewhere")) for harness in V.HOOK_FILES}
-        part = {harness: json_bytes({"hooks": {"PreToolUse": json.loads(ours[harness])["hooks"]["PreToolUse"]}}) for harness in ours}
+        def ours(harness: str, name: str, changes: bool = False) -> bytes:   # with a timeout of the owner's own
+            return json_bytes(V.HOOK_CHECKER.expected(harness, temporary / name, None, changes)).replace(b'"timeout": 10', b'"timeout": 20')
+        part = {harness: json_bytes({"hooks": {"PreToolUse": json.loads(ours(harness, "hook-part"))["hooks"]["PreToolUse"]}}) for harness in V.HOOK_FILES}
+        only_bash = json.loads(ours("claude", "hook-bash"))
+        only_bash["hooks"]["PreToolUse"][0]["matcher"] = "Bash"
+        # Two paths of one file: a link beside the folder that holds the hooks.
+        linked = temporary / "hook-linked"
+        (linked / ".claude").mkdir(parents=True)
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(linked / ".claude"), str(linked / "same"))
+        else:
+            (linked / "same").symlink_to(linked / ".claude", target_is_directory=True)
+        two = Plan(root=linked, writes={linked / "same" / "settings.local.json": b"{}\n"})
+        plan_hooks(two, {}, ["claude"])
         settings = hook_plan("hook-settings", "claude", json_bytes({"permissions": {"allow": ["Read"]}}))
         (temporary / "hook-folder" / V.HOOK_FILES["codex"]).mkdir(parents=True)
         off = [hook_plan("hook-off", harness, blocks=False)[2] for harness in V.HOOK_FILES]
         checks = {
             "other settings stay": settings[0] == ["UPDATE"] and set(json.loads(settings[2])) == {"permissions", "hooks"},
-            "our earlier hooks stay": all(hook_plan("hook-ours", harness, ours[harness]) == (["KEEP"], [], b"") for harness in ours),
-            "our hooks at some events only": all(conflict(hook_plan("hook-part", harness, part[harness]), "not at SessionStart, UserPromptSubmit, "
+            "our earlier hooks stay": all(hook_plan("hook-ours", harness, ours(harness, "hook-ours", off), not off) == (["KEEP"], [], b"")
+                                          for harness in V.HOOK_FILES for off in (False, True)),
+            "our hooks for another folder": all(conflict(hook_plan("hook-moved", harness, ours(harness, "elsewhere")), "do not run this project's")
+                                                for harness in V.HOOK_FILES),
+            "our hooks with another Git policy": all(conflict(hook_plan("hook-git", harness, ours(harness, "hook-git", blocks), blocks), words)
+                                                     and hook_plan("hook-git", harness, ours(harness, "hook-git", blocks), blocks)[1][0].count(
+                                                         f"{harness} {V.GIT_FLAG}") == (0 if blocks else 2)
+                                                     for harness in V.HOOK_FILES for blocks, words in (
+                                                         (True, "let agents change Git, but git_blocks is true"), (False, "refuse Git changes, but git_blocks is false"))),
+            "our hooks for one shell": conflict(hook_plan("hook-bash", "claude", json_bytes(only_bash)), "do not see every shell command"),
+            "one file under two paths": two.conflicts == [
+                ".claude/settings.local.json: a link makes this the same file as same/settings.local.json, which setup writes too; name one path for "
+                "both in the manifest, or remove the link"] and list(two.writes) == [linked / "same" / "settings.local.json"],
+            "our hooks at some events only": all(conflict(hook_plan("hook-part", harness, part[harness]), "at SessionStart, UserPromptSubmit, "
                                                           "PostToolUse, Stop, PreCompact, PostCompact, SessionEnd;") for harness in part),
-            "our hooks that stop": conflict(hook_plan("hook-stop", "codex", stop_hook("python context/scripts/context_hooks.py")), "not at SessionStart"),
+            "our hooks that stop": conflict(hook_plan("hook-stop", "codex", stop_hook("python context/scripts/context_hooks.py")), "at SessionStart"),
             "other hooks": all(conflict(hook_plan("hook-other", harness, stop_hook("echo done")), f"leave {harness} out of")
                                for harness in V.HOOK_FILES),
             "not JSON": conflict(hook_plan("hook-broken", "claude", b"{"), "not valid JSON"),
-            "our earlier hooks behind a byte order mark": conflict(hook_plan("hook-mark", "claude", b"\xef\xbb\xbf" + ours["claude"]), "differ"),
+            "our earlier hooks behind a byte order mark": conflict(hook_plan("hook-mark", "claude", b"\xef\xbb\xbf" + ours("claude", "hook-mark")), "differ"),
             "a folder in its place": conflict(hook_plan("hook-folder", "codex"), "a folder is where"),
             "a space": conflict(hook_plan("hook space", "codex"), "a space") and hook_plan("hook space", "claude")[0] == ["CREATE"],
             "Git blocks off": all(V.GIT_FLAG.encode() in data for data in off) and V.GIT_FLAG.encode() not in settings[2],

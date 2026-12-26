@@ -68,16 +68,19 @@ def self_test(folder: Path, expect: P.Expect) -> None:
            and "VsDevShell" not in settings[V.WINDOWS_PROFILES]["Project PowerShell"]["args"][-1],
            "without --venv the workspace's interpreter names the venv; --plain leaves the developer shell out")
 
-    outcomes = []   # VS Code also takes the venv's folder; a bare python or another folder names no venv
-    for name, named in (("folder", str(venv)), ("programs", str(Path(V.venv_interpreter(str(venv))).parent)), ("bare", "python"),
+    # VS Code also takes the venv's folder; a bare python or another folder names no venv.
+    outcomes, own = [], Path(V.venv_interpreter(str(venv)))
+    version = own.with_name("python3.12" + own.suffix)
+    version.write_bytes(b"")
+    for name, named in (("folder", str(venv)), ("programs", str(own.parent)), ("version", str(version)), ("bare", "python"),
                         ("other-folder", str(folder))):
         root = P.sample_project(folder / f"inferred-{name}", {"python.defaultInterpreterPath": named})
         status, _ = P.attempt(build, root, parse_args(["--plain"]))
         settings = P.read_json(root / P.DEFAULT_WORKSPACE)["settings"]
         outcomes.append((status, settings.get(V.WINDOWS_TERMINAL_ENV, {}).get("PROJECT_PYTHON_VENV"),
                          settings["python.defaultInterpreterPath"] == named))
-    expect("venv_from_folder", outcomes == [(0, str(venv), True)] * 2 + [(2, None, True)] * 2,
-           f"a workspace that names the venv by its folder names it for the terminal too {outcomes}")
+    expect("venv_from_folder", outcomes == [(0, str(venv), True)] * 3 + [(2, None, True)] * 2,
+           f"a workspace that names the venv by its folder or its python3.12 names it for the terminal too {outcomes}")
 
     # VS Code names a workspace folder without a name after the folder itself, and so does a setting that refers to it.
     root = P.sample_project(folder / "unnamed", {"python.defaultInterpreterPath": V.venv_interpreter("${workspaceFolder:Sample}/.venv")})

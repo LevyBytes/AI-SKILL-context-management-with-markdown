@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -75,6 +76,19 @@ def self_test(folder: Path, expect: P.Expect) -> None:
     outside, _ = P.attempt(build, root, parse_args(["--workspace", "../other.code-workspace"]))
     expect("workspace_choice", several == 2 and outside == 2 and not (root.parent / "other.code-workspace").exists(),
            "several workspace files need --workspace, and one outside the project is refused")
+    # The only workspace file stands in a folder that a link in the project leads to.
+    root, elsewhere = folder / "linked" / "Sample", folder / "elsewhere"
+    root.mkdir(parents=True)
+    elsewhere.mkdir()
+    (elsewhere / "theirs.code-workspace").write_text("not JSON", encoding="utf-8")
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(elsewhere), str(root / "link"))
+    else:
+        (root / "link").symlink_to(elsewhere, target_is_directory=True)
+    status, lines = P.attempt(build, root, parse_args([]), apply=False)
+    expect("workspace_behind_link", status == 2 and "is outside the project folder" in lines[-1],
+           f"a workspace file that a link reaches outside the project is refused before it is read ({lines[-1:]})")
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:

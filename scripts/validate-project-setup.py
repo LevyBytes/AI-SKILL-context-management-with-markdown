@@ -282,9 +282,12 @@ def check_codex_tmpdir(report: Report, shell_set: dict[str, Any], expected: str)
 
 def interpreter_path(path: str | Path) -> str:
     """An interpreter's path with its folders resolved but the file itself not followed: a venv's python can be a
-    symbolic link to the base Python, and each one selects its own environment."""
+    symbolic link to the base Python, and each one selects its own environment. A venv's python3 or python3.12 is its python."""
     folder, name = os.path.split(os.path.abspath(os.fspath(path)))
-    return os.path.normcase(os.path.normpath(os.path.join(os.path.realpath(folder), name)))
+    folder = os.path.realpath(folder)
+    if os.path.isfile(os.path.join(folder, name)) and os.path.isfile(os.path.join(os.path.dirname(folder), "pyvenv.cfg")):
+        name = re.sub(r"^python\d[\d.]*(?=(?:\.exe)?$)", "python", name)
+    return os.path.normcase(os.path.normpath(os.path.join(folder, name)))
 
 
 def named_interpreter(value: str) -> str:
@@ -840,14 +843,14 @@ def git_denials() -> list[str]:
 def check_git_hook(report: Report, harness: str, relative: str, data: Any, manifest: dict[str, Any], root: Path) -> None:
     """Whether an installed hook file does to Git commands what the manifest's git_blocks says."""
     code, blocked = f"git_blocks_{harness}", manifest.get("git_blocks", True) is not False
-    state = HOOK_CHECKER.git_hook(harness, data)
+    state = HOOK_CHECKER.git_hook(harness, data, root)
     # First the scripts: context_hooks.py loads git_guard.py whether the blocks are on or off.
     if problem := HOOK_CHECKER.git_scripts_problem(root / "context" / "scripts"):
         report.fail(code, f"{problem}, so the hook cannot do its work; copy the skill's scripts again with copy_tools.py")
     elif blocked != (state == "on"):
         flag, does = "" if blocked else f" {GIT_FLAG}", {
             "on": "still refuses Git changes", "off": "lets agents change Git",
-            "none": "has no PreToolUse handler that runs context_hooks.py, with its options, for every shell tool, so it refuses "
+            "none": "has no PreToolUse handler that runs this project's context_hooks.py, with its options, for every shell tool, so it refuses "
                     "no Git command"}
         report.fail(code, f"git_blocks is {json.dumps(blocked)} for this project, but {relative} {does[state]}; once the "
                           f"owner approves, run {hook_command(manifest)} --install {harness}{flag} --replace --apply")
@@ -932,9 +935,9 @@ def check_hook_setup(report: Report, manifest: dict[str, Any], root: Path, clien
             continue
         hooks = data.get("hooks") if isinstance(data, dict) else None
         if "context_hooks.py" in json.dumps(hooks or {}):   # without the hooks at session start, an agent gets no task and no rules
-            missing = HOOK_CHECKER.missing_events(harness, data)
+            missing = HOOK_CHECKER.missing_events(harness, data, root)
             if missing and harness in wanted:
-                report.fail(code, f"{relative} runs context_hooks.py, but not at {', '.join(missing)}; once the owner approves, run "
+                report.fail(code, f"{relative} does not run this project's context_hooks.py at {', '.join(missing)}; once the owner approves, run "
                                   f"{hook_command(manifest)} --install {harness}{flag} --replace --apply")
             else:
                 report.pass_(code, f"{relative} runs context_hooks.py; check_hooks.py compares each handler and whether they fire")
@@ -2944,8 +2947,11 @@ def run_self_test(work: Path) -> int:
         rows.update({"on, but no PreToolUse": hook_rows(), "off, no PreToolUse": hook_rows(git_blocks=False)})
         (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(b"SessionStart", b"Other"))
         some = [hook_rows(context={"hook_clients": clients})["hooks_codex"] for clients in (["codex-cli"], [])]
+        (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(b"--project-root .", b"--project-root ../moved"))
+        rows["on, for another folder"] = hook_rows()
+        some.append(rows["on, for another folder"]["hooks_codex"])
         (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(
-            b"context/scripts/context_hooks.py", b"'x " + GIT_FLAG.encode() + b"/context/scripts/context_hooks.py'"))
+            b"context/scripts/context_hooks.py", b"'x " + GIT_FLAG.encode() + b"/../context/scripts/context_hooks.py'"))
         rows["on, flag in a path"] = hook_rows()
         (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(options, b""))
         rows["on, without options"] = hook_rows()
@@ -2959,12 +2965,12 @@ def run_self_test(work: Path) -> int:
         (hook_root / ".codex" / "hooks.json").write_bytes(handler)
         said = {name: value.get("git_blocks_codex") for name, value in rows.items()}
         (summary.pass_ if said == {"unguarded": "failed", "off, still refusing": "failed", "no hooks": "warning",
-                                   "on, but no PreToolUse": "failed", "off, no PreToolUse": "skipped", "on, flag in a path": "passed",
+                                   "on, but no PreToolUse": "failed", "off, no PreToolUse": "skipped", "on, flag in a path": "passed", "on, for another folder": "failed",
                                    "on, without options": "failed",
                                    "on, but allowed": "failed", "off": "skipped", "off, broken guard": "failed"} else summary.fail)(
             "git_block_rows", f"the hook file and the manifest must agree on whether agents may change Git ({said})")
-        (summary.pass_ if some == ["failed", "passed"] and rows["on, but no PreToolUse"]["hooks_codex"] == "failed" else summary.fail)(
-            "hook_events", f"a hook file that the manifest asks for and that leaves an event out fails ({some})")
+        (summary.pass_ if some == ["failed", "passed", "failed"] and rows["on, but no PreToolUse"]["hooks_codex"] == "failed" else summary.fail)(
+            "hook_events", f"a hook file that the manifest asks for and that leaves an event out, or serves another folder, fails ({some})")
         from unittest.mock import patch
         original_read = Path.read_bytes
         attempts = []

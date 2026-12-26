@@ -258,9 +258,9 @@ def check_copy(record: dict, data: bytes, source: str = "", version: Optional[st
     stamps = {re.sub(r"v\d+$", "", a.lower()) for a in front["arxiv"]}
     same_id = bool(own_doi and own_doi in dois) or bool(own_arxiv and own_arxiv in stamps)
     other_arxiv = bool(own_arxiv and stamps and own_arxiv not in stamps)
-    # Another DOI speaks against the copy, except arXiv's, which names the preprint of the same work, and the start of the
-    # record's own, cut off where a line ends.
-    others = sorted(d for d in dois if not d.startswith("10.48550/") and not own_doi.startswith(d))
+    # Another DOI speaks against the copy, except arXiv's, which names the preprint of the same work, and in a PDF the start
+    # of the record's own, cut off where a line ends. A web page states its DOI whole.
+    others = sorted(d for d in dois if not d.startswith("10.48550/") and not (front["format"] == "pdf" and own_doi.startswith(d)))
     other_doi = bool(own_doi and others and not same_id)
     result["id"] = "same" if same_id else "another arXiv ID" if other_arxiv else "another DOI" if other_doi else "not shown"
 

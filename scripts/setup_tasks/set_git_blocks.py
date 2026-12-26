@@ -31,7 +31,7 @@ def hook_state(root: Path, harness: str) -> tuple[str, str]:
         copy = f'python scripts/setup_tasks/add_context.py --project-root "{root}" --harness {harness} --apply'
     install = f'python "{scripts / "check_hooks.py"}" --project-root "{root}" --install {harness}'
     data = P.V.strict_json(path.read_bytes(), path.name) if path.is_file() else {}
-    state, problem = P.V.HOOK_CHECKER.git_hook(harness, data), P.V.HOOK_CHECKER.git_scripts_problem(scripts)
+    state, problem = P.V.HOOK_CHECKER.git_hook(harness, data, root), P.V.HOOK_CHECKER.git_scripts_problem(scripts)
     if state == "on" and problem:
         return "OPEN", f"{harness}: {problem}, so its hook refuses no Git command. Once the owner approves, run {copy}"
     if state == "on":   # the file alone does not show that the agent runs it
@@ -40,7 +40,7 @@ def hook_state(root: Path, harness: str) -> tuple[str, str]:
                         f"{trusted}, which check_hooks.py checks")
     ours = "context_hooks.py" in json.dumps(data)   # replaced; anyone else's hooks are left for the owner to compare
     what = f"its hook file lets agents change Git, with {P.V.GIT_FLAG}" if state == "off" else (
-        "its hook file has no PreToolUse handler that runs context_hooks.py, with its options, for every shell tool" if ours
+        "its hook file has no PreToolUse handler that runs this project's context_hooks.py, with its options, for every shell tool" if ours
         else "no hook refuses Git commands")
     return "OPEN", (f"{harness}: {what}. Once the owner approves, run {f'{copy}, then ' if problem else ''}{install}"
                     f"{' --replace' if ours else ''} --apply")
@@ -83,8 +83,8 @@ def self_test(folder: Path, expect: P.Expect) -> None:
     (root / "AGENTS.md").write_text("# Router\n", encoding="utf-8", newline="\n")
     scripts, hooks = root / "context" / "scripts", root / P.V.HOOK_FILES["codex"]
 
-    def hook_file(event: str, flag: str = "") -> bytes:
-        handler = {"type": "command", "command": f"python context_hooks.py --harness codex --project-root . {flag}".strip()}
+    def hook_file(event: str, flag: str = "", at: str = ".") -> bytes:
+        handler = {"type": "command", "command": f"python {at}/context/scripts/context_hooks.py --harness codex --project-root {at} {flag}".strip()}
         return P.I.json_bytes({"hooks": {event: [{"hooks": [handler]}]}})
     steps = [said(root, "codex")]
     hooks.parent.mkdir()
@@ -100,12 +100,14 @@ def self_test(folder: Path, expect: P.Expect) -> None:
     steps.append(said(root, "codex"))
     hooks.write_bytes(hook_file("Stop"))
     steps.append(said(root, "codex"))
-    expect("hook_states", [line.split()[0] for line in steps] == ["OPEN", "OPEN", "OPEN", "KEEP", "OPEN", "OPEN"]
+    hooks.write_bytes(hook_file("PreToolUse", at="../moved"))   # as in a project that was moved
+    steps.append(said(root, "codex"))
+    expect("hook_states", [line.split()[0] for line in steps] == ["OPEN", "OPEN", "OPEN", "KEEP", "OPEN", "OPEN", "OPEN"]
            and "copy_tools.py" in steps[0] and "--install codex" in steps[0] and "copy_tools.py" in steps[1]
            and "--install" not in steps[1] and "copy_tools.py" in steps[2] and "are trusted" in steps[3]
            and all("--replace" in step and "copy_tools.py" not in step for step in steps[4:]),
-           "a hook that is missing, runs broken or older scripts, allows Git or reads no shell command is said, with the "
-           "command that fixes it")
+           "a hook that is missing, runs broken or older scripts or those of another folder, allows Git or reads no shell command "
+           "is said, with the command that fixes it")
     root = P.sample_project(folder / "refused")
     none, _ = P.attempt(build, root, parse_args([]))
     settings = root / P.SETTINGS_FILES["claude"]

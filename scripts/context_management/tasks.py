@@ -60,7 +60,7 @@ GIT_GLOBAL_VALUES = ("--git-dir=", "--work-tree=", "--namespace=")
 # Subcommand options that make Git run another program: grep's pager, ls-remote's upload-pack under its two names, and
 # the diff drivers and text converters a repository's settings name. Git also takes some of them cut short.
 GIT_RUNS_PROGRAM = ("--open-files-in-pager", "--upload-pack", "--ext-diff", "--textconv")
-GIT_BLOCKS = 2   # the version of the Git blocks: raise it here and in check_hooks.py, context_hooks.py and git_guard.py together, see check_hooks.py
+GIT_BLOCKS = 3   # the version of the Git blocks: raise it here and in check_hooks.py, context_hooks.py and git_guard.py together, see check_hooks.py
 GREP_PAGER = re.compile(r"-[^-efmABC]*O")   # -O alone or in a group such as -nO; e, f, m, A, B and C end a group
 GREP_VALUE = re.compile(r"-[^-efmABCO]*[ef]")   # -e or -f, alone or ending a group: the next argument is its value
 MARKER = "[context hooks]"

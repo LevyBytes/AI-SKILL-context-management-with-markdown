@@ -1,17 +1,36 @@
 # Research pacing
 
-Open when saving several studies in a row, or after a research platform refused a request, to see how the study script spaces its saves, slows down after a refusal and comes back to its normal pace
+Open when saving several studies at once, or after a research platform limited or refused a request, to see how the study script spaces its requests to each service, what pauses or stops a service, and why no service slows down another
 
-## The pause between saves
+## Every service has its own pace
 
-Between saves the [study script](../scripts/self_improvement/research/studies/study_fetch.py) pauses on its own, the way a person does who finds one study after another from a list: each save starts a random 25 to 50 seconds after the previous save in the same store ended, whether that save came from another run, the previous work of `--links` or a script that imports the study script. The store's `.study_fetch_last_save` file keeps when the last save ended, so separate runs keep the pause, and the script prints how long it waits. Saves in one store go one at a time, also from two projects: a save holds the store's `.study_fetch.lock` from its pause to its last file, and the next one says that it waits. A lock ends with its process, so a stopped save never blocks the store. The requests `--links` sends before its first save take a turn of their own, and a refusal of one of them counts like a refusal during a save. A random pause of that length is appropriate because one save can send a platform two or three requests, so saves 15 seconds apart still added up: on 2026-12-21 arXiv refused the fifth of a run of saves 18 to 25 seconds apart. Never get around the pause by pointing runs at another store.
+The [study script](../scripts/self_improvement/research/studies/study_fetch.py) has no pause between saves. Saves in one store run at the same time: those of separate commands, of separate projects and all the works of a `--links` list. A request waits only for the service it goes to:
 
-## Slowing down and coming back
+- **A platform's API:** the platform's own interval, at least twice as far apart as its published free limit allows, such as six seconds between arXiv's API requests, as [Research store](research-store.md#fetch-related-studies) lists.
+- **A page or a PDF from a site:** a random 25 to 50 seconds after the last one from the same site was answered, the way a person opens one study after another there. An interval that the owner set for the site with [the queue](study-queue.md) replaces it. A request to another site waits for nothing. On 2026-12-21 arXiv refused the fifth of a run of saves 18 to 25 seconds apart, so a site keeps this longer pause.
+- **A DOI's link:** doi.org only sends the request on, so it has no such pause; the site that the link leads to has its own turn.
 
-The pause also follows the answers, the way a client that backs off when a service limits it does, and the same file keeps that state across runs:
+A platform's API and its pages count as one service, so a request to the API also waits out a page that was just read there, in the queue's browser too. The store's `.study_services.json` keeps each service's next free time, so the pace holds across runs, projects and [the queue](study-queue.md). Several commands that wait for one service go one at a time, and each request to arXiv's API holds the store's `.study_arxiv.lock` from its turn to its answer. A command starts no sooner than its own interval after the service was last asked or answered, also when the command that asked it takes a shorter one. Before the store's folder is there, each command keeps only its own pace, so let the first save in a new store end before starting others. Never get around a pace by pointing runs at another store.
 
-- When a service refuses a request during a save, with HTTP 429, 403 or 503, the whole pause doubles for the saves that follow, both its shortest and its longest, so 50 to 100 seconds after one refusal and up to 200 to 400 seconds. Raising only the longest pause would still let a draw land on 25 seconds.
-- The pace that was refused is remembered. Each save without a refusal makes the pause 1.2 times shorter, but not shorter than 1.25 times the refused pace until a re-test 5 minutes after the refusal. From then on, a save at or below the refused pace that is not refused passes the re-test, and the refused pace is forgotten; one that is refused fails it, and the next re-test waits 10 minutes, then 20. At the slowest pace, 200 to 400 seconds, a save that ends before the re-test time changes nothing.
-- A `Retry-After` the service sent is the least time before the next save, up to an hour, never a reason to come back sooner.
+## A limit pauses one service
 
-So a store that met a refusal slows down and comes back on its own, without anyone having to remember it. A service that refuses gets no further request at all, at any of its hosts, and nothing is retried. The script also keeps each platform's own spacing, at least twice as far apart as its published free limit allows, such as six seconds between arXiv's API requests, as [Research store](research-store.md#fetch-related-studies) lists. Requests to arXiv's API also go one at a time across commands: each holds the store's `.study_arxiv.lock` from its turn to its answer. Those spacings hold across runs and projects too, from the store's `.study_services.json`, which also keeps the services that refused a request, in a run of the study script, with `--plan` too, or in [the queue](study-queue.md#stop-at-a-refusal); no run asks one of those, or waits for its turn, until the owner allows it. A platform's API and its pages count as one service, so a request to the API also waits out a visit in the queue's browser. A refusal in the very first run, before a save has made the store, makes the folder so that it can be kept there. A plan writes nothing else, takes no turn in the store, and makes no store: a refusal it meets before there is one is only printed.
+HTTP 429, or 503, with the time to wait in `Retry-After` or CORE's `X-RateLimit-Retry-After` is a limit. It pauses that service alone:
+
+- Nothing on the store asks the service before that time. Then the script sends the same request again by itself.
+- Every other service goes on at its own pace, and so does each work that does not need the paused one. A search for a study's copy tries its other sources first and waits for the paused one only when none of them has a copy.
+- A command waits up to an hour. A longer limit ends the request at once, and the message gives the time from which a new run can ask again.
+
+## A refusal stops one service
+
+These stop the service that answered, at all of its hosts, and no other one:
+
+- a limit that names no time to wait;
+- a second limit on the first request after the wait;
+- HTTP 403, or 503 without a time;
+- in the queue's browser, also a CAPTCHA, a sign-in page or an "unusual traffic" page.
+
+A stopped service gets no request, and nothing waits for its turn, until the owner allows it, as [Stop at a refusal](study-queue.md#stop-at-a-refusal) shows. The refusal is kept in `.study_services.json`, whether a run of the study script met it, with `--plan` too, or the queue. A refusal in the very first run, before a save has made the store, makes the folder so that it can be kept there. A plan takes its turns in a store that is there and keeps its refusals in it, and writes nothing else. It makes no store: a refusal it meets before there is one is only printed.
+
+## Writing at the same time
+
+A save holds the store's `.study_fetch.lock` only while it looks up which works there are and while it writes its files. When another save has changed the same work meanwhile, or taken the folder name it chose, it is planned again with the answers it already has, so no service is asked twice and nothing is overwritten. The lock ends with its process, so a stopped save never blocks the store.

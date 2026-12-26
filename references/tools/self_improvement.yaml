@@ -44,7 +44,7 @@ tools:
       offer: "python scripts/self_improvement/research/studies/study_queue.py offer --queue <queue> --work <number> --file <file> --from <source> [--copy-version {published|accepted manuscript|preprint|unknown}] [--keys <keys>] [--field <field>] [--name <name>] [--kind {documentation|opinion|study}]"
       page: "python scripts/self_improvement/research/studies/study_queue.py page --queue <queue> --work <number> [--file <file>] [--field <field>] [--name <name>] [--kind {documentation|opinion|study}] [--page-address {declared|served}]"
       ask: "python scripts/self_improvement/research/studies/study_queue.py ask --queue <queue> --work <number> --question <question> [--candidate <candidate>]... --recommend <recommend>"
-      decide: "python scripts/self_improvement/research/studies/study_queue.py decide --queue <queue> --work <number> --words <words> --then <then>"
+      decide: "python scripts/self_improvement/research/studies/study_queue.py decide --queue <queue> --work <number> --question <question> --words <words> --then <then>"
       allow: "python scripts/self_improvement/research/studies/study_queue.py allow --queue <queue> --service <service> --refusal <refusal> [--out-dir <out-dir>] --words <words>"
       interval: "python scripts/self_improvement/research/studies/study_queue.py interval --queue <queue> --service <service> --seconds <seconds> <seconds> --words <words>"
       note: "python scripts/self_improvement/research/studies/study_queue.py note --queue <queue> --work <number> --by {owner|agent} --note <note>"

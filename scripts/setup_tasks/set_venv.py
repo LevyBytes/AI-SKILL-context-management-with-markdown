@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -62,6 +63,21 @@ def self_test(folder: Path, expect: P.Expect) -> None:
     expect("folder_form", outcomes == [(0, True), (0, True), (2, True), (2, True)],
            f"a workspace that names the venv by its folder keeps that, and another venv's folder or a bare python is a conflict {outcomes}")
 
+    # A venv has its python under more names, each of which starts the same environment; another venv's python3 is another one.
+    outcomes = []
+    for number, (named, version) in enumerate(((venv, "3"), (venv, "3.12"), (other, "3"))):
+        alias = Path(re.sub(r"(?=(?:\.exe)?$)", version, V.venv_interpreter(str(named)), count=1))
+        alias.write_bytes(b"")
+        shown = P.sample_project(folder / f"alias-{number}", {"python.defaultInterpreterPath": str(alias)})
+        held = P.files(shown)
+        status, _ = P.attempt(build, shown, parse_args(["--venv", str(venv)]))
+        outcomes.append((status, P.files(shown) == held))
+        alias.unlink()
+        gone, _ = P.attempt(build, shown, parse_args(["--venv", str(venv)]))
+        outcomes.append((gone, P.files(shown) == held))
+    expect("interpreter_alias", outcomes == [(0, True), (2, True)] * 2 + [(2, True)] * 2,
+           f"a workspace that names the venv's python3 or python3.12 keeps that while it exists, and another venv's is a conflict {outcomes}")
+
     # VS Code names a workspace folder without a name after the folder itself.
     shown = P.sample_project(folder / "unnamed", {"python.defaultInterpreterPath": V.venv_interpreter("${workspaceFolder:Sample}/.venv")})
     P.I.stand_in_venv(shown / ".venv")
@@ -101,6 +117,14 @@ def self_test(folder: Path, expect: P.Expect) -> None:
            and (root / ".venv" / "pyvenv.cfg").is_file(),
            f"--create makes a missing venv, relative to the project, once ({missing}, {planned}, {made}, {again}, "
            f"{lines[-1:]})")
+    root = P.sample_project(folder / "occupied")
+    (root / "blocked").write_text("mine\n", encoding="utf-8", newline="\n")
+    before, said = P.files(root), []
+    for place in ("blocked/.venv", "blocked/more/.venv", "blocked", "new/more/.venv"):
+        status, lines = P.attempt(build, root, parse_args(["--venv", place, "--create"]), apply=False)
+        said.append((status, any(line.startswith("CONFLICT") and "blocked" in line for line in lines)))
+    expect("file_above_venv", said == [(2, True)] * 3 + [(0, False)] and P.files(root) == before,
+           f"a file where the venv or a folder above it must be is a conflict before anything is written ({said})")
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
