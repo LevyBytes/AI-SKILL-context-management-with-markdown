@@ -268,17 +268,39 @@ def load_toml(path: Path, inputs: Inputs, report: Report) -> Any:
 
 
 def compare(report: Report, code: str, actual: Any, expected: Any, detail: str) -> None:
-    if actual == expected:
+    if type(actual) is type(expected) and actual == expected:   # to Python, a settings file's 1 is also true
         report.pass_(code, detail)
     else:
         report.fail(code, f"{detail}; expected={expected!r}, actual={actual!r}")
 
 
+def check_codex_tmpdir(report: Report, shell_set: dict[str, Any], expected: str) -> None:
+    given = shell_set.get("TMPDIR")
+    compare(report, "codex_tmpdir", canonical(given) if isinstance(given, str) and given.strip() else "not set", expected,
+            "Codex TMPDIR matches the manifest, since its commands cannot write to /tmp")
+
+
 def interpreter_path(path: str | Path) -> str:
     """An interpreter's path with its folders resolved but the file itself not followed: a venv's python can be a
-    symbolic link to the base Python, and each one selects its own environment."""
+    symbolic link to the base Python, and each one selects its own environment. A venv's python3 or python3.12 is its python."""
     folder, name = os.path.split(os.path.abspath(os.fspath(path)))
-    return os.path.normcase(os.path.normpath(os.path.join(os.path.realpath(folder), name)))
+    folder = os.path.realpath(folder)
+    if os.path.isfile(os.path.join(folder, name)) and os.path.isfile(os.path.join(os.path.dirname(folder), "pyvenv.cfg")):
+        name = re.sub(r"^python\d[\d.]*(?=(?:\.exe)?$)", "python", name)
+    return os.path.normcase(os.path.normpath(os.path.join(folder, name)))
+
+
+def named_interpreter(value: str) -> str:
+    """The interpreter that python.defaultInterpreterPath names. VS Code takes a folder there too: for a venv's folder, or a
+    folder with an interpreter in it, this is that interpreter. Any other value, such as python, is returned as it is."""
+    if os.path.isabs(value) and os.path.isdir(value):
+        interpreter = venv_interpreter(value)
+        beside = os.path.join(value, os.path.basename(interpreter))
+        if os.path.isfile(os.path.join(value, "pyvenv.cfg")):
+            return interpreter
+        if os.path.isfile(beside):
+            return beside
+    return value
 
 
 def canonical_list(values: Iterable[Any]) -> list[str]:
@@ -484,9 +506,13 @@ MANAGED_CLAUDE_SETTINGS = (
     "permissions.blockWritesOutsideWorkingDirectories",
     "permissions.deny",
 )
+# The variables that give Codex's commands their temp folder. Off Windows most tools read TMPDIR alone, and without it
+# they would use /tmp, which exclude_slash_tmp keeps them from writing to.
+CODEX_TEMP_VARIABLES = ("TEMP", "TMP") if os.name == "nt" else ("TEMP", "TMP", "TMPDIR")
 MANAGED_CODEX_SETTINGS = (
     "sandbox_workspace_write.writable_roots",
     "sandbox_workspace_write.exclude_tmpdir_env_var",
+    "sandbox_workspace_write.exclude_slash_tmp",
     "sandbox_workspace_write.network_access",
     "shell_environment_policy.set.TEMP",
     "shell_environment_policy.set.TMP",
@@ -780,8 +806,59 @@ def project_skill_links(manifest: dict[str, Any]) -> list[dict[str, str]]:
     return [{"link": link, "target": target} for link, target in links.items()]
 
 
-# The hook file each harness reads. Setup never writes them: installing hooks needs the owner's approval.
+# The hook file each harness reads, which setup writes for the clients in context.hook_clients.
 HOOK_FILES = {"claude": ".claude/settings.local.json", "codex": ".codex/hooks.json"}
+HOOK_CLIENTS = ("claude", "codex-cli", "codex-vscode")
+
+
+def load_hook_checker() -> Any:
+    """The skill's own check_hooks.py, never Python from the project being checked."""
+    source = Path(__file__).resolve().parent / "context_management" / "check_hooks.py"
+    spec = importlib.util.spec_from_file_location("setup_hooks", source)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"check_hooks.py is missing from {source.parent}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+HOOK_CHECKER = load_hook_checker()
+GIT_FLAG = HOOK_CHECKER.GIT_FLAG   # what check_hooks.py writes in a hook file that turns the Git blocks off
+CLAUDE_SETTINGS_TEMPLATE = Path(__file__).resolve().parent.parent / "assets" / "claude-settings.template.json"
+
+
+def git_blocks(manifest: dict[str, Any]) -> bool:
+    """Whether agents are kept from Git and gh commands that change something: yes, unless git_blocks is false."""
+    value = manifest.get("git_blocks", True)
+    if not isinstance(value, bool):
+        raise ValueError("git_blocks must be true or false")
+    return value
+
+
+def git_denials() -> list[str]:
+    """The Git and gh commands that Claude Code's settings refuse while the blocks are on, from the settings template."""
+    return json.loads(CLAUDE_SETTINGS_TEMPLATE.read_text(encoding="utf-8"))["permissions"]["deny"]
+
+
+def check_git_hook(report: Report, harness: str, relative: str, data: Any, manifest: dict[str, Any], root: Path) -> None:
+    """Whether an installed hook file does to Git commands what the manifest's git_blocks says."""
+    code, blocked = f"git_blocks_{harness}", manifest.get("git_blocks", True) is not False
+    state = HOOK_CHECKER.git_hook(harness, data, root)
+    # First the scripts: context_hooks.py loads git_guard.py whether the blocks are on or off.
+    if problem := HOOK_CHECKER.git_scripts_problem(root / "context" / "scripts"):
+        report.fail(code, f"{problem}, so the hook cannot do its work; copy the skill's scripts again with copy_tools.py")
+    elif blocked != (state == "on"):
+        flag, does = "" if blocked else f" {GIT_FLAG}", {
+            "on": "still refuses Git changes", "off": "lets agents change Git",
+            "none": "has no PreToolUse handler that runs this project's context_hooks.py, with its options, for every shell tool, so it refuses "
+                    "no Git command"}
+        report.fail(code, f"git_blocks is {json.dumps(blocked)} for this project, but {relative} {does[state]}; once the "
+                          f"owner approves, run {hook_command(manifest)} --install {harness}{flag} --replace --apply")
+    elif not blocked:
+        report.skip(code, f"git_blocks is false in the manifest, so {harness} can commit, push and open pull requests")
+    else:
+        report.pass_(code, f"{relative} is set up to refuse Git and gh commands that change something; check_hooks.py checks "
+                           "whether it fires")
 
 
 def codex_home() -> Path:
@@ -800,22 +877,52 @@ def hook_command(manifest=None) -> str:
     return f"{executable} -X utf8 -I -B context/scripts/check_hooks.py --project-root ."
 
 
+def hook_harnesses(manifest: dict[str, Any], root: Path) -> list[str]:
+    """The declared harnesses whose hooks the manifest asks for: those that context.hook_clients names or, with no list,
+    all of them. So a project goes without hooks only when its manifest says so."""
+    context = manifest.get("context") or {}
+    clients, docs = context.get("hook_clients"), context.get("docs_folder")
+    if clients is not None and (not isinstance(clients, list) or any(name not in HOOK_CLIENTS for name in clients)):
+        raise ValueError("context.hook_clients must list clients from claude, codex-cli and codex-vscode")
+    wanted = [harness for harness in HOOK_FILES if harness in (manifest.get("providers") or {})
+              and (clients is None or any(name.startswith(harness) for name in clients))]
+    if wanted and isinstance(docs, str) and canonical(root / docs) != canonical(root / "context"):
+        raise ValueError(f"the hooks read context/ only, and context.docs_folder is {docs!r}: set context.hook_clients to "
+                         "[] for a project without hooks, or keep its documents in context/")
+    return wanted
+
+
 def check_hook_setup(report: Report, manifest: dict[str, Any], root: Path, clients=None) -> None:
-    """The owner's steps after setup: each harness's hook file and Codex's trust in the project. Until they are taken
-    the rows are not run, with the step that takes them, rather than failed; a hook file the harness cannot read
-    fails. check_hooks.py compares every handler and whether the hooks fire."""
+    """Each harness's hook file and Codex's trust in the project. A hook file that the manifest asks for and that is
+    missing, runs no hook of ours or cannot be read fails. The trust is the owner's step after setup, so it is not run
+    until it is given. check_hooks.py compares every handler and whether the hooks fire."""
     providers = manifest.get("providers") if isinstance(manifest.get("providers"), dict) else {}
     ignored = unselected(clients) if clients is not None else set()
-    for harness, relative in HOOK_FILES.items():
+    try:
+        wanted, files = hook_harnesses(manifest, root), HOOK_FILES
+    except ValueError as exc:
+        report.fail("hook_clients", str(exc))
+        wanted, files = [], {}
+    for harness, relative in files.items():
         if harness not in providers:
             continue
         code, path = f"hooks_{harness}", root / relative
+        if manifest.get("git_blocks", True) and not path.is_file() and harness not in wanted:
+            report.warn(f"git_blocks_{harness}", f"the manifest asks for no {harness} hook, so " + (
+                "only the deny entries in Claude's settings hold, and a Git command they do not name runs"
+                if harness == "claude" else "nothing refuses a Git command that Codex runs"))
         if code in ignored:
             report.skip(code, "client outside the requested scope")
             continue
-        install = f"once the owner approves, run {hook_command(manifest)} --install {harness} --apply"
+        flag = "" if manifest.get("git_blocks", True) else f" {GIT_FLAG}"
+        install = (f"run {hook_command(manifest)} --install {harness}{flag} --apply (a request to initialize the project "
+                   "covers it; at any other time the owner approves it first)")
         if not path.is_file():
-            report.not_run(code, f"{relative} is missing, so no {harness} hook runs; {install}")
+            if harness in wanted:
+                report.fail(code, f"{relative} is missing, so no {harness} hook runs and none refuses a Git command; {install}, "
+                                  f"or leave {harness} out of context.hook_clients for a project without its hooks")
+            else:
+                report.skip(code, f"context.hook_clients asks for no {harness} hook")
             continue
         try:
             data = json.loads(path.read_bytes().decode("utf-8"))
@@ -827,10 +934,18 @@ def check_hook_setup(report: Report, manifest: dict[str, Any], root: Path, clien
                               f"it ({exc}); {install}, which rewrites it")
             continue
         hooks = data.get("hooks") if isinstance(data, dict) else None
-        if "context_hooks.py" in json.dumps(hooks or {}):
-            report.pass_(code, f"{relative} runs context_hooks.py; check_hooks.py compares each handler and whether they fire")
+        if "context_hooks.py" in json.dumps(hooks or {}):   # without the hooks at session start, an agent gets no task and no rules
+            missing = HOOK_CHECKER.missing_events(harness, data, root)
+            if missing and harness in wanted:
+                report.fail(code, f"{relative} does not run this project's context_hooks.py at {', '.join(missing)}; once the owner approves, run "
+                                  f"{hook_command(manifest)} --install {harness}{flag} --replace --apply")
+            else:
+                report.pass_(code, f"{relative} runs context_hooks.py; check_hooks.py compares each handler and whether they fire")
+            check_git_hook(report, harness, relative, data, manifest, root)
+        elif harness in wanted:
+            report.fail(code, f"{relative} holds no hook that runs context_hooks.py; {install}")
         else:
-            report.not_run(code, f"{relative} holds no hook that runs context_hooks.py; {install}")
+            report.skip(code, f"context.hook_clients asks for no {harness} hook")
     if "codex" not in providers:
         return
     if "codex_project_trust" in ignored:
@@ -870,6 +985,12 @@ LAUNCHER_FINDERS = (
     'set "VSCODE_EXE=%ProgramFiles%\\Microsoft VS Code\\Code.exe"',
 )
 LAUNCHER_CODE_EXE = re.compile(r"(?:[A-Za-z]:\\|%[A-Za-z_][A-Za-z0-9_]*%\\)[^\"%\r\n]*\\Code\.exe", re.IGNORECASE)
+
+
+def launcher_relative(value: Any) -> str:
+    """A path beside the launcher as a CMD file writes it: with backslashes, and a % of its own doubled, since CMD would
+    otherwise read %NAME% in a folder's name as a variable."""
+    return str(value).replace("/", "\\").replace("%", "%%")
 
 
 def launcher_code_exe(contract: dict[str, Any]) -> str:
@@ -988,17 +1109,83 @@ def check_main_documents(root: Path, context: dict[str, Any], inputs: Inputs, re
         else:
             report.pass_(f"{kind}_documents", f"{lint.TOOL_FILE} documents lint clean: {lines[-1].removeprefix('SUMMARY').strip()}")
     try:
-        missing = []
-        for relative in require_mapping(context.get("router_targets"), "context.router_targets"):
+        # A router that imports another gets these links with the import, so only full routers are read.
+        imports = router_imports(context)
+        full = [name for name in require_mapping(context.get("router_targets"), "context.router_targets") if name not in imports]
+        links = {}
+        for relative in full:
             router = project_path(root, relative)
-            links = markdown_link_targets(inputs.read(router).decode("utf-8"), router, root)
-            missing.extend(f"{relative} -> {path.name}" for path in homes if path.is_file() and canonical(path) not in links)
+            links[relative] = markdown_link_targets(inputs.read(router).decode("utf-8"), router, root)
+        existing = [path for path in homes if path.is_file()]
+        if len(full) > 1 and context.get("router_parity") is None:
+            # Each agent has its own context, so one agent's router can leave out a document another one routes.
+            missing = [path.name for path in existing if not any(canonical(path) in found for found in links.values())]
+            passed = f"the routers differ, and between them they link {MAIN_NAMES}"
+        else:
+            missing = [f"{relative} -> {path.name}" for relative, found in links.items() for path in existing if canonical(path) not in found]
+            passed = f"every router links {MAIN_NAMES}"
         if missing:
             report.fail("main_document_routes", f"routers need links to the main documents: {missing}")
         else:
-            report.pass_("main_document_routes", f"every router links {MAIN_NAMES}")
+            report.pass_("main_document_routes", passed)
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         report.fail("main_document_routes", str(exc))
+
+
+OWN_SECTIONS = ("Current Objectives", "Resume State")  # each agent's own, unless context.router_parity names others
+
+
+def router_imports(context: dict[str, Any]) -> dict[str, str]:
+    """Each router that imports another one's shared sections instead of repeating them, with the router it imports."""
+    imports = require_mapping(context.get("router_imports") or {}, "context.router_imports")
+    if not imports:
+        return {}
+    targets = require_mapping(context.get("router_targets"), "context.router_targets")
+    parity = require_mapping(context.get("router_parity") or {}, "context.router_parity")
+    repeating = require_list(parity.get("routers") or [], "context.router_parity.routers")
+    for router, source in imports.items():
+        if not isinstance(source, str) or router not in targets or source not in targets:
+            raise ValueError(f"context.router_imports: {router} and the router it imports, {source}, must both be in context.router_targets")
+        if source in imports:
+            raise ValueError(f"context.router_imports: {router} imports {source}, which itself imports another router")
+        if router in repeating:
+            raise ValueError(f"{router} cannot be in both context.router_imports and context.router_parity.routers: "
+                             "it either imports the shared sections or repeats them")
+        if re.search(r"\s", source):
+            raise ValueError(f"context.router_imports: an import ends at the first space, so {source!r} cannot be imported")
+    return dict(imports)
+
+
+def import_line(router: Path, source: Path) -> str:
+    """The line that imports source into router. Gemini CLI puts the file's text in its place, and Antigravity, which
+    loads both files by itself, reads it as a mention of the file."""
+    return "@./" + os.path.relpath(source, router.parent).replace(os.sep, "/")
+
+
+def imported_files(text: str, router: Path) -> list[str]:
+    """The files Gemini CLI would put into a router's text. Like Gemini CLI, this skips code but not comments."""
+    plain = re.sub(r"(`+)[\s\S]*?\1", lambda code: "`" * len(code.group()), text)
+    return [canonical(router.parent / word) for word in re.findall(r"(?<!\S)@([./A-Za-z]\S*)", plain)]
+
+
+def import_problems(root: Path, router_name: str, source_name: str, own: list[str], inputs: Inputs) -> list[str]:
+    """What keeps a router from adding only its own sections to the shared ones it imports."""
+    router, source = project_path(root, router_name), project_path(root, source_name)
+    absent = [name for name, path in ((router_name, router), (source_name, source)) if not path.is_file()]
+    if absent:
+        return [f"{name} is missing" for name in absent]
+    text = inputs.read(router).decode("utf-8")
+    line = import_line(router, source)
+    count = imported_files(text, router).count(canonical(source))
+    problems = []
+    if count != 1 or line not in [item.strip() for item in visible_markdown_lines(text)]:
+        problems.append(f"{router_name} must import {source_name} once, with the line {line} outside code and comments "
+                        f"(imports found: {count})")
+    names = [name for name, _ in router_sections(text)]
+    shared = [name for name, _ in router_sections(inputs.read(source).decode("utf-8")) if name not in own]
+    problems.extend(f"{router_name} lacks its own section {name!r}" for name in own if name not in names)
+    problems.extend(f"{router_name} repeats the shared section {name!r}, which would load twice" for name in names if name in shared)
+    return problems
 
 
 def cli_only(manifest: dict[str, Any]) -> bool:
@@ -1014,6 +1201,11 @@ def cli_only(manifest: dict[str, Any]) -> bool:
             or set(require_mapping(context.get("router_targets"), "router targets")) != {"AGENTS.md"}):
         raise ValueError("codex-cli requires only Codex, AGENTS.md, no launcher and CLI hooks or no hooks")
     return True
+
+
+def shown_name(folder: str, prefix: str) -> str:
+    """A project's name as its window title, launcher and documents show it: the folder's name without the owner's prefix."""
+    return folder.removeprefix(prefix) or folder
 
 
 def machine_problems():
@@ -1051,12 +1243,7 @@ def combined_checks(report, root, clients):
     if "manifest_json" in report.failed_codes or not root.is_dir():
         report.not_run("live_hooks", "repair the manifest and project root first")
         return
-    # Load the skill's trusted checker, never Python from the candidate project.
-    source = Path(__file__).resolve().parent / "context_management" / "check_hooks.py"
-    spec = importlib.util.spec_from_file_location("setup_hooks", source)
-    checker = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(checker)
-    for status, name, detail, fix in checker.check(root, clients):
+    for status, name, detail, fix in HOOK_CHECKER.check(root, clients):
         code = "live_" + re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
         report.add({"PASS": "passed", "FAIL": "failed", "WARN": "not-run"}[status], code,
                    detail + (f". Next: {fix}" if fix else ""))
@@ -1099,6 +1286,8 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
         launcher_contract = require_mapping(manifest.get("launcher"), "launcher")
         path_policy = require_mapping(manifest.get("path_policy"), "path_policy")
         preservation = require_mapping(manifest.get("preservation"), "preservation")
+        router_imports(context)
+        blocked = git_blocks(manifest)
         cli = cli_only(manifest)
         if cli:
             if clients and set(clients) != {"codex-cli"}:
@@ -1157,6 +1346,12 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
     else:
         report.pass_("project_name_prefix", f"the project folder {folder_name!r} starts with project.name_prefix "
                      f"{name_prefix!r}" if name_prefix else "the project folder has no name prefix")
+    shown = {"workspace.window_title": workspace_contract.get("window_title"), "paths.launcher": paths.get("launcher")}
+    repeated = [name for name, value in shown.items() if name_prefix and isinstance(value, str)
+                and value.startswith((name_prefix, f"open_{name_prefix}"))]
+    if repeated:
+        report.warn("project_prefix_shown", f"{' and '.join(repeated)} repeat the prefix {name_prefix!r}, which belongs to the "
+                    f"project folder only; use {shown_name(folder_name, name_prefix)!r}")
     compare(
         report,
         "manifest_root_order",
@@ -1320,7 +1515,7 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
             else:
                 python_value = str(settings.get("python.defaultInterpreterPath", ""))
                 try:
-                    python_resolved = expand_workspace_value(python_value, workspace_folders)
+                    python_resolved = named_interpreter(expand_workspace_value(python_value, workspace_folders))
                     compare(
                         report,
                         "python_path_resolved",
@@ -1371,7 +1566,11 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
             except ValueError as exc:
                 report.fail("workspace_terminal", str(exc))
             else:
-                if terminal_settings is None:
+                if terminal_settings is None and os.name == "nt" and WINDOWS_DEFAULT_PROFILE not in settings:
+                    report.warn("workspace_terminal", "no Windows terminal profile is set up, so terminals open "
+                                "without the project's Python environment; add one with "
+                                "scripts/setup_tasks/set_terminal.py, or declare workspace.terminal in the manifest")
+                elif terminal_settings is None:
                     report.skip("workspace_terminal", "manifest declares no Windows terminal profile")
                 elif problems := terminal_problems(settings, terminal_settings):
                     report.fail("workspace_terminal", "; ".join(problems))
@@ -1401,11 +1600,19 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
             compare(report, "claude_write_block", permissions.get("blockWritesOutsideWorkingDirectories"), claude_contract.get("block_writes_outside"), "whether Claude blocks writes outside its access roots matches the manifest")
             actual_denials = require_list(permissions.get("deny"), "Claude deny")
             required_denials = require_list(claude_contract.get("required_denials"), "Claude required_denials")
-            missing_denials = [item for item in required_denials if item not in actual_denials]
+            wanted_denials = [*required_denials, *(git_denials() if blocked else [])]
+            missing_denials = [item for item in wanted_denials if item not in actual_denials]
             if missing_denials:
-                report.fail("claude_git_denials", f"Claude's settings lack denials the manifest requires: {missing_denials}")
+                shown = ", ".join(missing_denials[:4]) + (f" and {len(missing_denials) - 4} more" if len(missing_denials) > 4 else "")
+                report.fail("claude_git_denials", f"Claude's settings lack {len(missing_denials)} of the {len(wanted_denials)} "
+                            f"denials this project needs: {shown}. The skill's scripts/setup_tasks/set_git_blocks.py adds the Git "
+                            "blocks; only a manifest with git_blocks set to false goes without them")
+            elif not blocked:
+                report.skip("claude_git_denials", "git_blocks is false in the manifest, so Claude's settings need not stop agents "
+                            f"from changing Git; the {len(required_denials)} other denials the manifest requires are there")
             else:
-                report.pass_("claude_git_denials", "Claude's settings hold every Git and metadata denial the manifest requires")
+                report.pass_("claude_git_denials", f"Claude's settings hold all {len(wanted_denials)} denials this project needs, "
+                             "the Git blocks among them")
             try:
                 claude_settings = settings_contract(claude_contract.get("settings"), "providers.claude.settings", MANAGED_CLAUDE_SETTINGS)
                 if claude_settings is None:
@@ -1442,6 +1649,11 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
                 exclude_tmpdir_expected,
                 "Codex's exclude_tmpdir_env_var matches the manifest",
             )
+            if "exclude_slash_tmp" in codex_contract:   # a manifest from before the key says nothing about /tmp
+                if not isinstance(codex_contract["exclude_slash_tmp"], bool):
+                    raise ValueError("Codex manifest exclude_slash_tmp must be a boolean")
+                compare(report, "codex_exclude_slash_tmp", sandbox.get("exclude_slash_tmp"), codex_contract["exclude_slash_tmp"],
+                        "Codex's exclude_slash_tmp matches the manifest")
             configured_temp = shell_set.get("TEMP")
             configured_tmp = shell_set.get("TMP")
             manifest_temp = codex_contract.get("temp_dir")
@@ -1457,6 +1669,8 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
             expected_temp = canonical(manifest_temp)
             compare(report, "codex_temp", canonical(configured_temp), expected_temp, "Codex TEMP matches the manifest")
             compare(report, "codex_tmp", canonical(configured_tmp), expected_temp, "Codex TMP matches the manifest")
+            if "TMPDIR" in CODEX_TEMP_VARIABLES and codex_contract.get("exclude_slash_tmp") is True:
+                check_codex_tmpdir(report, shell_set, expected_temp)
             network_expected = codex_contract.get("network_access")
             if network_expected is None:
                 report.skip("codex_network", "manifest leaves Codex network access as a project decision")
@@ -1606,6 +1820,19 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
                     "router_parity",
                     f"routers share every section except their own {harness_sections}",
                 )
+
+        imports = router_imports(context)
+        if not imports:
+            report.skip("router_imports", "manifest declares no router that imports another")
+        else:
+            own_sections = [str(item) for item in (parity_value["harness_sections"] if parity_value else OWN_SECTIONS)]
+            import_failures = [problem for router_name, source_name in imports.items()
+                               for problem in import_problems(root, router_name, source_name, own_sections, inputs)]
+            if import_failures:
+                report.fail("router_imports", f"a router that imports another adds only its own sections: {import_failures}")
+            else:
+                report.pass_("router_imports", "each importing router has one import line and its own sections: "
+                             + ", ".join(f"{router_name} imports {source_name}" for router_name, source_name in imports.items()))
 
         checkpoints_value = context.get("checkpoints")
         if checkpoints_value is None:
@@ -1763,8 +1990,7 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
                 report.fail("launcher_lf", "launcher must use LF line endings without carriage returns")
             else:
                 report.pass_("launcher_lf", "launcher uses LF without carriage returns")
-            relative_workspace = str(workspace_relative_value).replace("/", "\\")
-            relative_temp = str(temp_relative_value).replace("/", "\\")
+            relative_workspace, relative_temp = launcher_relative(workspace_relative_value), launcher_relative(temp_relative_value)
             launcher_lines = [line.strip() for line in launcher_raw.splitlines() if line.strip()]
             executable_lines = [
                 line
@@ -1988,9 +2214,15 @@ def run_with_report(report_file: Path | None, body: Callable[[], int]) -> int:
     command = subprocess.list2cmdline(sys.orig_argv) if os.name == "nt" else shlex.join(sys.orig_argv)
     header = (f"command: {command}\npython: {sys.version.split()[0]} ({sys.executable})\n"
               f"finished: {datetime.now().astimezone().isoformat(timespec='seconds')}\nexit: {status}\n\n")
-    partial = target.with_name(target.name + ".partial")
-    partial.write_bytes((header + captured).replace("\r\n", "\n").encode("utf-8"))
-    os.replace(partial, target)
+    # A new name each time, so that nothing already there, such as a link that leads elsewhere, is written to.
+    partial = target.with_name(f"{os.urandom(8).hex()}.partial")   # short, since the target's own name can be as long as one may be
+    try:
+        with open(partial, "xb") as handle:
+            handle.write((header + captured).replace("\r\n", "\n").encode("utf-8"))
+        os.replace(partial, target)
+    except OSError:
+        partial.unlink(missing_ok=True)
+        raise
     return status
 
 
@@ -2003,19 +2235,6 @@ def emit(report: Report, prefix: str = "") -> None:
 def summary_line(report: Report) -> str:
     return (f"SUMMARY passed={report.count('passed')} failed={report.count('failed')} skipped={report.count('skipped')} "
             f"not-run={report.count('not-run')} warning={report.count('warning')}")
-
-
-DENIALS = [
-    "Edit(/.git/**)",
-    "Bash(git commit *)",
-    "Bash(git push *)",
-    "Bash(git reset *)",
-    "Bash(git add *)",
-    "PowerShell(git commit *)",
-    "PowerShell(git push *)",
-    "PowerShell(git reset *)",
-    "PowerShell(git add *)",
-]
 
 
 def write_json(path: Path, value: Any) -> None:
@@ -2175,21 +2394,24 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
             "permissions": {
                 "additionalDirectories": [str(path) for path in claude_roots],
                 "blockWritesOutsideWorkingDirectories": True,
-                "deny": [] if mutation == "single-root" else DENIALS,
+                "deny": {"single-root": [], "git-blocks-missing": [], "git-block-one-missing": git_denials()[1:]}.get(
+                    str(mutation), ["Read(/secret/**)", *git_denials()]),
             },
         },
     )
     quoted_roots = ", ".join(json.dumps(str(item)) for item in codex_roots)
     exclude_tmpdir = "false" if mutation == "codex-tmpdir-inheritance" else "true"
+    exclude_slash = {"codex-slash-tmp": "", "codex-slash-tmp-number": "exclude_slash_tmp = 1\n"}.get(str(mutation), "exclude_slash_tmp = true\n")
     codex_text = (
         ("" if mutation == "codex-setting-missing" else 'personality = "pragmatic"\n\n')
         + "[sandbox_workspace_write]\n"
-        f"exclude_tmpdir_env_var = {exclude_tmpdir}\n"
+        f"exclude_tmpdir_env_var = {exclude_tmpdir}\n{exclude_slash}"
         "network_access = true\n"
         f"writable_roots = [{quoted_roots}]\n\n"
         "[shell_environment_policy.set]\n"
         f"TEMP = {json.dumps(str(codex_temp))}\n"
         f"TMP = {json.dumps(str(codex_temp))}\n"
+        f"TMPDIR = {json.dumps(str(codex_temp))}\n"
     )
     (project / ".codex" / "config.toml").write_text(codex_text, encoding="utf-8", newline="\n")
 
@@ -2367,7 +2589,7 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
         workspace_names.append("source")
     workspace_roots.append(str(auxiliary))
     workspace_names.append("auxiliary")
-    fixture_denials = [] if mutation == "single-root" else DENIALS
+    fixture_denials = [] if mutation in {"single-root", "git-blocks-missing", "git-block-one-missing"} else ["Read(/secret/**)"]
     required_context_documents = list(context_documents)
     router_targets = {
         router_name: [*required_context_documents, checkpoint] for router_name, checkpoint in checkpoints.items()
@@ -2375,6 +2597,7 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
     required_context_documents.extend(dict.fromkeys(checkpoints.values()))
     manifest = {
         "schema_version": 3 if mutation == "legacy-schema-3" else 4,
+        **({"git_blocks": False} if mutation == "single-root" else {}),   # a manifest that says nothing has them on
         "project": {
             "identity": "fixture",
             "name_prefix": {"invalid-name-prefix": None, "name-prefix-not-on-folder": "Kaizen_"}.get(mutation, ""),
@@ -2417,6 +2640,7 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
                 "access_roots": [str(path) for path in dict.fromkeys(codex_roots)],
                 "temp_dir": str(codex_temp),
                 "exclude_tmpdir_env_var": True,
+                "exclude_slash_tmp": True,
                 "network_access": True,
                 "settings": {"personality": "pragmatic"},
             },
@@ -2430,6 +2654,8 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
             "work_root": "../outside-work" if mutation == "work-root-outside" else "work",
             "session_log_copies": None if mutation == "work-root-missing" else "work/codex_sessions",
             "docs_folder": "context",
+            # The samples have no hooks, and say so; hook_rows and hook_choice check the hooks themselves.
+            "hook_clients": ["claude", "codex-cli"] if mutation == "hooks-missing" else [],
             "required_documents": required_context_documents,
             "router_targets": router_targets,
             "router_parity": {
@@ -2470,6 +2696,34 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
         manifest["launcher"]["temp_relative"] = "..\\outside-temp"
     if mutation == "router-missing-target":
         manifest["context"]["router_targets"]["AGENTS.md"].append("context/MISSING.md")
+    if mutation in ROUTER_IMPORTS:
+        before_import, after_import = ROUTER_IMPORTS[mutation]
+        checkpoint = "context/CHECKPOINT_GEMINI.md"
+        (project / checkpoint).write_text("# CHECKPOINT_GEMINI\n", encoding="utf-8", newline="\n")
+        (project / "GEMINI.md").write_text(
+            f"# Fixture Gemini instructions\n\n{before_import}\n\n{after_import}## Current Objectives\n\n- Gemini owns this "
+            f"objective.\n\n## Resume State\n\n- [Gemini checkpoint]({checkpoint}): Gemini resume state.\n",
+            encoding="utf-8", newline="\n")
+        manifest["context"]["required_documents"].append(checkpoint)
+        manifest["context"]["router_targets"]["GEMINI.md"] = [checkpoint]
+        manifest["context"]["checkpoints"]["GEMINI.md"] = checkpoint
+        manifest["context"]["router_imports"] = {"GEMINI.md": "AGENTS.md"}
+        if mutation == "router-import-none-own":
+            manifest["context"]["router_parity"]["harness_sections"] = []
+        if mutation == "router-import-in-parity":
+            manifest["context"]["router_parity"]["routers"].append("GEMINI.md")
+        if mutation == "router-import-parity-text":
+            manifest["context"]["router_parity"] = "AGENTS.md"
+    if mutation in {"routers-differ", "routers-differ-unrouted"}:
+        # Each agent has its own context: Claude Code's router leaves out a document that Codex's still routes.
+        manifest["context"]["router_parity"] = None
+        for router_name in ["CLAUDE.md"] + (["AGENTS.md"] if mutation == "routers-differ-unrouted" else []):
+            manifest["context"]["router_targets"][router_name].remove("context/GOTCHA.md")
+            router = project / router_name
+            text = router.read_text(encoding="utf-8")
+            if text.count("- [GOTCHA](context/GOTCHA.md)\n") != 1:
+                raise RuntimeError(f"the fixture's {router_name} route to GOTCHA.md changed form")
+            router.write_text(text.replace("- [GOTCHA](context/GOTCHA.md)\n", ""), encoding="utf-8", newline="\n")
     if mutation == "trees-missing-docs-folder":
         del manifest["context"]["docs_folder"]
     if mutation == "trees-retired-keys":
@@ -2511,6 +2765,17 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
     return manifest_path, project
 
 
+# The fixture's GEMINI.md: the text around its import line, and what comes before its own sections.
+ROUTER_IMPORTS = {
+    "router-import": ("@./AGENTS.md", "## Gemini Notes\n\n- A section only this router has. `@./AGENTS.md` in code imports nothing.\n\n"),
+    "router-import-missing": ("Read AGENTS.md first.", ""),
+    "router-import-code-only": ("`@./AGENTS.md`", ""),
+    "router-import-comment-too": ("<!-- This file has @./AGENTS.md in it. -->\n\n@./AGENTS.md", ""),
+    "router-import-repeats-shared": ("@./AGENTS.md", "## Shared Routes\n\n- A copy of a section AGENTS.md already brings.\n\n"),
+    "router-import-none-own": ("@./AGENTS.md", ""),
+    "router-import-in-parity": ("@./AGENTS.md", ""),
+    "router-import-parity-text": ("@./AGENTS.md", ""),
+}
 FIXTURE_TOOL = (
     '"""Fixture project tool."""\nimport argparse\n\n'
     'TOOL_MAP = {"tags": ["implementation"], "lint": "none", "usage": "references/fixture.md", "skill": "fixture-skill", "project": True}\n\n\n'
@@ -2573,6 +2838,12 @@ def run_self_test(work: Path) -> int:
         "machine_missing", "project success cannot conceal missing machine state")
     (summary.pass_ if "--project-root ." in hook_command() and "-I -B" in hook_command() else summary.fail)(
         "resolved_command", hook_command())
+    temp_rows = Report()   # Codex reads TMPDIR only off Windows, and its temp folder can be the project folder itself
+    for given in (str(Path.cwd()), None, " ", str(temporary)):
+        check_codex_tmpdir(temp_rows, {} if given is None else {"TMPDIR": given}, canonical(Path.cwd()))
+    states = [row.status for row in temp_rows.checks]
+    (summary.pass_ if states == ["passed", "failed", "failed", "failed"] else summary.fail)(
+        "codex_tmpdir", f"a TMPDIR that is missing, empty or another folder is reported, also in the project folder ({states})")
     # A skill source's root may name its folder through an environment variable, which must hold an absolute folder.
     saved = os.environ.get("FIXTURE_SKILLS_ROOT")
     try:
@@ -2627,15 +2898,17 @@ def run_self_test(work: Path) -> int:
     (summary.pass_ if expanded_ok else summary.fail)(
         "expanded_copy_links", f"expanded copies are left out of router links in LF and CRLF routers, and a fenced "
         f"example marker hides nothing ({crlf}, {fenced})")
-    # Hooks and Codex trust are the owner's steps after setup: not run until taken, passed once taken, and failed for
-    # a hook file the harness cannot read.
+    # A hook file that the manifest asks for fails while it is missing or unreadable. Codex's trust is the owner's step after
+    # setup: not run until taken, passed once taken.
     saved = os.environ.get("CODEX_HOME")
     hook_root, codex_folder = temporary / "hook-rows", temporary / "hook-rows-codex"
-    handler = b'{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python context/scripts/context_hooks.py"}]}]}}'
+    options = b" --harness codex --project-root ."
+    handler = json.dumps({"hooks": {event: [{"hooks": [{"type": "command", "command": "python context/scripts/context_hooks.py" + options.decode()}]}]
+                                    for event in HOOK_CHECKER.CLAUDE_EVENTS}}).encode("utf-8")
 
-    def hook_rows() -> dict[str, str]:
+    def hook_rows(**manifest: Any) -> dict[str, str]:
         report = Report()
-        check_hook_setup(report, {"providers": {"claude": {}, "codex": {}}}, hook_root)
+        check_hook_setup(report, {"providers": {"claude": {}, "codex": {}}, **manifest}, hook_root)
         return {check.code: check.status for check in report.checks}
 
     try:
@@ -2643,10 +2916,61 @@ def run_self_test(work: Path) -> int:
             folder.mkdir(parents=True)
         os.environ["CODEX_HOME"] = str(codex_folder)
         before = hook_rows()
+        choices = {"claude alone": hook_rows(context={"hook_clients": ["claude"]}), "none": hook_rows(context={"hook_clients": []}),
+                   "not a list": hook_rows(context={"hook_clients": "claude"}),
+                   "unknown": hook_rows(context={"hook_clients": ["claude", "cursor"]}), "docs": hook_rows(context={"docs_folder": "docs"}),
+                   "docs, none": hook_rows(context={"docs_folder": "docs", "hook_clients": []})}
+        (hook_root / ".codex" / "hooks.json").write_bytes(b'{"hooks": {"Stop": []}}')
+        choices.update({"other hooks": hook_rows(), "other hooks, none": hook_rows(context={"hook_clients": []})})
+        chosen = {name: [rows.get(code) for code in ("hook_clients", "hooks_claude", "hooks_codex")] for name, rows in choices.items()}
+        (summary.pass_ if chosen == {
+            "claude alone": [None, "failed", "skipped"], "none": [None, "skipped", "skipped"], "not a list": ["failed", None, None],
+            "unknown": ["failed", None, None], "docs": ["failed", None, None], "docs, none": [None, "skipped", "skipped"],
+            "other hooks": [None, "failed", "failed"], "other hooks, none": [None, "skipped", "skipped"]} else summary.fail)(
+            "hook_choice", f"missing hooks fail unless context.hook_clients leaves them out ({chosen})")
+        both = {"claude": {}, "codex": {}}
+        harnesses = [hook_harnesses({"providers": providers, "context": context}, hook_root) for providers, context in (
+            (both, {}), ({"codex": {}}, {}), (both, {"hook_clients": ["codex-vscode"]}), (both, {"docs_folder": "./context/"}))]
+        (summary.pass_ if harnesses == [["claude", "codex"], ["codex"], ["codex"], ["claude", "codex"]] else summary.fail)(
+            "hook_harnesses", f"with no list, every declared harness gets its hooks ({harnesses})")
         (hook_root / ".claude" / "settings.local.json").write_bytes(b"\xef\xbb\xbf" + handler)
         (hook_root / ".codex" / "hooks.json").write_bytes(handler)
         (codex_folder / "config.toml").write_bytes(f"[projects.'{hook_root}']\ntrust_level = \"trusted\"\n".encode("utf-8"))
+        unguarded = hook_rows()
+        (hook_root / "context" / "scripts").mkdir(parents=True)
+        project_scripts = hook_root / "context" / "scripts"
+        for name in HOOK_CHECKER.GIT_PARTS:
+            shutil.copyfile(Path(__file__).resolve().parent / "context_management" / name, project_scripts / name)
         after = hook_rows()
+        rows = {"unguarded": unguarded, "off, still refusing": hook_rows(git_blocks=False)}
+        (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(b"PreToolUse", b"Other"))
+        rows.update({"on, but no PreToolUse": hook_rows(), "off, no PreToolUse": hook_rows(git_blocks=False)})
+        (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(b"SessionStart", b"Other"))
+        some = [hook_rows(context={"hook_clients": clients})["hooks_codex"] for clients in (["codex-cli"], [])]
+        (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(b"--project-root .", b"--project-root ../moved"))
+        rows["on, for another folder"] = hook_rows()
+        some.append(rows["on, for another folder"]["hooks_codex"])
+        (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(
+            b"context/scripts/context_hooks.py", b"'x " + GIT_FLAG.encode() + b"/../context/scripts/context_hooks.py'"))
+        rows["on, flag in a path"] = hook_rows()
+        (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(options, b""))
+        rows["on, without options"] = hook_rows()
+        (hook_root / ".codex" / "hooks.json").write_bytes(handler.replace(b"context_hooks.py", b"context_hooks.py " + GIT_FLAG.encode()))
+        rows.update({"on, but allowed": hook_rows(), "off": hook_rows(git_blocks=False)})
+        (project_scripts / "git_guard.py").write_bytes(b"")
+        rows["off, broken guard"] = hook_rows(git_blocks=False)
+        shutil.copyfile(Path(__file__).resolve().parent / "context_management" / "git_guard.py", project_scripts / "git_guard.py")
+        (hook_root / ".codex" / "hooks.json").unlink()
+        rows["no hooks"] = hook_rows(context={"hook_clients": []})
+        (hook_root / ".codex" / "hooks.json").write_bytes(handler)
+        said = {name: value.get("git_blocks_codex") for name, value in rows.items()}
+        (summary.pass_ if said == {"unguarded": "failed", "off, still refusing": "failed", "no hooks": "warning",
+                                   "on, but no PreToolUse": "failed", "off, no PreToolUse": "skipped", "on, flag in a path": "passed", "on, for another folder": "failed",
+                                   "on, without options": "failed",
+                                   "on, but allowed": "failed", "off": "skipped", "off, broken guard": "failed"} else summary.fail)(
+            "git_block_rows", f"the hook file and the manifest must agree on whether agents may change Git ({said})")
+        (summary.pass_ if some == ["failed", "passed", "failed"] and rows["on, but no PreToolUse"]["hooks_codex"] == "failed" else summary.fail)(
+            "hook_events", f"a hook file that the manifest asks for and that leaves an event out, or serves another folder, fails ({some})")
         from unittest.mock import patch
         original_read = Path.read_bytes
         attempts = []
@@ -2679,16 +3003,24 @@ def run_self_test(work: Path) -> int:
             os.environ.pop("CODEX_HOME", None)
         else:
             os.environ["CODEX_HOME"] = saved
-    wanted_before = {"hooks_claude": "not-run", "hooks_codex": "not-run", "codex_project_trust": "not-run"}
-    wanted_after = {"hooks_claude": "failed", "hooks_codex": "passed", "codex_project_trust": "passed"}
+    wanted_before = {"hooks_claude": "failed", "hooks_codex": "failed", "codex_project_trust": "not-run"}
+    wanted_after = {"hooks_claude": "failed", "hooks_codex": "passed", "git_blocks_codex": "passed", "codex_project_trust": "passed"}
     (summary.pass_ if before == wanted_before and after == wanted_after else summary.fail)(
         "hook_setup_rows",
-        "missing hook files and an untrusted project are not run; a hook file that runs context_hooks.py and a trusted "
+        "missing hook files fail and an untrusted project is not run; a hook file that runs context_hooks.py and a trusted "
         f"project pass, and a hook file with a byte order mark fails (before {before}, after {after})",
     )
     # --report saves the output with its command line, interpreter and exit status, and never overwrites a file.
     report_path = temporary / "evidence" / "report.txt"
     report_path.parent.mkdir()
+    # A file that waits under a temporary name can be a link; a hard link shows it without Windows rights.
+    mine, planted = temporary / "mine.txt", report_path.with_name("report.txt.partial")
+    mine.write_bytes(b"mine")
+    try:
+        os.link(mine, planted)
+    except OSError as error:   # a file system without hard links: a plain file waits there instead
+        planted.write_bytes(b"mine")
+        summary.skip("report_link", f"no hard links here, so a plain file waited under a temporary name instead: {error}")
     with contextlib.redirect_stdout(io.StringIO()):
         first = run_with_report(report_path, lambda: (print("PASSED   sample: one"), 1)[1])
         again = run_with_report(report_path, lambda: 0)
@@ -2699,6 +3031,8 @@ def run_self_test(work: Path) -> int:
         f"--report saves the output after the command line, interpreter and exit status, with LF, and refuses an existing "
         f"file (exit {first}, then {again}; {saved_bytes[:60]!r})",
     )
+    (summary.pass_ if mine.read_bytes() == b"mine" and list(report_path.parent.glob("*.partial")) == [planted] else summary.fail)(
+        "report_never_through_a_link", "a file that stands under a temporary name is never written to, and none of ours is left behind")
     if physical_containment_fixture(temporary):
         summary.pass_(
             "fixture_configured_path_link_escape",
@@ -2716,6 +3050,9 @@ def run_self_test(work: Path) -> int:
         ("valid-launcher-disabled", "launcher-disabled", None),
         ("valid-launcher-code-exe", "launcher-code-exe", None),
         ("valid-hand-maintained-router", "hand-maintained-router", None),
+        ("git-blocks-missing", "git-blocks-missing", "claude_git_denials"),
+        ("hooks-missing", "hooks-missing", "hooks_claude"),
+        ("git-block-one-missing", "git-block-one-missing", "claude_git_denials"),
         ("legacy-schema-3", "legacy-schema-3", "manifest_schema"),
         ("trees-missing-docs-folder", "trees-missing-docs-folder", "docs_folder"),
         ("trees-retired-keys", "trees-retired-keys", "docs_folder"),
@@ -2768,6 +3105,8 @@ def run_self_test(work: Path) -> int:
         ("router-malformed-link", "router-malformed-link", "router_targets"),
         ("router-nested-fence-length", "router-nested-fence-length", "router_targets"),
         ("codex-tmpdir-inheritance", "codex-tmpdir-inheritance", "codex_exclude_tmpdir_env"),
+        ("codex-slash-tmp", "codex-slash-tmp", "codex_exclude_slash_tmp"),
+        ("codex-slash-tmp-number", "codex-slash-tmp-number", "codex_exclude_slash_tmp"),
         ("missing-provider-matrix", "missing-provider-matrix", "manifest_provider_contracts"),
         ("valid-claude-subfolder-root", "valid-claude-subfolder-root", None),
         ("valid-codex-subfolder-root", "valid-codex-subfolder-root", None),
@@ -2775,6 +3114,16 @@ def run_self_test(work: Path) -> int:
         ("codex-root-not-workspace", "codex-root-not-workspace", "codex_workspace_folders"),
         ("router-shared-drift", "router-shared-drift", "router_parity"),
         ("router-missing-harness-section", "router-missing-harness-section", "router_parity"),
+        ("valid-router-import", "router-import", None),
+        ("router-import-missing", "router-import-missing", "router_imports"),
+        ("router-import-code-only", "router-import-code-only", "router_imports"),
+        ("router-import-comment-too", "router-import-comment-too", "router_imports"),
+        ("router-import-repeats-shared", "router-import-repeats-shared", "router_imports"),
+        ("router-import-none-own", "router-import-none-own", "router_imports"),
+        ("router-import-in-parity", "router-import-in-parity", "manifest_shape"),
+        ("router-import-parity-text", "router-import-parity-text", "manifest_shape"),
+        ("valid-routers-differ", "routers-differ", None),
+        ("routers-differ-unrouted", "routers-differ-unrouted", "main_document_routes"),
         ("shared-checkpoint", "shared-checkpoint", "router_checkpoints"),
         ("unfilled-placeholder", "unfilled-placeholder", "context_placeholders"),
         ("claude-setting-mismatch", "claude-setting-mismatch", "claude_settings_values"),
@@ -2824,6 +3173,14 @@ def run_self_test(work: Path) -> int:
         "codex-root-not-workspace": {"codex_workspace_folders"},
         "router-shared-drift": {"router_parity"},
         "router-missing-harness-section": {"router_parity"},
+        "router-import-missing": {"router_imports"},
+        "router-import-code-only": {"router_imports"},
+        "router-import-comment-too": {"router_imports"},
+        "router-import-repeats-shared": {"router_imports"},
+        "router-import-none-own": {"router_imports", "router_parity"},
+        "router-import-in-parity": {"manifest_shape"},
+        "router-import-parity-text": {"manifest_shape"},
+        "routers-differ-unrouted": {"main_document_routes"},
         "shared-checkpoint": {"router_checkpoints"},
         "unfilled-placeholder": {"context_placeholders"},
         "claude-setting-mismatch": {"claude_settings_values"},
@@ -2834,6 +3191,9 @@ def run_self_test(work: Path) -> int:
         "skill-link-wrong-folder": {"skill_links"},
         "skill-link-unexcluded": {"search_exclusions"},
         "skill-source-unknown-include": {"skill_links"},
+        "git-blocks-missing": {"claude_git_denials"},
+        "hooks-missing": {"hooks_claude", "hooks_codex"},
+        "git-block-one-missing": {"claude_git_denials"},
         "legacy-schema-3": {"manifest_schema"},
         "trees-missing-docs-folder": {"docs_folder"},
         "trees-retired-keys": {"docs_folder"},
@@ -2871,6 +3231,11 @@ def run_self_test(work: Path) -> int:
                     summary.fail(f"fixture_{name}", "a project sharing a venv, the tools' included, was warned")
                 elif name == "valid" and not tree_codes <= {check.code for check in result.checks if check.status == "passed"}:
                     summary.fail(f"fixture_{name}", f"the document tree checks did not all pass: {sorted(tree_codes)}")
+                elif os.name == "nt" and name in ("valid", "valid-terminal-profile") and not any(
+                        check.code == "workspace_terminal" and check.status == ("warning" if name == "valid" else "passed")
+                        for check in result.checks):
+                    summary.fail(f"fixture_{name}", "a workspace without a terminal profile must be warned, and one "
+                                 "with the declared profile must pass")
                 else:
                     summary.pass_(f"fixture_{name}", "the valid sample passed")
             elif expected_failure in result.failed_codes:

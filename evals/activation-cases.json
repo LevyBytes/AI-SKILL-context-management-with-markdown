@@ -74,7 +74,7 @@
     "request": "Initialize a new VS Code project for Claude Code and Codex with durable context management, standard project folders and no context plugin.",
     "should_activate": true,
     "reference": "references/vs-code-workspace-and-access.md",
-    "expected": "Guide agent-performed initialization from explicit templates, create concise routed context, declare provider access and temp roots, and validate the result without installing a plugin."
+    "expected": "Guide agent-performed initialization from explicit templates, create concise routed context, declare provider access and temp roots, install both agents' hooks in the same run without asking for a separate approval, and validate the result without installing a plugin."
   },
   {
     "id": "ordinary-documentation",
@@ -158,28 +158,35 @@
     "request": "Find published studies on context window limits for coding agents and keep them so we don't have to download them again next time.",
     "should_activate": true,
     "reference": "references/research-store.md",
-    "expected": "Search research/**/SUMMARY_*.md first, then save only missing studies with the bundled study script into research/studies/<main subject>/<sub topic>/<name>/, giving --name by meaning when the title's name is too long or taken, within each platform's rate limits, and write the body of each folder's SUMMARY_<id>.md after reading the study in full."
+    "expected": "Search $RESEARCH/**/SUMMARY_*.md first, then save only missing studies with the bundled study script into $RESEARCH/studies/<main subject>/<sub topic>/<name>/, giving --name by meaning when the title's name is too long or taken, within each platform's rate limits, and write the body of each folder's SUMMARY_<id>.md after reading the study in full."
+  },
+  {
+    "id": "study-queue-browser",
+    "request": "Find free copies of these eight papers in the Chrome window while I watch, and stop when Google shows a CAPTCHA.",
+    "should_activate": true,
+    "reference": "references/study-queue.md",
+    "expected": "Add the works with study_queue.py, which searches $RESEARCH first, read their metadata with start, record each page with request before the browser opens it and its outcome after, try the listed free addresses before searching, record a CAPTCHA as a refusal and wait for the owner's words before any further request to that service, and save each download with offer, which compares it with the record."
   },
   {
     "id": "study-custom-field",
     "request": "Save the paper with DOI 10.1234/example.5678 to our research store; OpenAlex gives it no topic.",
     "should_activate": true,
     "reference": "references/research-store.md",
-    "expected": "Run the study script with the DOI and a custom --field <main subject>/<sub topic>, each one or two lowercase words joined by _ and at most 32 characters, taken from the script's tables when one fits, into research/studies/, rather than inventing an OpenAlex field or placing the study by hand."
+    "expected": "Run the study script with the DOI and a custom --field <main subject>/<sub topic>, each one or two lowercase words joined by _ and at most 32 characters, taken from the script's tables when one fits, into $RESEARCH/studies/, rather than inventing an OpenAlex field or placing the study by hand."
   },
   {
     "id": "research-store-opinion",
     "request": "Keep this university news story about the bumblebee play study in our research store: https://www.example.ac.uk/news/2022/bees-play/",
     "should_activate": true,
     "reference": "references/research-store.md",
-    "expected": "Search the store's summaries first, then run the study script with the article's address, --out-dir research and a custom --field, which saves the dated article as an opinion in research/opinions/<main subject>/<sub topic>/<name>/; if the page declares a DOI of its own, save the work by that DOI, and save the study the story reports by its DOI as well when the work relies on it."
+    "expected": "Search the store's summaries first, then run the study script with the article's address, --out-dir $RESEARCH and a custom --field, which saves the dated article as an opinion in $RESEARCH/opinions/<main subject>/<sub topic>/<name>/; if the page declares a DOI of its own, save the work by that DOI, and save the study the story reports by its DOI as well when the work relies on it."
   },
   {
     "id": "research-store-documentation",
     "request": "I saved NASA's Mars facts page and a few platform help pages under work/; put them in the research store where they belong.",
     "should_activate": true,
     "reference": "references/research-store.md",
-    "expected": "Read each page, then run the study script with its address, --page for the saved copy, --out-dir research, a custom --field and --kind documentation for reference pages such as fact sheets or help pages that report no research, so they land in research/documentation/<main subject>/<sub topic>/<name>/; documentation the work follows as organized references goes to references/ instead."
+    "expected": "Read each page, then run the study script with its address, --page for the saved copy, --out-dir $RESEARCH, a custom --field and --kind documentation for reference pages such as fact sheets or help pages that report no research, so they land in $RESEARCH/documentation/<main subject>/<sub topic>/<name>/; documentation the work follows as organized references goes to references/ instead."
   },
   {
     "id": "research-api-key",
@@ -193,7 +200,7 @@
     "request": "Where does a study OpenAlex files under Immunology and Microbiology, subfield Virology, go in our research store, and why isn't its folder the field's full name?",
     "should_activate": true,
     "reference": "references/research-folder-names.md",
-    "expected": "Read the main subject and sub topic rules: the main subject is the discipline that covers the field, biology, and the sub topic is the subfield reduced by meaning to at most two words, virology, so the study lands in research/studies/biology/virology/<name>/, and the study script picks that folder itself."
+    "expected": "Read the main subject and sub topic rules: the main subject is the discipline that covers the field, biology, and the sub topic is the subfield reduced by meaning to at most two words, virology, so the study lands in $RESEARCH/studies/biology/virology/<name>/, and the study script picks that folder itself."
   },
   {
     "id": "owner-decisions-migration",
@@ -280,6 +287,20 @@
     "expected": "Run freshness.py --project-root . to list each stale path, function or command with its file and line, read the code each one refers to, then correct the name where the thing moved or remove the statement where it no longer holds, in both routers, and run the check again until it reports none."
   },
   {
+    "id": "add-gemini-router",
+    "request": "I'm going to use Google Antigravity in this project too. Give it the same context Codex gets.",
+    "should_activate": true,
+    "reference": "references/setup-tasks.md",
+    "expected": "Run add_context.py --harness gemini without --apply and show the owner its plan, then run it with --apply: it writes a GEMINI.md that imports AGENTS.md with one line and holds only Gemini's own sections, and Gemini's checkpoint. Never copy the shared sections into GEMINI.md, because Antigravity loads both files."
+  },
+  {
+    "id": "separate-agent-contexts",
+    "request": "I want Claude Code, Codex and Gemini to each have different instructions in this project.",
+    "should_activate": true,
+    "reference": "references/routers-and-rules.md",
+    "expected": "Give each agent a full router: agent_context separate in master setup, add_context.py --separate, or a manifest with router_imports empty and router_parity null. Tell the owner that Antigravity still loads AGENTS.md beside GEMINI.md, so the two are combined there."
+  },
+  {
     "id": "expand-repository-agent-file",
     "request": "I'm about to work in pdfcraft for a while. Put its AGENTS.md rules into our routers, and fold them back up when I say we're done.",
     "should_activate": true,
@@ -334,6 +355,20 @@
     "should_activate": true,
     "reference": "references/initialization.md",
     "expected": "Run copy_tools.py for the folder that holds the project's CLAUDE.md or AGENTS.md and read its plan, which lists each copy it creates, keeps or copies again to match the skill, then run it with --apply."
+  },
+  {
+    "id": "single-setup-task-terminal",
+    "request": "The terminal in this VS Code project opens without my Python venv. Fix just the terminal; don't set the whole project up again.",
+    "should_activate": true,
+    "reference": "references/setup-tasks.md",
+    "expected": "Run scripts/setup_tasks/set_terminal.py with --project-root, and --venv when the workspace names no interpreter, show its plan, then run it with --apply after approval. Do not run the full initializer or write a manifest; when the project keeps a manifest, put the same terminal in its workspace.terminal."
+  },
+  {
+    "id": "single-setup-task-git-blocks",
+    "request": "An agent just committed and pushed in this project. Stop Claude Code and Codex from running Git commands that change anything here.",
+    "should_activate": true,
+    "reference": "references/setup-tasks.md",
+    "expected": "Run scripts/setup_tasks/set_git_blocks.py with --project-root and show its plan, then run it with --apply after approval, or have the owner run it when Claude Code refuses an agent's change to its settings. Then follow each OPEN line, which names the command that brings or installs the hook, since the deny entries alone do not cover Codex or every Git command. Run no Git command that changes anything."
   },
   {
     "id": "link-central-skills",

@@ -46,7 +46,7 @@ BLOCK_KINDS = ("owner", "blocker", "dependency")
 ACTIVE_HOURS = 2
 CHECK_TIMEOUT = 600
 # The Git subcommands a check may run, each of which only reads. Any other subcommand is refused, since it could
-# change a repository, its configuration or another file.
+# change a repository, its configuration or another file. git_guard.py holds every agent's shell to the same list.
 READ_ONLY_GIT = frozenset({
     "annotate", "blame", "cat-file", "check-attr", "check-ignore", "check-ref-format", "cherry", "count-objects",
     "describe", "diff", "diff-files", "diff-index", "diff-tree", "for-each-ref", "grep", "log", "ls-files",
@@ -57,8 +57,12 @@ READ_ONLY_GIT = frozenset({
 GIT_GLOBAL_FLAGS = frozenset({"--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--glob-pathspecs",
                               "--noglob-pathspecs", "--icase-pathspecs", "--no-replace-objects", "--bare"})
 GIT_GLOBAL_VALUES = ("--git-dir=", "--work-tree=", "--namespace=")
-# Subcommand options that name a program for Git to run: grep's pager and ls-remote's upload-pack.
-GIT_RUNS_PROGRAM = ("-O", "--open-files-in-pager", "--upload-pack")
+# Subcommand options that make Git run another program: grep's pager, ls-remote's upload-pack under its two names, and
+# the diff drivers and text converters a repository's settings name. Git also takes some of them cut short.
+GIT_RUNS_PROGRAM = ("--open-files-in-pager", "--upload-pack", "--ext-diff", "--textconv")
+GIT_BLOCKS = 3   # the version of the Git blocks: raise it here and in check_hooks.py, context_hooks.py and git_guard.py together, see check_hooks.py
+GREP_PAGER = re.compile(r"-[^-efmABC]*O")   # -O alone or in a group such as -nO; e, f, m, A, B and C end a group
+GREP_VALUE = re.compile(r"-[^-efmABCO]*[ef]")   # -e or -f, alone or ending a group: the next argument is its value
 MARKER = "[context hooks]"
 LIST_FILE = "TASKS.json"
 ARCHIVE_FILE = "TASKS_archive.json"
@@ -278,16 +282,20 @@ def debrief_tool():
 
 
 def write_atomic(path: Path, text: str) -> None:
-    """Write beside the target and replace it; on Windows a reader holding the file open delays the replace."""
-    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temp.write_text(text, encoding="utf-8", newline="\n")
-    for attempt in range(60):
-        try:
-            os.replace(temp, path)
-            return
-        except PermissionError:
-            time.sleep(0.05)
-    temp.unlink(missing_ok=True)
+    """Write beside the target, under a new name each time so that no link waiting there is written through, and replace
+    it; on Windows a reader holding the file open delays the replace."""
+    temp = path.with_name(f".{os.urandom(8).hex()}.tmp")   # short, since the target's own name can be as long as one may be
+    try:
+        with open(temp, "x", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        for attempt in range(60):
+            try:
+                os.replace(temp, path)
+                return
+            except PermissionError:
+                time.sleep(0.05)
+    finally:
+        temp.unlink(missing_ok=True)
     raise Refusal("busy", f"{path.name} stayed open in another process", None, "send the call again")
 
 
@@ -473,17 +481,28 @@ def git_change_reason(argv):
         elif rest[0] in GIT_GLOBAL_FLAGS or rest[0].startswith(GIT_GLOBAL_VALUES):
             rest = rest[1:]
         else:
-            return f"the option {rest[0]} before the subcommand is not one a check may use"
+            return f"the option {rest[0]} before the subcommand is not on the read-only list"
     if not rest:
         return "it names no subcommand"
     if rest[0] not in READ_ONLY_GIT:
         return f"git {rest[0]} is not a read-only subcommand"
+    value = False   # whether this argument is a pattern or a file name that grep's -e or -f takes
     for arg in rest[1:]:
+        if value:
+            value = False
+            continue
         if arg == "--":
             break
+        value = rest[0] == "grep" and bool(GREP_VALUE.fullmatch(arg))
         if arg == "--output" or arg.startswith("--output="):
             return f"{arg} writes a file"
-        if arg.startswith(GIT_RUNS_PROGRAM) or (rest[0] == "ls-remote" and arg.startswith("-u")):
+        name = arg.split("=", 1)[0]
+        # --text only shows a binary file as text, but to cat-file, which has no such option, it is --textconv cut short.
+        if ((len(name) > 2 and (name != "--text" or rest[0] == "cat-file") and any(option.startswith(name) for option in GIT_RUNS_PROGRAM))
+                or (rest[0] == "ls-remote" and (arg.startswith("-u") or (name.startswith("--e") and "--exec".startswith(name))))
+                or (rest[0] == "grep" and GREP_PAGER.match(arg))
+                # cat-file's --filters, also cut short, unlike the newer --filter=<spec>, which only leaves objects out
+                or (rest[0] == "cat-file" and len(name) > 3 and "--filters".startswith(name) and not arg.startswith("--filter="))):
             return f"{arg} makes Git run another program"
     return None
 
@@ -1188,6 +1207,8 @@ def self_test(work: Path) -> int:
                            ("check_git_unlisted_refused", ["git", "stash", "list"], False),
                            ("check_git_config_override_refused", ["git", "-c", "core.pager=less", "log"], False),
                            ("check_git_output_refused", ["git", "diff", "--output=patch.txt"], False),
+                           ("check_git_log_text", ["git", "log", "--text", "-1"], True),
+                           ("check_git_cat_file_text_refused", ["git", "cat-file", "--text", "--path=a", "HEAD:a"], False),
                            ("check_git_no_subcommand_refused", ["git", "--no-pager"], False),
                            ("check_git_c_without_folder_refused", ["git", "-C"], False)):
         try:
@@ -1571,6 +1592,27 @@ def self_test(work: Path) -> int:
     except Refusal as refusal:
         moved, migrated_ok = {"error": refusal.code, "message": refusal.message}, False
     results.append({"case": "migrate_ready_list", "passed": migrated_ok, "reply": moved})
+    # A file that waits under a temporary name can be a link; a hard link shows it without Windows rights.
+    mine, written = work / "mine.txt", work / "written.json"
+    planted = written.with_name(f".{written.name}.{os.getpid()}.tmp")
+    mine.write_bytes(b"mine")
+    try:
+        os.link(mine, planted)
+    except OSError as error:   # a file system without hard links: a plain file waits there instead
+        planted.write_bytes(b"mine")
+        print(f"SKIPPED  never_written_through_a_link, as a link: {error}", file=sys.stderr)
+    used, replace = [], os.replace
+    os.replace = lambda source, target: (used.append(Path(source).name), replace(source, target))
+    try:
+        write_atomic(written, "[]\n")
+        write_atomic(written, "[]\n")
+    finally:
+        os.replace = replace
+    results.append({"case": "never_written_through_a_link", "reply": {},
+                    "passed": mine.read_bytes() == b"mine" and written.read_bytes() == b"[]\n"
+                    and sorted(work.glob(".*.tmp")) == [planted]})
+    results.append({"case": "temporary_name_new_and_short", "reply": used,
+                    "passed": len(set(used)) == 2 and all(written.name not in name and len(name) < 30 for name in used)})
     failed = [r for r in results if not r["passed"]]
     print(json.dumps({"ok": not failed, "cases": len(results), "failed": failed}, indent=1))
     return 0 if not failed else 1

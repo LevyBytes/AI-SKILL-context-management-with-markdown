@@ -123,11 +123,13 @@ def placeholder(action: argparse.Action) -> str:
 
 def arguments(parser: argparse.ArgumentParser, hidden: set[str]) -> list[str]:
     parts: list[str] = []
+    # --work belongs to the self-test where the parser has one; elsewhere it is an option like any other.
+    testing = {"--self-test", "--work"} if any("--self-test" in a.option_strings for a in parser._actions) else set()
     for action in parser._actions:
         if isinstance(action, (argparse._HelpAction, argparse._SubParsersAction)):
             continue
         if action.option_strings:
-            if set(action.option_strings) & hidden or {"--self-test", "--work"} & set(action.option_strings):
+            if set(action.option_strings) & (hidden | testing):
                 continue
             option = max(action.option_strings, key=len)
             text = option if action.nargs == 0 else f"{option} {placeholder(action)}"
@@ -159,8 +161,8 @@ def commands(parser: argparse.ArgumentParser, preset: list[str], rel: str) -> di
     if subparsers:
         for name, sub in subparsers[0].choices.items():
             result[name] = " ".join([prefix, *top, name, *arguments(sub, hidden)])
-    else:
-        result["run"] = " ".join([prefix, *top])
+    elif not any(action.required for action in parser._actions if "--self-test" in action.option_strings):
+        result["run"] = " ".join([prefix, *top])   # a module that others import runs alone only for its self-test
     options = {option for action in parser._actions for option in action.option_strings}
     if "--self-test" in options:
         result["self_test"] = f"{prefix} --self-test" + (" --work <work>" if "--work" in options else "")
@@ -452,6 +454,17 @@ def run_self_test(work: Path) -> int:
     probe.add_argument("--clients", nargs="+", choices=["a", "b"])
     expect("map_many_choices", arguments(probe, set())[-1] == "[--clients {a|b}...]",
            "an option taking one or more choices shows repetition inside its brackets")
+    queue = argparse.ArgumentParser()
+    queue.add_argument("--self-test", action="store_true")
+    queue.add_argument("--work", type=Path)
+    queue.add_subparsers(dest="command").add_parser("next").add_argument("--work", type=int, required=True, dest="number")
+    module = argparse.ArgumentParser()
+    module.add_argument("--self-test", action="store_true", required=True)
+    module.add_argument("--work", type=Path, required=True)
+    expect("map_work_of_a_command", commands(queue, [], "q.py") == {"next": "python q.py next --work <number>",
+           "self_test": "python q.py --self-test --work <work>"}, "a command's own --work is shown; the self-test's is left out")
+    expect("map_module", commands(module, [], "m.py") == {"self_test": "python m.py --self-test --work <work>"},
+           "a module that runs alone only for its self-test gets no other command")
     expect("map_fields", "    tags: [implementation]\n    lint: none\n    usage: references/fixture.md\n" in text, "tags, lint and usage come from TOOL_MAP")
     expect("map_check_clean", not check(skill, scripts, map_path), "a current map has no problems")
     (scripts / "mover.py").write_bytes(FIXTURE_TOOL.replace('move.add_argument("--apply", action="store_true")', 'move.add_argument("--apply", action="store_true")\n    move.add_argument("--task", required=True)').encode("utf-8"))

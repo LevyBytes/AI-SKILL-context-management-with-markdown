@@ -8,7 +8,7 @@ This is a workflow with the owner in the loop: the owner asks to expand or colla
 
 ## What the script keeps
 
-Entries live in the routers' Repository Rules section, which follows When Documentation and Code Disagree, the same in `CLAUDE.md` and `AGENTS.md`; the script writes both routers in one call and creates the section with the first entry. A route line or marker inside a code block is an example, kept as text and never an entry, and a router whose new section would land in a code block that is never closed is refused with `open_code_block`, both routers unchanged. It needs Python 3.12 or newer and only the standard library, writes only the routers and its two working files beside them, starts no process, uses no network and runs no Git.
+Entries live in the routers' Repository Rules section, which follows When Documentation and Code Disagree, the same in `CLAUDE.md`, `AGENTS.md` and a `GEMINI.md` that stands alone; the script writes the routers in one call and creates the section with the first entry. It leaves a `GEMINI.md` that imports `AGENTS.md`, with `@./AGENTS.md` anywhere outside backtick code as Gemini CLI reads it, as it is, because the import brings it the entries. When each agent has [its own context](../routers-and-rules.md#shared-or-separate-contexts), a call can name the `routers` it reads and writes, so one agent's router can hold an entry the others do not have. A route line or marker inside a code block is an example, kept as text and never an entry, and a router whose new section would land in a code block that is never closed is refused with `open_code_block`, both routers unchanged. It needs Python 3.12 or newer and only the standard library, writes only the routers and its two working files beside them, starts no process, uses no network and runs no Git.
 
 Each call holds `.agents-files.lock` from reading the routers to writing them, so two calls never interleave. When replacing the second router fails, the call puts the first back as it read it; when that fails too, or a process stops between the two replacements, the routers can be left apart, and `status` reports that as `routers_agree: false`. A router that links to the other is written through the link, once; a router that links anywhere else, or to a file that is missing, is refused as `router_link`, and nothing is written. A call refuses an entry whose route line differs between the routers, rather than writing one router's line into both.
 
@@ -33,11 +33,13 @@ python context/scripts/agents_files.py --schema
 ```
 
 - `add` takes `name`, `source` and `trigger`, and writes the route line. The trigger is one line starting `Open when` or `Open before`.
-- `expand` takes `name` and replaces the route line with the file's full text.
+- `expand` takes `name` and replaces the route line with the file's full text. A file that itself imports a router, such as a `GEMINI.md` holding `@./AGENTS.md`, is refused with `source_imports_router`, since the copied line would import this project's router; route the imported file instead. One in another folder that imports a file by a relative path, such as `@docs/rules.md`, is refused with `source_imports_file`, since the copied line would look for that file in this project; leave its entry collapsed.
 - `collapse` takes `name` and puts the route line back.
 - `refresh` takes `name` and copies the source's current text into an expanded entry again.
 - `remove` takes `name` and takes a collapsed entry's route line out.
-- `status` lists each entry: collapsed or expanded, whether the source exists, and for an expanded entry whether the source changed and whether the copy was edited.
+- `status` lists each entry: collapsed or expanded, whether the source exists, and for an expanded entry whether the source changed and whether the copy was edited. It names the routers that hold the entry.
+
+Every call also takes an optional `routers`, a list such as `["GEMINI.md"]`. Without it a call works on every router, and `expand`, `collapse`, `refresh` and `remove` refuse an entry that only some of them hold. While routers hold different entries, `status` gives `routers_agree: false`.
 
 A reply is one JSON object with `ok`; a refusal names its `error`, a `message` and, where there is one, a `fix`.
 
@@ -45,7 +47,7 @@ A reply is one JSON object with `ok`; a refusal names its `error`, a `message` a
 
 Compare the repository's rules with the owner's rules, the universal rules and the task's constraints, and report each conflict to the owner before expanding, so the owner decides which applies, and again before a `refresh`, which copies the source's new text. A repository file may, for example, describe opening pull requests where the owner's rules forbid an agent any Git that changes something. Rules that repeat the owner's are fine.
 
-Expand one repository at a time where you can. Each expanded file is loaded at every session start in both harnesses; context files raise cost without raising success, and models follow fewer of many simultaneous instructions. `expand` warns when another entry is already expanded and names the combined size, but it does not refuse.
+Expand one repository at a time where you can. Each expanded file is loaded at every session start in both harnesses; context files raise cost without raising success, and models follow fewer of many simultaneous instructions. `expand` warns about each router that already holds another expanded entry and gives the size its expanded entries reach together, but it does not refuse.
 
 ## Keeping the copy current
 

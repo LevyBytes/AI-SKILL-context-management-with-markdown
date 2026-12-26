@@ -6,7 +6,7 @@
       "topic": "Context management",
       "file": "references/context-management.md",
       "summary": "Open when writing a project's AGENTS.md and CLAUDE.md routers, placing its definition, universal rule, feature, blocker, gotcha, debrief and vulnerability documents, or keeping checkpoints, resuming after compaction and finding stale context.",
-      "keywords": ["progressive disclosure", "AGENTS.md", "CLAUDE.md", "without plugins", "compaction recovery", "FEATURES.md", "BLOCKERS.md", "GOTCHA.md", "DEBRIEF.md", "VULNERABILITIES.md", "UNIVERSAL.md", "docs_folder", "stale context", "project decisions"]
+      "keywords": ["progressive disclosure", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "separate contexts", "without plugins", "compaction recovery", "FEATURES.md", "BLOCKERS.md", "GOTCHA.md", "DEBRIEF.md", "VULNERABILITIES.md", "UNIVERSAL.md", "docs_folder", "stale context", "project decisions"]
     },
     {
       "topic": "Owner decisions",
@@ -42,7 +42,7 @@
       "topic": "Hooks",
       "file": "references/context_management/hooks.md",
       "summary": "Open when installing, checking or explaining the Claude Code and Codex hooks that give each session the owner's rules, its task in progress and the runtime universal rules when it starts and after compaction, hold the first call after a compaction once and remind a long session of its task, or when a hook refuses an edit or a call or keeps a turn from ending.",
-      "keywords": ["context_hooks.py", "check_hooks.py", "SessionStart", "compaction recovery", "Stop hook", "held call", "reminder", "settings.local.json", "hooks.json", "compact_prompt"]
+      "keywords": ["context_hooks.py", "check_hooks.py", "SessionStart", "compaction recovery", "Stop hook", "held call", "git_guard.py", "Git command refused", "reminder", "settings.local.json", "hooks.json", "compact_prompt"]
     },
     {
       "topic": "Context metadata",
@@ -83,7 +83,7 @@
     {
       "topic": "Research",
       "file": "references/topics-research.json",
-      "summary": "Open when researching talks, articles or studies to improve a project's context, keeping studies, opinions, documentation and transcripts in the project's research store and naming its folders, or reading the text shown in a video's frames.",
+      "summary": "Open when researching talks, articles or studies to improve a project's context, keeping studies, opinions, documentation and transcripts in the research store every project shares and naming its folders, or reading the text shown in a video's frames.",
       "keywords": ["research", "self-improvement", "research store", "studies", "transcripts", "folder names", "text from video"]
     },
     {

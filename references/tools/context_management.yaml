@@ -14,7 +14,7 @@ tools:
     path: scripts/context_management/check_hooks.py
     purpose: "Check that this project's Claude Code and Codex hooks are installed as they should be, and that they fire."
     commands:
-      run: "python scripts/context_management/check_hooks.py [--clients {claude|codex-cli|codex-vscode}...] [--project-root <project-root>] [--planned-python <planned-python>] [--print-expected {claude|codex}] [--install {claude|codex}] [--replace] [--apply] [--report <report>]"
+      run: "python scripts/context_management/check_hooks.py [--clients {claude|codex-cli|codex-vscode}...] [--project-root <project-root>] [--planned-python <planned-python>] [--print-expected {claude|codex}] [--install {claude|codex}] [--replace] [--apply] [--allow-git-changes] [--report <report>]"
       self_test: "python scripts/context_management/check_hooks.py --self-test --work <work>"
     tags: [implementation]
     lint: none
@@ -32,7 +32,7 @@ tools:
     path: scripts/context_management/context_hooks.py
     purpose: "Answer Claude Code and Codex hook events from the project's records."
     commands:
-      run: "python scripts/context_management/context_hooks.py [--harness {claude|codex}] [--project-root <project-root>] [--part {state|state2|checkpoint|rules|rules2}]"
+      run: "python scripts/context_management/context_hooks.py [--harness {claude|codex}] [--project-root <project-root>] [--part {state|state2|checkpoint|rules|rules2}] [--allow-git-changes]"
       self_test: "python scripts/context_management/context_hooks.py --self-test --work <work>"
     tags: [runtime]
     lint: none
@@ -46,6 +46,14 @@ tools:
     tags: [implementation, runtime]
     lint: none
     usage: references/context_management/freshness.md
+  - name: git_guard
+    path: scripts/context_management/git_guard.py
+    purpose: "Tell whether a shell command runs a Git or gh command that could change something."
+    commands:
+      self_test: "python scripts/context_management/git_guard.py --self-test --work <work>"
+    tags: [runtime]
+    lint: none
+    usage: references/context_management/tool-call-refusals.md
   - name: tasks
     path: scripts/context_management/tasks.py
     purpose: "Keep a project's task list, context/TASKS.json, one JSON call at a time."

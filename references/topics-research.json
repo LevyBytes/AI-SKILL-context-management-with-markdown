@@ -11,8 +11,14 @@
     {
       "topic": "Research store",
       "file": "references/research-store.md",
-      "summary": "Open when keeping fetched studies, opinions, loose documentation and transcripts in the `research/` store, deciding which of those a work is, searching the store's summaries before fetching, saving a study or web page with the study script, gathering a study's own copy, from ResearchGate in a browser when its publisher charges for it, and its REFERENCES.json, fetching related studies from OpenAlex, arXiv or CORE within their limits, or writing a folder's summary.",
-      "keywords": ["research store", "research/studies", "research/opinions", "research/documentation", "study_fetch.py", "related studies", "arXiv", "OpenAlex", "CORE", "Semantic Scholar", "ResearchGate", "paywall", "ScienceDirect", "--downloaded-from", "Crossref", "REFERENCES.json", "SUMMARY_", "rate limits", "DOI", "opinion", "web article", "commentary", "press release", "loose documentation", "fact sheet"]
+      "summary": "Open when keeping fetched studies, opinions, loose documentation and transcripts in the `$RESEARCH/` store, deciding which of those a work is, searching the store's summaries before fetching, saving a study or web page with the study script, gathering a study's own copy, from arXiv or ResearchGate in a browser, and its REFERENCES.json, fetching related studies from OpenAlex, arXiv or CORE within their limits, or writing a folder's summary.",
+      "keywords": ["research store", "$RESEARCH/studies", "$RESEARCH/opinions", "$RESEARCH/documentation", "study_fetch.py", "related studies", "arXiv", "OpenAlex", "CORE", "Semantic Scholar", "ResearchGate", "paywall", "ScienceDirect", "--downloaded-from", "Crossref", "REFERENCES.json", "SUMMARY_", "rate limits", "DOI", "opinion", "web article", "commentary", "press release", "loose documentation", "fact sheet"]
+    },
+    {
+      "topic": "Study queue",
+      "file": "references/study-queue.md",
+      "summary": "Open when finding and downloading studies through a visible Chrome window with the owner in the loop: keeping the queue of works, searching for a copy in the browser, stopping at a CAPTCHA, sign-in page or refusal, checking that a downloaded file is the study, asking the owner about a doubtful one, or going on after a stop.",
+      "keywords": ["study_queue.py", "study_identity.py", "Chrome DevTools MCP", "visible browser", "Google Scholar", "CAPTCHA", "unusual traffic", "search interval", "identity check", "document_check", "--confirmed", "--copy-version", "accepted manuscript", "preprint", "no free copy", "not identifiable", "needs owner"]
     },
     {
       "topic": "Research API keys",
@@ -23,8 +29,8 @@
     {
       "topic": "Research folder names",
       "file": "references/research-folder-names.md",
-      "summary": "Open when naming or finding a folder in the research store: a work's name from its title or by meaning, its main subject and sub topic from OpenAlex's field and subfield or a custom field, or the file ID from its DOI, arXiv ID, OpenAlex ID or web address.",
-      "keywords": ["folder name", "--name", "file ID", "study field", "main subject", "sub topic", "FIELD_SUBJECTS", "SUBFIELD_TOPICS", "planetary_sciences/space", "OpenAlex subfield", "name reduction", "custom field", "main title", "web page ID"]
+      "summary": "Open when naming or finding a folder in the research store: a work's name from its title or by meaning, its main subject and sub topic from OpenAlex's field and subfield or a custom field, or the file ID from its DOI, arXiv ID, OpenAlex ID or web address; or when the study script notes a web page's address or stops because a stored page goes by the same one.",
+      "keywords": ["folder name", "--name", "file ID", "--page-address", "canonical link", "og:url", "study field", "main subject", "sub topic", "FIELD_SUBJECTS", "SUBFIELD_TOPICS", "planetary_sciences/space", "OpenAlex subfield", "name reduction", "custom field", "main title", "web page ID"]
     },
     {
       "topic": "Text from video",

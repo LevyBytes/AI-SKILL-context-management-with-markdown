@@ -32,6 +32,6 @@ A venv with `create` false that does not exist is a conflict, and so is a folder
 
 ## Checks
 
-The validator's `python_venv` fails while the value is undecided or names a folder with no `pyvenv.cfg`, and `python_path_resolved` fails when the workspace's interpreter is not the venv's.
+The validator's `python_venv` fails while the value is undecided or names a folder with no `pyvenv.cfg`, and `python_path_resolved` fails when the workspace's interpreter is not the venv's. A workspace value that names the venv's folder counts as its interpreter.
 
 The setup script's self-test checks the two questions while the value is undecided, the answers given at a terminal, a terminal answer's plan shown before the yes and nothing written on no, the tools' venv shared on no to both, a new venv made with `python -m venv` and kept by a second run, switching to another venv through its two conflicts, the warnings for values left after a switch to `null`, and refusal of a missing venv, a full folder, a malformed value and the two replaced fields. The validator's self-test checks a missing venv, an interpreter outside it, an undecided value, a replaced field and a project sharing the tools' venv without a warning.

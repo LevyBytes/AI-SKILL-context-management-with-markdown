@@ -199,8 +199,8 @@ def build_parser() -> argparse.ArgumentParser:
                            "in order; times are then clock times instead of counted from the video's start")
     where = parser.add_argument_group("where the results go")
     where.add_argument("-o", "--output", metavar="FOLDER",
-                       help="the folder for the results, required for a reading: the video's folder in the research "
-                            "store, or the task's work folder")
+                       help="the folder for the results, required for a reading: a text_from_video folder inside the "
+                            "video's folder in the research store, $RESEARCH")
     where.add_argument("-f", "--force", action="store_true", help="replace results already in the output folder")
     how = parser.add_argument_group("how to read")
     how.add_argument("--language", metavar="CODE", help="Tesseract language, such as eng or eng+deu (default eng)")
@@ -291,8 +291,8 @@ def read_command_line(argv: list) -> SimpleNamespace:
         if not s.videos:
             raise UsageError("No video was given.")
         if not s.output:
-            raise UsageError("--output is required: name the folder for the results, such as the video's folder in "
-                             "the research store or the task's work folder.")
+            raise UsageError("--output is required: name the folder for the results, a text_from_video folder "
+                             "inside the video's folder in the research store, $RESEARCH.")
     return s
 
 

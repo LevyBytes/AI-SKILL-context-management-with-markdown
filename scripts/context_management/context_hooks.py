@@ -3,6 +3,7 @@
 
 Usage (each harness's hook file runs it for every event, with the event's JSON on stdin):
   python context_hooks.py --harness claude|codex --project-root <root> [--part state|rules|rules2]
+                          [--allow-git-changes]
   python context_hooks.py --self-test --work <empty folder>
 
 Every run is a separate process that one harness starts for one event of one session. It reads the records
@@ -19,10 +20,11 @@ Events:
                     left out
   UserPromptSubmit  records the turn's start; sends the safety rules, one line about this session's task and any
                     record changes
-  PreToolUse        denies a shell command that holds a heredoc and a direct edit of TASKS.json; warns when the file
+  PreToolUse        denies a shell command that holds a heredoc, a Git or gh command that could change something,
+                    unless --allow-git-changes is given, and a direct edit of TASKS.json; warns when the file
                     was changed by another active session; sends the debrief, gotcha and blocker entries that name
                     the file a call reads or edits, once per session and again after a compaction
-  PostToolUse       records the files an edit tool changed, outside work/ and research/
+  PostToolUse       records the files an edit tool changed, outside work/ and the research store RESEARCH names
   Stop              asks once for a TASKS record when this session changed files after its last one
   PreCompact, PostCompact, SessionEnd   record the event; SessionEnd marks the session ended
 Several sessions of both harnesses can run at once: each writes only its own state file, under a lock, and reads
@@ -40,6 +42,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import git_guard  # noqa: E402  which Git and gh commands only read
 import tasks as task_list  # noqa: E402  the task list's reader, lock and session status
 
 TOOL_MAP = {
@@ -78,10 +81,14 @@ REMIND_BUDGET = BUDGET   # characters for that reminder: the constraints are sen
 SAFETY_TOPIC = "safety"
 SAFETY_HEADING = "Safety rules, which outrank every other rule:"
 WRITES_KEPT = 50
-SKIP_DIRS = ("work", "research")
+GIT_BLOCKS = 3   # the version of the Git blocks: raise it here and in check_hooks.py, git_guard.py and tasks.py together, see check_hooks.py
+SKIP_DIRS = ("work",)   # the project's task folders and evidence, which need no task record
 UNIVERSAL_NAME = re.compile(r"UNIVERSAL(?:_[a-z0-9]+)*\.md")   # the main document and its topic breakouts
 EDIT_TOOLS = {"claude": {"Edit", "Write", "MultiEdit", "NotebookEdit"}, "codex": {"apply_patch"}}
 SHELL_TOOLS = {"claude": {"Bash", "PowerShell"}, "codex": {"Bash"}}   # Codex names its shell and exec_command Bash
+# The tools whose command the Git guard reads, and the shells it reads it as. Codex names every shell Bash, so its
+# commands are read both ways.
+GIT_SHELLS = {"claude": {"Bash": ("sh",), "Monitor": ("sh",), "PowerShell": ("ps",)}, "codex": {"Bash": ("sh", "ps")}}
 # Debrief delivery: the tools whose file a record can name. Codex reads files through its shell, which names no file
 # the hook can rely on, so in Codex entries arrive with apply_patch only.
 DELIVER_TOOLS = {"claude": {"Read", "NotebookRead"} | EDIT_TOOLS["claude"], "codex": EDIT_TOOLS["codex"]}
@@ -131,8 +138,9 @@ def resolved_key(path):
 
 
 class Hooks:
-    def __init__(self, root: Path, harness: str, data: dict):
+    def __init__(self, root: Path, harness: str, data: dict, git_changes: bool = False):
         self.root, self.harness, self.data = root, harness, data
+        self.git_changes = git_changes   # the project lets agents run Git commands that change something
         self.session = str(data.get("session_id") or "unknown")
         self.state_path = task_list.state_file(root, harness, self.session)
         self.lock = self.state_path.with_name(self.state_path.name + ".lock")
@@ -604,18 +612,32 @@ class Hooks:
             paths.append(Path(os.path.normpath(path if path.is_absolute() else cwd / path)))
         return paths
 
+    def inside(self, path: Path):
+        """A path as seen from the project's root, also when a link outside the project leads into it, or None."""
+        for base, edited in ((self.root, path), (Path(os.path.realpath(self.root)), Path(os.path.realpath(path)))):
+            with contextlib.suppress(ValueError):
+                return edited.relative_to(base)
+        return None
+
     def label(self, path: Path):
-        try:
-            return path.relative_to(self.root).as_posix()
-        except ValueError:
-            return str(path)
+        relative = self.inside(path)
+        return str(path) if relative is None else relative.as_posix()
 
     def tracked(self, path: Path):
-        try:
-            parts = path.relative_to(self.root).parts
-        except ValueError:
-            return True
-        return not (parts and parts[0] in SKIP_DIRS)
+        """Whether an edit needs a task record: not under the project's work folder, and not in the research store
+        that RESEARCH names, which every project shares and which holds copies of other people's work."""
+        research = os.environ.get("RESEARCH", "").strip()
+        if research:   # links are followed: one in the store can lead into the project, and that edit is the project's
+            store, edited, project = (os.path.normcase(os.path.realpath(p)) for p in (research, path, self.root))
+
+            def within(folder, place):
+                with contextlib.suppress(ValueError):   # paths on different drives share no folder
+                    return os.path.commonpath([folder, place]) == folder
+                return False
+            if within(store, edited) and not (within(store, project) and within(project, edited)):   # a store can hold the project too
+                return False
+        parts = getattr(self.inside(path), "parts", None)
+        return parts is None or not (parts and parts[0] in SKIP_DIRS)
 
     def same(self, a: str, b: str):
         return os.path.normcase(a) == os.path.normcase(b)
@@ -708,6 +730,21 @@ class Hooks:
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                 "permissionDecisionReason": f"{MARKER} Heredocs are blocked in this project: write the script or "
                 f"text to a file with {writer}, then run it by its path."}}
+
+    def git_block(self):
+        """Deny a Git or gh command that could change something: the owner runs those."""
+        shells = GIT_SHELLS[self.harness].get(self.data.get("tool_name"))
+        command = (self.data.get("tool_input") or {}).get("command")
+        if self.git_changes or not shells or not isinstance(command, str):
+            return None
+        reason = git_guard.refusal(command, shells)
+        if not reason:
+            return None
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                "permissionDecisionReason": f"{MARKER} Refused, and nothing in this call ran: {reason}. Agents in this "
+                "project run only Git and gh commands that read; the owner runs the rest. Give the owner the exact "
+                "command to run, and do not run it another way, such as from a script. "
+                "context/manuals/tool-call-refusals.md lists what passes."}}
 
     def filled(self, lines, budget, cut_note, measure=len):
         """The lines that fit in budget, measured by measure, in order, ending with cut_note when any were left out."""
@@ -1061,8 +1098,10 @@ class Hooks:
         return "\n".join(kept + [closing(len(lines) - len(kept))])
 
     def guards(self):
-        if self.data.get("tool_name") in SHELL_TOOLS[self.harness]:
-            return self.shell_guard()
+        if self.data.get("tool_name") in SHELL_TOOLS[self.harness] and (denied := self.shell_guard()):
+            return denied
+        if denied := self.git_block():
+            return denied
         if self.data.get("tool_name") not in EDIT_TOOLS[self.harness]:
             return None
         paths = self.edited_paths()
@@ -1186,14 +1225,14 @@ def log_run(root: Path, record: dict):
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def run_hook(root: Path, harness: str, part, raw: str):
+def run_hook(root: Path, harness: str, part, raw: str, git_changes: bool = False):
     """Handle one event; returns (output object or None, exit code)."""
     started = time.monotonic()
     data = {}
     result, code, output = "ok", 0, None
     try:
         data = json.loads(raw or "{}")
-        hooks = Hooks(root, harness, data)
+        hooks = Hooks(root, harness, data, git_changes)
         output = hooks.handle(part)
         failed = getattr(hooks, "failed", None)
         if output:
@@ -1423,18 +1462,21 @@ def self_test(work: Path) -> int:
            "line 1", "Editing the list by hand is refused", "## Dead ends", note_name)) and "Cut here" not in sent
            and len(sent) <= BUDGET, sent[:400])
     # A link made after both tasks started can make two tasks' checkpoints one file: it is sent to neither.
-    alias_name = "work/task/alias_checkpoint.md"
-    os.link(over / note_name, over / alias_name)
+    alias_name, linked = "work/task/alias_checkpoint.md", True
+    try:
+        os.link(over / note_name, over / alias_name)
+    except OSError as error:   # a file system without hard links: only this case is left out
+        linked = False
+        print(f"SKIPPED  checkpoint_shared_through_a_link_not_sent: {error}", file=sys.stderr)
     o_probe = Hooks(over, "claude", {"session_id": "O", "hook_event_name": "SessionStart"})
     listed = o_probe.tasks()
     other_task = {"id": "000000000abc", "text": "Other", "state": "in progress", "checkpoint": alias_name,
                   "claim": {"harness": "codex", "session": "P"}}
     shared_block = o_probe.checkpoint_block(listed + [other_task])
     alone_block = o_probe.checkpoint_block(listed)
-    (over / alias_name).unlink()
-    expect("checkpoint_shared_through_a_link_not_sent", f"is the same file as {alias_name}" in shared_block
-           and "codex session P" in shared_block and "Finish the oversized task" not in shared_block
-           and "Finish the oversized task" in alone_block, shared_block[-300:])
+    (over / alias_name).unlink(missing_ok=True)
+    expect("checkpoint_shared_through_a_link_not_sent", "Finish the oversized task" in alone_block and (not linked or f"is the same file as {alias_name}" in shared_block
+           and "codex session P" in shared_block and "Finish the oversized task" not in shared_block), shared_block[-300:])
     (over / note_name).write_text("---\nDocument Type: \"checkpoint\"\n---\n\n# Checkpoint\n\n" + "".join(f"- hand line {n} " + "y" * 180 + "\n"
                                                               for n in range(80)), encoding="utf-8")
     sent = ctx(run_hook(over, "claude", CHECKPOINT_PART, json.dumps(data))[0] or {})
@@ -1782,10 +1824,57 @@ def self_test(work: Path) -> int:
     expect("other_commands_allowed", not any(denied(o) for o in outs), [c for c, o in zip(plain, outs) if denied(o)])
     out, _ = hook("claude", "PreToolUse", "A", tool_name="Read", tool_input={"command": "cat <<EOF"})
     expect("heredoc_guard_only_for_shell_tools", not denied(out))
+    changing = [("claude", "Bash", "git status && git push"), ("claude", "PowerShell", "& git commit -m x"),
+                ("claude", "Monitor", "git fetch"), ("claude", "Bash", "gh pr create --draft"),
+                ("codex", "Bash", "$x = git push"), ("codex", "Bash", "X=1 git push")]
+    outs = [hook(h, "PreToolUse", "A" if h == "claude" else "B", tool_name=t, tool_input={"command": c})[0]
+            for h, t, c in changing]
+    said = [(o.get("hookSpecificOutput") or {}).get("permissionDecisionReason", "") for o in outs]
+    expect("git_changes_denied", all(denied(o) for o in outs) and "git push is not" in said[0]
+           and all("Give the owner the exact command" in text for text in said),
+           [c for (_, _, c), o in zip(changing, outs) if not denied(o)])
+    reading = [("claude", "Bash", "git status; gh pr view 4"), ("claude", "PowerShell", "$x = git log -1"),
+               ("codex", "Bash", "git diff"), ("claude", "Read", "git push"), ("claude", "Bash", None)]
+    outs = [hook(h, "PreToolUse", "A" if h == "claude" else "B", tool_name=t, tool_input={"command": c})
+            for h, t, c in reading]
+    expect("git_reads_allowed", not any(denied(o) or code for o, code in outs), outs)
+    allowed = [run_hook(root, h, None, json.dumps({
+        "hook_event_name": "PreToolUse", "session_id": "A" if h == "claude" else "B", "cwd": str(root), "tool_name": t,
+        "tool_input": {"command": c}}), git_changes=True)[0] or {} for h, t, c in changing + [heredocs[0]]]
+    expect("git_changes_allowed_when_told", [denied(o) for o in allowed] == [False] * len(changing) + [True],
+           [denied(o) for o in allowed])
     hook("claude", "PostToolUse", "A", tool_name="Write", tool_input={"file_path": str(root / "docs" / "a.md")})
     hook("claude", "PostToolUse", "A", tool_name="Write", tool_input={"file_path": str(root / "work" / "x.md")})
+    # The shared research store is outside the project: an edit there is skipped, one beside it is recorded.
+    store, beside = work / "RESEARCH", work / "RESEARCH-notes"
+    saved = os.environ.get("RESEARCH")
+    os.environ["RESEARCH"] = str(store)
+    try:
+        hook("claude", "PostToolUse", "A", tool_name="Write",
+             tool_input={"file_path": str(store / "studies" / "s" / "SUMMARY_x.md")})
+        hook("claude", "PostToolUse", "A", tool_name="Write", tool_input={"file_path": str(beside / "n.md")})
+        store.mkdir(exist_ok=True)   # a link in the store that leads into the project: the edit is the project's
+        (root / "docs").mkdir(exist_ok=True)
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(root / "docs"), str(store / "linked"))
+        else:
+            (store / "linked").symlink_to(root / "docs", target_is_directory=True)
+        hook("claude", "PostToolUse", "A", tool_name="Write", tool_input={"file_path": str(store / "linked" / "b.md")})
+        os.environ["RESEARCH"] = str(root.parent)   # a store that holds the project: only what is beside the project is the store's
+        for edited in (root / "docs" / "c.md", root.parent / "studies" / "SUMMARY_y.md"):
+            hook("claude", "PostToolUse", "A", tool_name="Write", tool_input={"file_path": str(edited)})
+        os.environ["RESEARCH"] = str(root / "docs" / "store")   # and a store inside the project
+        hook("claude", "PostToolUse", "A", tool_name="Write", tool_input={"file_path": str(root / "docs" / "store" / "SUMMARY_z.md")})
+    finally:
+        if saved is None:
+            os.environ.pop("RESEARCH", None)
+        else:
+            os.environ["RESEARCH"] = saved
     state = json.loads(task_list.state_file(root, "claude", "A").read_text(encoding="utf-8"))
-    expect("post_tool_records_tracked_only", [w["path"] for w in state["writes"]] == ["docs/a.md"], state["writes"])
+    expect("post_tool_records_tracked_only", [w["path"] for w in state["writes"]]
+           == ["docs/a.md", str(beside / "n.md"), "docs/b.md", "docs/c.md"],
+           state["writes"])
     patch = "*** Begin Patch\n*** Update File: docs/a.md\n@@\n-a\n+b\n*** End Patch\n"
     out, _ = hook("codex", "PreToolUse", "B", tool_name="apply_patch", tool_input={"command": patch})
     expect("warns_about_other_sessions_file", "claude session A changed it" in ctx(out), ctx(out))
@@ -2071,6 +2160,8 @@ def main() -> int:
     parser.add_argument("--harness", choices=task_list.HARNESSES)
     parser.add_argument("--project-root", type=Path)
     parser.add_argument("--part", choices=STATE_PARTS + (CHECKPOINT_PART,) + RULES_PARTS)
+    parser.add_argument("--allow-git-changes", action="store_true",
+                        help="let agents run Git and gh commands that change something")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--work", type=Path)
     args = parser.parse_args()
@@ -2081,7 +2172,7 @@ def main() -> int:
     if not args.harness or not args.project_root:
         parser.error("--harness and --project-root are required")
     raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")
-    output, code = run_hook(args.project_root.resolve(), args.harness, args.part, raw)
+    output, code = run_hook(args.project_root.resolve(), args.harness, args.part, raw, args.allow_git_changes)
     if output:
         sys.stdout.write(json.dumps(output, ensure_ascii=False))
     return code

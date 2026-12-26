@@ -28,6 +28,8 @@ python scripts/testing/self_tests.py --self-test --work <new folder>
 
 `--work` must be a new or empty folder, outside the codebase or in a folder it skips, such as a project's `work/`.
 
+A test names each case that its folder's file system cannot show, such as a hard link on exFAT, in a `SKIPPED` line or, when its report is JSON, under `skipped`, and goes on with the rest.
+
 ## Output and exit codes
 
 - `PASSED <test>: <seconds> s` or `FAILED <test>: exit <code> after <seconds> s; <last output line>; see <output file>`, then `SUMMARY tests=<n> passed=<n> failed=<n>`.

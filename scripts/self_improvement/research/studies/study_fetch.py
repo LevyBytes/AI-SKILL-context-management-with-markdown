@@ -17,15 +17,17 @@ What the record needs from OpenAlex, arXiv, doi.org or the page is read into it;
 Usage (run the script by its path, with the interpreter named):
   python study_fetch.py <arXiv-ID|DOI|OpenAlex-ID|PMC-ID|pmid:N|URL> --out-dir <research-store>
                         [--field <subject>/<topic>] [--kind study|opinion|documentation] [--name <folder-name>]
-                        [--title <title>] [--page <saved-page>]
-                        [--add-file <path> ...] [--downloaded-from <address>] [--no-document]
+                        [--title <title>] [--page <saved-page>] [--page-address declared|served]
+                        [--add-file <path> ...] [--downloaded-from <address>] [--confirmed <who and why>]
+                        [--copy-version <version>] [--no-document]
                         [--keys <keys-folder>] [--plan]
   python study_fetch.py --links <links-file> --out-dir <research-store> [--keys <keys-folder>] [--plan]
+  python study_fetch.py --without-body --out-dir <research-store>
   python study_fetch.py --check-keys [--keys <keys-folder>]
   python study_fetch.py --self-test --work <empty folder>
 
-`--out-dir` is required. Point it at the project's `research` folder, the research store that version control
-ignores; it holds studies/, opinions/ and documentation/, and papers and pages are third-party copyrighted content.
+`--out-dir` is required. Point it at `$RESEARCH`, the research store every project shares, outside every repository;
+it holds studies/, opinions/ and documentation/, and papers and pages are third-party copyrighted content.
 
 Notes for agents driving this script
   - Kind: a study when the work has an arXiv ID, or when OpenAlex types it article, review, preprint, conference-paper,
@@ -55,9 +57,16 @@ Notes for agents driving this script
     has one other than arXiv's own, written in lowercase with "/" as "_"; otherwise its arXiv ID without the version,
     with "/" as "_" for an old-style ID; otherwise its OpenAlex work ID. A DOI slug longer than 64 characters keeps its first 55 and adds the first 8 hex
     characters of the DOI's SHA-256. A web article's ID is its host, without "www." and with "." as "-", then "-" and
-    the first 12 hex characters of the SHA-256 of its address: the page's canonical link when it has one, otherwise
-    the address it was served from, with the scheme as https, no fragment, no tracking parameters (utm_*, fbclid,
-    gclid, mc_cid, mc_eid), sorted query parameters and no trailing "/".
+    the first 12 hex characters of the SHA-256 of its address, with the scheme as https, no fragment, no tracking
+    parameters (utm_*, fbclid, gclid, mc_cid, mc_eid), sorted query parameters and no trailing "/". That address is
+    the one the page declares, in its canonical link or else its og:url, when it is on the host the page was served
+    from and is not the site's front page declared by another page; otherwise it is the address the page was served
+    from, or the one given with --page, and a note says so, since a site can declare a placeholder.
+  - A stored web page is replaced only by a page from the address the stored one came from. One from another address
+    that goes by the same address stops the script, because a site can declare one address on several pages; so does
+    --plan. After comparing the two, --page-address declared replaces the stored page and --page-address served saves
+    this one under its own address. A page stored earlier under a declared address that is refused now keeps that
+    address, with a note; saving it again with --page-address served moves its record, files and summary to its own.
   - <field> is two folders, <main subject>/<sub topic>, from the subfield of OpenAlex's primary topic for the work:
     FIELD_SUBJECTS names the discipline that covers each of OpenAlex's 26 fields, and SUBFIELD_TOPICS each of its 252
     subfields, so Space and Planetary Science is planetary_sciences/space and Virology is biology/virology. Each name
@@ -95,46 +104,68 @@ Notes for agents driving this script
   - --add-file copies a local file into the work's folder under its own name, and --add-file-as <name> <path> under a
     name you give, such as <key>.paper.pdf for a generic paper.pdf; both record the source path and SHA-256. The same
     bytes under that name are skipped; different bytes stop the script. --downloaded-from <address> adds the web
-    address the files were downloaded from in a browser, such as a ResearchGate page, to each one's source. Keep any
-    later material built from a work in its folder.
+    address the files were downloaded from in a browser, such as a ResearchGate page, to each one's source. A browser's
+    unfinished download and a PDF without its end marker are refused. Keep any later material built from a work in its
+    folder.
+  - Identity: a file that becomes the study itself, whether --add-file brings it, the search finds it or the folder holds
+    it already, is first compared with the record by study_identity.py: its title, authors, year, and the DOI or arXiv
+    ID it shows. An added file that is another work stops the script and nothing is saved. One it doubts, such as a scan or
+    a retitled preprint, stops too, until --confirmed says who decided that it is the study and why. A copy found online
+    that is not a match is listed with why and the search goes on. The record's "document_check" keeps what was compared
+    and the version: published, accepted manuscript, preprint or unknown; --copy-version names it after reading the
+    file. A document the record named before is not checked again. Reading a PDF needs pypdf; without it every PDF is
+    doubtful.
   - The study itself: a study's record names in "document" the file that is the study, HTML by preference, else PDF.
     A file the folder already has or that --add-file brings comes first: an HTML file that is not refused as below,
     else the folder's PDF when it holds exactly one, and a copy held under another name takes the study's own,
-    <id>.html or <id>.pdf. Otherwise the script searches online: arXiv's HTML version and the HTML of OpenAlex's
-    locations (best_oa_location, every location not marked closed, open_access.oa_url); then arXiv's PDF and the
-    locations' PDFs; then Semantic Scholar's open access PDF for the DOI; then the copies of the DOI that OpenAIRE
+    <id>.html or <id>.pdf. Otherwise the script searches online: the HTML of OpenAlex's locations (best_oa_location,
+    every location not marked closed, open_access.oa_url); then the locations' PDFs; then Semantic Scholar's open access
+    PDF for the DOI; then the copies of the DOI that OpenAIRE
     lists, HTML before PDF;
     and only then CORE's records of the DOI (full-text links and repository files, HTML before PDF, then, with a CORE
     key, CORE's own API download for a record with a downloadUrl, as CORE's download policy asks), since CORE allows
     few requests and answers slowly. A refused page's citation_pdf_url, where Google Scholar asks an abstract page to
     name its full-text PDF, is tried after that source's own PDFs; an address is never fetched twice the same way, and
     each candidate gets 30 seconds. A PDF is a file that starts with %PDF-. An HTML page is refused when it is not an
-    HTML page (JATS XML is not), when its title is a bot check's, or when it is empty, without readable text; the
-    first candidate not refused is saved as <id>.html or <id>.pdf with its address. Nothing checks that the copy is
-    the study. A paywalled publisher's page is never requested: a location OpenAlex marks closed, often a doi.org
+    HTML page (JATS XML is not), when its title is a bot check's, when it is empty, without readable text, or when it
+    has fewer than STUDY_MIN_WORDS words of readable text, too few to be a full text, such as a repository's
+    or publisher's landing page, whose own PDF is then tried as above; the same holds for an HTML file the folder
+    already has. The first candidate that is neither refused nor another work is saved as <id>.html or <id>.pdf
+    with its address. A paywalled publisher's page is never requested: a location OpenAlex marks closed, often a doi.org
     redirect, is left out, and an address on ScienceDirect (sciencedirect.com or linkinghub.elsevier.com, where
     doi.org sends Elsevier's DOIs) is recorded as not requested. So is a ResearchGate page, which shows scripts a
-    security check; its PDF is downloaded in a browser and added with --add-file and --downloaded-from. With no copy
+    security check, and every arXiv full text: their PDFs are downloaded in a browser and added with --add-file and
+    --downloaded-from; study_queue.py keeps the queue of such downloads. With no copy
     the work is still saved, "document" is "", and "document_search" records the date and every candidate with what
-    each turned out to be, so a later run can try again. Web pages and --no-document skip this.
+    each turned out to be, so a later run can try again. When a platform's lookup failed, or a candidate's site refused
+    for now (HTTP 429 or 503, or any refusal by arXiv), the search is incomplete: "document_search" names those
+    sources in "unanswered" and the run says a later one is worth trying. A record last saved before the script wrote
+    "unanswered" shows such a refusal only in its results. Web pages and --no-document skip this. For an opinion or
+    documentation with a scholarly ID, no copy is searched for: a file that --add-file brings becomes its "document" in
+    the same way and after the same check.
   - Links: --links <file> saves every work a JSON object names, from each work's scholarly ID to the addresses found
     for it elsewhere, such as by a search engine or in a session's earlier fetches, each an address or {"url": ...,
     "found_by": ...}; a found_by of Bing gives the label "Bing link". The links supplement the platforms and never
     replace them: they are tried, in their order and then the PDFs their refused pages declare, only after every
-    platform above finds no copy, and the same way. One prefetch covers every DOI; works are saved one at a time,
-    those already stored first. The run ends by listing, for each work left without a copy, its ResearchGate pages to
-    download in a browser.
+    platform above finds no copy, and the same way. The works are saved at the same time, each waiting only for the services
+    it needs, and a platform is asked about several of their DOIs in one request. The run ends by listing, for each work
+    left without a copy, its arXiv and ResearchGate
+    addresses to download from in a browser.
   - References: a study's REFERENCES.json, written once, lists its references: the list its publisher filed with
     Crossref, in order, each with its DOI and text, and OpenAlex's ID, title and year for each cited DOI OpenAlex has;
     without a Crossref list, the works OpenAlex records as cited; without those, the list items under the references
     heading of the study's own HTML. With none, or when a platform fails, "references_search" records the date and
     why, and a later save tries again.
-  - Saving many studies: a caller importing this script calls prefetch(dois) first, which asks CORE about 25 DOIs a
+  - Saving many studies: a caller importing this script calls prefetch(dois, store) first, which asks CORE about 25 DOIs a
     search, Semantic Scholar about 50 a request and OpenAIRE about 10 a request, one request at a time, and keeps the
-    answers, then saves the studies one at a time. --links does the same for its works, and asks arXiv for their
-    records in one API request per 50 arXiv IDs.
-  - --plan prints the folder and every file the run would write or copy, and writes nothing. It reads the work's
-    records but fetches no copy of the study: it lists the addresses a run would try first, arXiv's and OpenAlex's.
+    answers, then saves the studies. --links asks for as many of its works in one request, once one of them needs the
+    platform, and asks arXiv for their records in one API request per 50 arXiv IDs.
+  - --plan prints the folder and every file the run would write or copy, and writes none of them. It reads the work's
+    records but fetches no copy of the study: it lists the addresses a run would try first, OpenAlex's, and arXiv's for the browser.
+    Its lookups are requests like any other, so a store that is there records their turns and a service's refusal.
+  - --without-body prints, for each stored work whose summary holds front matter only, the summary's path in the store,
+    a tab and the work's title, and sends no request. A search of the summaries finds such a work only by its title,
+    keywords and other front matter.
   - API keys: the key records that the sibling api_keys.py stores in the project's secrets folder, encrypted for the
     current user with DPAPI on Windows or systemd-creds on Linux: the openalex record's key goes to OpenAlex, the core
     record's to CORE and the semanticscholar record's to Semantic Scholar. The folder is found as api_keys.py finds it,
@@ -152,37 +183,52 @@ Notes for agents driving this script
     pass it with --page.
   - "Socket blocked (WinError 10013 / EACCES)": the OS refused this interpreter's connection; a sandboxed shell or a
     per-executable firewall rule.
-  - HTTP 429: the platform is limiting this IP address; wait until the time the message names, when it names one,
-    before the next request.
-  - "arXiv refused": arXiv answered HTTP 429, 403 or 503, so the script sent no further request to arXiv in that run
-    and every later work names the refusal. arXiv states no wait time; wait hours, not minutes, before one new
-    request, and never fetch the same works from another arXiv address to get around the refusal. A refusal that
-    lasts goes to arXiv through its contact page (https://info.arxiv.org/help/contact.html), the owner's decision.
+  - "limits its requests and asks for none before": the platform named a wait longer than an hour, the longest that a run waits;
+    run the same command again after the time the message gives.
+  - "headless browser": arXiv's API is read only through headless Microsoft Edge, or Google Chrome where Edge is
+    missing, driven by Playwright for Python in this interpreter; install Playwright there, with the owner's yes, or
+    save the arXiv work from a browser and add it with --add-file.
+  - "refused an earlier request" or "until the owner allows it": a service answered HTTP 403, or 429 or 503 without naming a
+    wait or right after one, so the script sends it nothing more, at any of its hosts or through a redirect. The store, which is made for this
+    when there is none yet, keeps the refusal in .study_services.json, so later runs and every queue on the store keep to
+    it as well; --plan keeps it there too, and only prints it when there is no store. Tell the owner, wait hours, not
+    minutes, before one new request, and never fetch the same works from another address of the service to get around the
+    refusal. Once the owner says that requests may go on, study_queue.py allow records the owner's words for the refusal
+    whose ID the message gives. An arXiv refusal that lasts goes to arXiv through its contact page
+    (https://info.arxiv.org/help/contact.html), the owner's decision.
   - "key record could not be read": the record was stored by another user or on another computer, or was changed,
     or this system has neither DPAPI nor systemd-creds 256; the owner stores the key again with api_keys.py store
     --replace, or sets the platform's environment variable.
-  Etiquette: from the command line, one work per invocation, with a pause of at least 15 seconds between
-  invocations. Whatever a service allows, no request asks it for more than 50 items (BATCH_MAX), and requests go one
-  at a time. arXiv's API terms (https://info.arxiv.org/help/api/tou.html) allow one API request every three seconds
-  over a single connection, across all the machines one controls, and forbid getting around the limit; arxiv.org's
-  robots.txt asks automated clients for 15 seconds between page requests (Crawl-delay: 15) and permits no
-  indiscriminate downloads. The script sends every request to an arXiv address, arxiv.org, export.arxiv.org or an
-  arXiv DOI on doi.org, whichever source listed it, one at a time: an API request three seconds after the previous
-  arXiv request ends, a page or PDF 15 seconds after the previous page ends. Once arXiv refuses a request with HTTP
-  429, 403 or 503, the script sends no further arXiv request in that run; a Retry-After of at most 60 seconds is
-  waited out and the request tried once more. OpenAlex shares
-  one daily budget per IP address without a key. CORE states its limit in its X-RateLimit-Limit header, ten
-  requests a window, and once they are spent the time to retry in X-RateLimit-Retry-After; the script starts its
-  CORE requests six seconds apart and gives each up to 150 seconds, since CORE's search is slow. CORE's own download
+  Etiquette: every service has a pace of its own, and none slows down another: saves in one store run at the same time, from
+  separate commands, the works of --links and scripts that import this one, and a request waits only for the service it goes
+  to. Two pages or PDFs from one site are a random 25 to 50 seconds (SITE_PAUSE) apart, or the owner's interval for the
+  site, counted from the answer, the way a person opens one study after another there; a platform's API keeps the interval
+  below. When a service limits its requests (HTTP 429 or 503) and names the wait, in Retry-After or X-RateLimit-Retry-After,
+  nothing on the store asks it sooner, and then the same request is sent again; a search for a copy first tries its other
+  sources. When it names no wait, limits the first request after one too, or refuses with HTTP 403 or 503, the script sends it
+  nothing more, in that run or a later one on the same store, until the owner allows it. The store's .study_services.json
+  keeps all of this across runs. Whatever a service allows, no request asks it for more than 50 items (BATCH_MAX), and its
+  requests start one after another. arXiv's API terms (https://info.arxiv.org/help/api/tou.html) allow one API request every three seconds
+  over a single connection, across all the machines one controls, and forbid getting around the limit. arXiv limited the
+  script's own Python client after about five answers even within that limit, while a headless browser was answered, so
+  the script sends every request to arXiv's API through one headless Edge page that loads only its main document, every
+  image, style, script and frame aborted before it is sent. Its full texts are left to the visible browser, whichever
+  source lists them. Every service's requests start at least twice as far apart as its published free limit allows:
+  arXiv's go one at a time, six seconds after the previous one ends. OpenAlex allows 10 requests a second without a key, from one daily
+  budget per network, and a new free key spends its first $1 of daily budget at most $0.10 every 5 minutes, about 3.3
+  list requests a second; the script starts its OpenAlex requests 0.6 seconds apart. CORE allows 10 requests a
+  minute without a key and 25 with a registered personal key, states its limit in its X-RateLimit-Limit header and,
+  once it is spent, the time to retry in X-RateLimit-Retry-After; the script starts its CORE requests 12 seconds apart
+  and gives each up to 150 seconds, since CORE's search is slow. CORE's own download
   and reader pages sit behind a browser check, so only the copies its records link to elsewhere, and its API
   download with a key, can be fetched. Semantic Scholar shares one limit among keyless callers and allows a key one
-  request a second across all endpoints; the script starts one every 1.1 seconds and retries an HTTP 429 three
-  times, waiting longer each time. Crossref's public pool allows five requests a second for one record each, one at a time;
-  the script sends its Crossref requests one at a time, a quarter second apart, and no contact details. OpenAIRE's
-  Graph API states its limit in X-RateLimit-Limit, 7,200 requests an hour without a token when checked on 2026-11-27;
-  the script starts them 0.6 seconds apart. NCBI's E-utilities allow three requests a second per IP address without
-  a key (https://www.ncbi.nlm.nih.gov/books/NBK25497/) and state it in X-RateLimit-Limit when checked on 2026-12-03;
-  the script asks PubMed only for a venue, at most once a work, half a second apart, and sends no contact details.
+  request a second across all endpoints; the script starts one every 2 seconds. Crossref's public pool allows five requests a second for one record each, one at a time;
+  the script sends its Crossref requests one at a time, 0.4 seconds apart, and no contact details. OpenAIRE's
+  Graph API allows 60 requests an hour without a token and 7,200 with one (https://api.openaire.eu/graph/llms.txt,
+  checked on 2026-12-21); the script sends no token and starts its requests 120 seconds apart. NCBI's E-utilities
+  allow three requests a second per IP address without a key (https://www.ncbi.nlm.nih.gov/books/NBK25497/) and state
+  it in X-RateLimit-Limit when checked on 2026-12-03; the script asks PubMed only for a venue, at most once a work,
+  0.7 seconds apart, and sends no contact details.
 
 This is an original implementation written from arXiv's, OpenAlex's, CORE's, Semantic Scholar's, OpenAIRE's,
 Crossref's and NCBI's public API documentation.
@@ -190,13 +236,20 @@ Crossref's and NCBI's public API documentation.
 from __future__ import annotations
 
 import argparse
+import atexit
 import codecs
+import concurrent.futures
+import contextlib
+import datetime
 import email.utils
 import hashlib
 import html.parser
 import json
 import os
+import queue
+import random
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -212,6 +265,7 @@ from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import api_keys  # noqa: E402  the sibling key store, which reads DPAPI records
+import study_identity  # noqa: E402  the sibling check that a copy is the study its record names
 
 TOOL_MAP = {
     "tags": ["design"],
@@ -249,18 +303,32 @@ RECORD_SUFFIXES = {"study": ".study.json", "opinion": ".opinion.json", "document
 CHROME_USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
                      "Chrome/158.0.0.0 Safari/537.36")  # a trusted browser's; API servers limit unfamiliar agents
 HEADERS = {"User-Agent": CHROME_USER_AGENT, "Accept-Language": "en-US"}
-ARXIV_INTERVAL = 3.0  # arXiv's API terms: one request every three seconds over a single connection
-ARXIV_PAGE_INTERVAL = 15.0  # arxiv.org's robots.txt: Crawl-delay: 15 for every automated client
-ARXIV_RETRY_MAX = 60.0  # the longest Retry-After from arXiv waited out once; a longer one, or none, ends arXiv's part
+# Every service's interval is at least twice the shortest its published free limit allows (owner's rule, 2026-12-21).
+ARXIV_INTERVAL = 6.0  # arXiv's API terms allow one request every three seconds over a single connection
 BATCH_MAX = 50  # the most items one request asks any service for, whatever the service allows (owner's limit)
 ARXIV_BATCH = BATCH_MAX  # arXiv IDs per API request when a links file's records are fetched together
-CORE_INTERVAL = 6.0
+CORE_INTERVAL = 12.0  # CORE allows 10 requests a minute without a key (25 with a registered personal key)
 CORE_TIMEOUT = 150  # CORE's search often takes 20 to 70 seconds to answer
 CORE_BATCH = 25  # DOIs per CORE search in prefetch, so that a page of BATCH_MAX results seldom cuts one off
 CORE_PAGE = BATCH_MAX  # results per CORE batch search, the limit in CORE_BATCH_SEARCH
 S2_BATCH_SIZE = BATCH_MAX  # DOIs per Semantic Scholar batch request in prefetch
-S2_INTERVAL = 1.1  # Semantic Scholar: a key allows one request a second across all endpoints; keyless callers share one
+S2_INTERVAL = 2.0  # Semantic Scholar allows a key one request a second across all endpoints; keyless callers share one
 DOC_TIMEOUT = 30  # seconds a candidate copy of the study gets, so a site that hangs does not hold a study up
+# The fewest words of readable text a study's own HTML has: the shortest of 313 study copies in one store held 3,081
+# on 2026-12-21, and a Zenodo record's landing page 639, so a page below this is a landing page, not the study.
+STUDY_MIN_WORDS = 1500
+BROWSER_CHANNELS = ("msedge", "chrome")  # the installed browsers Playwright drives for arXiv, Edge first
+BROWSER_TIMEOUT = 90  # seconds an arXiv API request through the browser gets
+# Seconds between two downloads of a page or a PDF from the same site, chosen at random each time like a person who opens one
+# study after another there; on 2026-12-21 arXiv refused the fifth of a run of saves 18 to 25 s apart. Other sites wait for nothing.
+SITE_PAUSE = (25.0, 50.0)
+PAUSE_WAIT_MAX = 3600.0  # the longest wait for a service that limits its requests: a longer one ends the request at once, saying when
+STORE_LOCK = ".study_fetch.lock"  # in the store: held while a save reads which works there are and while it writes its files
+# In the store: each service's next free time, the owner's interval for it and its refusals, which every queue and every
+# run on the store shares, so that two of them never ask a service sooner than one would, or after it refused the other.
+SERVICES_FILE = ".study_services.json"
+ARXIV_LOCK = ".study_arxiv.lock"  # in the store: held by a request to arXiv's API from its turn to its answer
+STAGE = ".study-stage-"  # starts the name of a file or folder a save is still writing
 # Sites whose pages are never requested as a study's copy. ScienceDirect, where doi.org sends Elsevier's DOIs through
 # linkinghub.elsevier.com, sells access to most studies it holds and refuses scripted requests. ResearchGate holds many
 # authors' own free copies but shows scripts a security check, so its PDF is downloaded in a browser and added.
@@ -269,13 +337,20 @@ BROWSER_SITES = ("researchgate.net",)
 PAYWALLED_NOTE = "not requested: a paywalled publisher's page; look for the authors' free copy, such as on ResearchGate"
 BROWSER_NOTE = ("not requested: ResearchGate shows scripts a security check; download its PDF in a browser and add it "
                 "with --add-file and --downloaded-from")
-CROSSREF_INTERVAL = 0.25  # Crossref's public pool: 5 single-record requests a second, one at a time
+ARXIV_NOTE = ("not requested: arXiv's full texts are downloaded in the visible browser; add the PDF with --add-file and "
+              "--downloaded-from")
+# Suffixes under which a domain name is registered one label deeper, so that two universities are two services.
+SECOND_LEVEL = frozenset("ac co com edu gov net org".split())
+UNFINISHED_SUFFIXES = (".crdownload", ".part", ".partial", ".download", ".tmp")  # a browser's unfinished download
+CROSSREF_INTERVAL = 0.4  # Crossref's public pool allows 5 single-record requests a second, one at a time
 OPENALEX_BATCH = BATCH_MAX  # IDs or DOIs per OpenAlex list request when filling in references
-OPENALEX_INTERVAL = 0.11  # OpenAlex allows 10 requests a second per IP address; list requests start this far apart
+# OpenAlex allows 10 requests a second without a key, and a new free key spends its first $1 at most $0.10 every 5
+# minutes: list requests ($0.0001 each) about 3.3 a second.
+OPENALEX_INTERVAL = 0.6
 OPENAIRE_BATCH = 10  # DOIs per OpenAIRE request in prefetch, comma-separated in one pid; 11 answer HTTP 400
 OPENAIRE_PAGE = BATCH_MAX  # products per OpenAIRE request, the pageSize in OPENAIRE_PRODUCTS
-OPENAIRE_INTERVAL = 0.6  # OpenAIRE's Graph API stated 7,200 requests an hour without a token
-PUBMED_INTERVAL = 0.5  # NCBI's E-utilities: three requests a second per IP address without a key
+OPENAIRE_INTERVAL = 120.0  # OpenAIRE's Graph API allows 60 requests an hour without a token (llms.txt, 2026-12-21)
+PUBMED_INTERVAL = 0.7  # NCBI's E-utilities allow three requests a second per IP address without a key
 DOI_QUERY_RE = re.compile(r'^10\.[^\s"\\]+$')
 ATOM = "{http://www.w3.org/2005/Atom}"
 ARXIV_NS = "{http://arxiv.org/schemas/atom}"
@@ -486,16 +561,27 @@ REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
 
 
 class StudyError(Exception):
-    """A user-facing failure: bad input, a missing record or field, a block, or an unsafe output path."""
+    """A user-facing failure: bad input, a missing record or field, a block, or an unsafe output path. temporary is
+    True when the same request is worth sending again later."""
+
+    temporary = False
 
 
 class Refused(StudyError):
-    """A server's refusal, HTTP 403, 429 or 503, with the seconds its Retry-After header gives, when it gives them."""
+    """A server's refusal, HTTP 403, 429 or 503, with the seconds to wait that its headers name, when they name them.
+    HTTP 429 and 503 ask for a later request; a site's HTTP 403 mostly stands."""
 
-    def __init__(self, message: str, code: int, retry_after: Optional[float] = None):
+    def __init__(self, message: str, code: int, retry_after: Optional[float] = None, at: str = ""):
         super().__init__(message)
-        self.code, self.retry_after = code, retry_after
+        self.code, self.retry_after, self.temporary = code, retry_after, code in (429, 503)
+        self.at = at  # the address that answered, after any redirect
 
+
+
+class Paused(StudyError):
+    """A service limits its requests for longer than the one who asks waits."""
+
+    temporary = True
 
 
 def json_text(value) -> str:
@@ -617,6 +703,41 @@ def web_id(url: str) -> str:
     host = urllib.parse.urlsplit(normalized).hostname or ""
     host_slug = re.sub(r"[^a-z0-9]+", "-", host).strip("-")[:40].strip("-")
     return "{0}-{1}".format(host_slug, sha256_bytes(normalized.encode("utf-8"))[:12])
+
+
+def page_url(declared: str, served: str, choice: Optional[str] = None) -> tuple:
+    """Return (the address that names a web page, why the one the page declares is not used or ""). A page declares its
+    address in its canonical link or og:url, which a site can fill in wrongly, with a placeholder or the same address on
+    every page, so a declared address is used only on the host the page was served from, ignoring www., and never when it
+    is the site's front page and the served page is not, such as /?p=123. choice, from --page-address, settles it instead: "declared" or
+    "served"."""
+    if urllib.parse.urlsplit(declared).scheme not in ("http", "https"):
+        return served, ""
+    try:
+        named, own = (urllib.parse.urlsplit(normalize_url(url)) for url in (declared, served))
+    except StudyError:
+        return served, "it is not a web address"
+    if named == own or choice == "declared":
+        return declared, ""
+    if choice == "served":
+        return served, "--page-address served was given"
+    if named.netloc != own.netloc:
+        return served, "it is on another host"
+    if named.path == "/" and not named.query:
+        return served, "it is the site's front page"
+    return declared, ""
+
+
+def downloaded_addresses(source: str) -> list:
+    """The web addresses a file's source says it was downloaded from."""
+    return [part[len("downloaded from "):] for part in source.split(", ") if part.startswith("downloaded from ")]
+
+
+def source_address(source: str) -> str:
+    """The web address a stored page's source names, or "" for a page copied from a file without one."""
+    address = source.split(", copied from ", 1)[0]
+    address = address[len("downloaded from "):] if address.startswith("downloaded from ") else address
+    return address if urllib.parse.urlsplit(address).scheme in ("http", "https") else ""
 
 
 def primary_id(ids: dict) -> tuple:
@@ -769,7 +890,8 @@ def title_name(title: str, site: Optional[set] = None) -> str:
 
 def store_names(root: Path) -> set:
     """Every work folder name in the store, in every tree."""
-    return {folder.name for tree in TREES.values() for folder in work_folders(root / tree)}
+    with store_held(root):
+        return {folder.name for tree in TREES.values() for folder in work_folders(root / tree)}
 
 
 def work_folder_name(title: str, site: Optional[set], taken: set, given: Optional[str] = None) -> tuple:
@@ -799,34 +921,51 @@ def work_folder_name(title: str, site: Optional[set], taken: set, given: Optiona
 
 
 _last_arxiv = [0.0]  # when the last request to any arXiv address ended
-_last_arxiv_page = [0.0]  # when the last arxiv.org page or PDF request ended
-_arxiv_refused = [""]  # once arXiv refuses, the reason every later arXiv request in this process is not sent
+_stopped = {}  # each service that refused a request, and why no later request goes to it in this process
+_on_refusal = [None]  # called with (service, HTTP code) at a refusal, so a caller such as the queue can keep it
 _arxiv_cache = {}  # prefetched API answers by arXiv ID, for this process
-_last_core = [0.0]
-_last_s2 = [0.0]
-_last_crossref = [0.0]
-_last_openalex = [0.0]
-_last_openaire = [0.0]
-_last_pubmed = [0.0]
+# The store whose SERVICES_FILE this process keeps to, whether this run may make a store, and a store that is not there yet when
+# this run begins.
+_store = [None, True, None]
+_unkept = []  # each (service, HTTP code) refused before that store was there to keep it
+_keepers, _keeper_lock = [0, None], threading.Lock()   # the calls that keep to one store at the same time, and its folder
+_store_lock = threading.Lock()
+_store_turn, _holding = threading.Lock(), threading.local()   # the thread of this process that holds a store, see store_held
+_last_core = [0.0, "api.core.ac.uk"]  # when an API was last asked, and its name in SERVICES_FILE
+_last_s2 = [0.0, "api.semanticscholar.org"]
+_last_crossref = [0.0, "api.crossref.org"]
+_last_openalex = [0.0, "api.openalex.org"]
+_last_openaire = [0.0, "api.openaire.eu"]
+_last_pubmed = [0.0, "eutils.ncbi.nlm.nih.gov"]
+_last_sites = {}  # by service, the same for each site that a page or a PDF came from
+_paused = {}  # each service that limits its requests: when the wait it named ends, in this process's seconds
+_turn_locks = {}  # by service: one thread of this process waits for its turn, the others behind it
+_waiting = threading.local()   # longest: how long this thread waits for a service that limits its requests, see longest_wait
 _keys = {"folder": None, "read": {}}
 _pace_lock, _arxiv_lock, _crossref_lock = threading.Lock(), threading.Lock(), threading.Lock()
-_core_cache, _s2_cache, _openaire_cache = {}, {}, {}  # prefetched answers by lowercase DOI, for this process
+_core_cache, _s2_cache, _openaire_cache = {}, {}, {}  # the platforms' answers by lowercase DOI, for this process
+_batch = []  # the lowercase DOIs of a links file whose works are still being saved
+_batch_locks = {}  # by platform: one work asks for several, the others wait for its answer
+_browser_jobs = [None]  # while works are saved at the same time: (requests to arXiv, the thread that sends them)
 
 
 def _blocked(err: OSError) -> bool:
     return getattr(err, "winerror", None) == 10013 or getattr(err, "errno", None) == 13
 
 
-def http_get(url: str, label: str, accept: Optional[str] = None, timeout: float = 60) -> Optional[bytes]:
-    """GET a URL and return its bytes, None on HTTP 404, or raise StudyError without echoing the URL."""
-    answer = _request(url, label, accept, timeout=timeout)
+def http_get(url: str, label: str, accept: Optional[str] = None, timeout: float = 60, turn: Optional[Callable] = None,
+             site: Optional[bool] = None) -> Optional[bytes]:
+    """GET a URL and return its bytes, None on HTTP 404, or raise StudyError without echoing the URL. turn and site are as for
+    _request."""
+    answer = _request(url, label, accept, timeout=timeout, turn=turn, site=site)
     return None if answer is None else answer[0]
 
 
-def fetch_page(url: str, timeout: float = 60) -> tuple:
-    """GET a web article and return (bytes, the address it was served from, the charset its headers declare)."""
+def fetch_page(url: str, timeout: float = 60, site: bool = True) -> tuple:
+    """GET a web article and return (bytes, the address it was served from, the charset its headers declare). site is false
+    when the caller took the site's turn and counts it."""
     label = urllib.parse.urlsplit(url).hostname or "the site"
-    answer = _request(url, label, PAGE_ACCEPT, PAGE_MAX, timeout=timeout)
+    answer = _request(url, label, PAGE_ACCEPT, PAGE_MAX, timeout=timeout, site=site)
     if answer is None:
         raise StudyError("{0} has no page at that address (HTTP 404).".format(label))
     if len(answer[0]) > PAGE_MAX:
@@ -851,27 +990,403 @@ def ascii_address(url: str) -> str:
                                     quote(parts.query), quote(parts.fragment)))
 
 
+def service_of(url: str) -> str:
+    """The service an address belongs to, so that another host of the same one is never a way around its refusal: arXiv
+    whichever host or DOI names it, Google whichever country or product, else the registered domain name."""
+    if is_arxiv_address(url):
+        return "arxiv.org"
+    host = (urllib.parse.urlsplit(url or "").hostname or "").lower().rstrip(".")
+    labels = host.split(".")
+    if len(labels) < 3 or re.fullmatch(r"[\d.]+", host) or ":" in host:
+        name = host
+    else:
+        name = ".".join(labels[-3:] if len(labels[-1]) == 2 and labels[-2] in SECOND_LEVEL else labels[-2:])
+    return "google" if name.startswith("google.") or name == "googleusercontent.com" else name
+
+
+def stop_service(url: str, code: int) -> None:
+    """Keep that the service behind url refused a request, so check_service lets no later one through."""
+    service = service_of(url)
+    if service not in _stopped:
+        _stopped[service] = "{0} refused an earlier request in this run (HTTP {1}), so no further request was sent to {0}".format(
+            "arXiv" if service == "arxiv.org" else service, code)
+        if _on_refusal[0]:
+            _on_refusal[0](service, code)
+        elif current_store() is not None:  # also in a plan: every project keeps to it
+            keep_refusal(_store[0], service, "http-{0}".format(code), "a request of study_fetch.py")
+        elif _store[2] is not None:
+            _unkept.append((service, code))
+
+
+def check_service(url: str, known: bool = False) -> None:
+    """Raise before a request to a service that refused an earlier one, in this process or, by the store's record, in a
+    queue on the same store. With known, what this process knows is enough."""
+    service = service_of(url)
+    if not known and service not in _stopped and current_store() is not None:
+        why = refusal_of(_store[0], service)
+        if why:
+            _stopped[service] = why
+    why = _stopped.get(service)
+    if why:
+        refusal = StudyError(why + ("." if why.endswith("allows it") else "; wait hours before one new request."))
+        refusal.temporary = True
+        raise refusal
+
+
+@contextlib.contextmanager
+def locked(path: Path, busy: str, wait: Optional[float] = None):
+    """Hold the operating system's lock on a file for a whole step. It ends with the process, so a stopped one never
+    leaves it held. Without wait, say busy once, after a second, and wait for the holder to end; with it, raise busy after so
+    many seconds."""
+    if _is_link(path):
+        raise StudyError("The lock file must not be a link: {0}".format(path))
+    handle, told, begun = os.open(os.fspath(path), os.O_RDWR | os.O_CREAT, 0o666), False, time.monotonic()
+    deadline = None if wait is None else time.monotonic() + wait
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise StudyError(busy)
+                if deadline is None and not told and time.monotonic() - begun >= 1:
+                    print(busy, file=sys.stderr, flush=True)
+                    told = True
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(handle)  # closing the handle drops the lock
+
+
+def opened_store(root: Path) -> Path:
+    """The store's folder, made when there is none yet, for a command that keeps a lock or a record in it."""
+    root = Path(root)
+    check_store(root)
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def recorded_services(path: Path) -> dict:
+    """What a SERVICES_FILE holds, {} when there is none."""
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        known = isinstance(entries, dict) and all(isinstance(entry, dict) for entry in entries.values())
+    except ValueError:
+        known = False
+    if not known:  # a refusal could be lost in it, so no request goes on without it
+        raise StudyError("{0} is not the record of services this script wrote; restore it, or remove it once no "
+                         "service it could name is stopped.".format(path))
+    return entries
+
+
+@contextlib.contextmanager
+def services(root: Path):
+    """The store's SERVICES_FILE as {service: entry}, read and written back under a lock; see service_entry."""
+    root = opened_store(root)
+    path = root / SERVICES_FILE
+    with locked(root / (SERVICES_FILE + ".lock"), "{0} is held by another command.".format(path), 30.0):
+        entries = recorded_services(path)
+        before = json_text(entries)
+        yield entries
+        if json_text(entries) != before:
+            _write(path, json_text(entries).encode("utf-8"))
+
+
+def service_entry(entries: dict, name: str) -> dict:
+    """A service's entry: the owner's interval or None, when it was last asked or answered, as text and in seconds, the time its
+    next request may start, the longest wait that the command that set this time allows, the limit it named (see rate_limited) and
+    its refusals."""
+    return entries.setdefault(name, {"interval": None, "last": None, "asked": 0.0, "next_at": 0.0, "longest": 0.0,
+                                     "limited": None, "refused": None, "refusals": []})
+
+
+def read_services(root: Path) -> dict:
+    """The store's services as they stand, without making anything: in a store that was copied without the lock file, no
+    command has written since, and the record is replaced as a whole, so it is read without a lock."""
+    path = Path(root) / SERVICES_FILE
+    if not path.is_file():
+        return {}
+    if not os.path.lexists(os.fspath(path) + ".lock"):
+        return recorded_services(path)
+    with services(root) as entries:
+        return entries
+
+
+def keep_refusal(root: Path, name: str, sign: str, note: str, key: Optional[str] = None) -> None:
+    """Record in the store that a service refused a request, so that nothing asks it until the owner allows it. The refusal has
+    an ID of its own, since two can come in one second and the owner's words count for the one the owner was shown. key is
+    that ID when the request has one: its refusal is kept once, however often a stopped command reports it again, and never
+    comes back after the owner allowed it."""
+    stop = {"id": key or os.urandom(4).hex(), "when": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(time.time())),
+            "sign": sign, "note": note}
+    with services(root) as entries:
+        entry = service_entry(entries, name)
+        if any(refusal_id(past) == key for past in entry["refusals"]):
+            return
+        entry["refused"], entry["limited"] = stop, None   # the latest one, which the owner is shown and allows
+        entry["refusals"].append(stop)
+
+
+def refusal_id(stop: dict) -> str:
+    """What names a refusal: its ID, or its time when an earlier version wrote it without one."""
+    return stop.get("id") or stop["when"]
+
+
+def refusal_of(root: Path, name: str) -> str:
+    """Why no request goes to a service now, as the store records it, or ""."""
+    stop = (read_services(root).get(name) or {}).get("refused")
+    return stopped_why(name, stop) if stop else ""
+
+
+def stopped_why(name: str, stop: dict) -> str:
+    return "{0} refused a request at {1} ({2}, refusal {3}), so no request goes to it until the owner allows it".format(
+        name, stop["when"], stop["sign"], refusal_id(stop))
+
+
+def rate_limited(url: str, code: int, seconds: Optional[float], sent: float) -> bool:
+    """Whether the service behind url may be asked again by itself after an HTTP 429 or 503: when it named the seconds to wait. They
+    are kept, so that nothing on the store asks it sooner, while every other service goes on. A limit that names no wait, or
+    that the first request after such a wait meets, is a refusal like any other, which only the owner ends. sent is when the
+    request started, in time.monotonic's seconds: one that was on its way when the wait began says nothing new."""
+    if code not in (429, 503) or seconds is None:
+        return False
+    name, store, now = service_of(url), current_store(), time.time()
+    if store is None:
+        if sent >= _paused.get(name, float("inf")):
+            return False
+    else:
+        with services(store) as entries:
+            entry = service_entry(entries, name)
+            limit = entry.get("limited")
+            if limit and sent + now - time.monotonic() >= limit["until"]:
+                return False
+            entry["limited"] = {"when": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)), "code": code,
+                                "until": max(now + seconds, limit["until"] if limit else 0.0),
+                                "seconds": max(seconds, limit["seconds"] if limit else 0.0)}
+    _paused[name] = max(_paused.get(name, 0.0), time.monotonic() + seconds)
+    return True
+
+
+def limit_over(url: str, sent: float) -> None:
+    """The service behind url answered a request sent after the wait it had named, so its limit has ended."""
+    name = service_of(url)
+    if sent < _paused.get(name, float("inf")):
+        return
+    _paused.pop(name, None)
+    if current_store() is not None:
+        with services(_store[0]) as entries:
+            if service_entry(entries, name).get("limited") and entries[name]["limited"]["until"] <= time.time():
+                entries[name]["limited"] = None
+
+
+def longest_wait() -> float:
+    """The most seconds that this thread waits for a service that limits its requests: none while a search has other sources left."""
+    return getattr(_waiting, "longest", PAUSE_WAIT_MAX)
+
+
+def limit_left(name: str, left: Optional[float] = None) -> float:
+    """The seconds until a service that limits its requests may be asked again: left, or as far as this process knows. Raises Paused
+    when this thread does not wait that long."""
+    left = max(0.0, _paused.get(name, 0.0) - time.monotonic() if left is None else left)
+    if left > longest_wait():
+        raise Paused("{0} limits its requests and asks for none before {1}, so none was sent; run this again after that.".format(
+            name, time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() + left))))
+    return left
+
+
+def interval_of(root: Optional[Path], name: str) -> tuple:
+    """The shortest and longest seconds between two pages or files from a site: the owner's for it, or SITE_PAUSE."""
+    return tuple((root is not None and read_services(root).get(name) or {}).get("interval") or SITE_PAUSE)
+
+
+def take_turn(root: Path, name: str, shortest: float, longest: Optional[float] = None,
+              told: Optional[Callable] = None) -> None:
+    """Wait for the next free time of the service that name, a host or a service, belongs to and take it in the store's
+    record; the turn after it starts at random from shortest to longest seconds later. The browser and an API can ask one service
+    at intervals of their own, so a turn also starts no sooner than shortest seconds after the service was last asked. A turn is
+    taken only as it starts: of several commands that waited for one time, one goes and the others wait again. A service that
+    refused a request, before or during a wait, gives no turn: that raises as check_service does. One that limits its requests gives
+    none before the time it named, and raises when that is further away than this thread waits. told is given the seconds
+    before each wait. A clock set back never makes a wait longer than this command, or the one that set the time, allows."""
+    longest, address = shortest if longest is None else longest, "https://{0}/".format(name)
+    name = service_of(address)
+    while True:
+        with _turn_locks.setdefault(name, threading.RLock()):
+            with services(root) as entries:
+                stop = (entries.get(name) or {}).get("refused")
+                if stop:
+                    _stopped[name] = stopped_why(name, stop)
+                check_service(address, known=True)
+                entry, now = service_entry(entries, name), time.time()
+                entry["next_at"] = min(entry["next_at"], now + max(longest, entry.get("longest") or 0.0))
+                entry["asked"] = min(entry.get("asked") or 0.0, now)
+                wait, limit = max(entry["next_at"], entry["asked"] + shortest) - now, entry.get("limited")
+                if limit:
+                    limit["until"] = min(limit["until"], now + limit["seconds"])
+                    # Kept for this process also when another one met the limit: the answer after it says whether it has ended.
+                    _paused[name] = time.monotonic() + max(0.0, limit["until"] - now)
+                    wait = max(wait, limit_left(name, limit["until"] - now))
+                if wait <= 0:
+                    entry["last"], entry["asked"] = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)), now
+                    entry["next_at"], entry["longest"] = now + random.uniform(shortest, longest), longest
+                    return
+            if told:
+                told(wait)
+            if not limit:
+                time.sleep(wait)
+        if limit:
+            time.sleep(wait)   # without the lock, so that a search with other sources is told at once
+
+
+def turn_ended(root: Path, name: str, shortest: float, longest: Optional[float] = None, ended: Optional[float] = None,
+               free: Optional[float] = None) -> None:
+    """Count a service's interval from its answer, so that a slow one never shortens it. ended is when the answer came and free
+    when the next request may start, for a caller that keeps both, so that telling it again after a stop changes nothing."""
+    ended = time.time() if ended is None else ended
+    free = ended + random.uniform(shortest, longest or shortest) if free is None else free
+    with services(root) as entries:
+        entry = service_entry(entries, service_of("https://{0}/".format(name)))
+        entry["asked"] = max(entry.get("asked") or 0.0, ended)
+        if free > entry["next_at"]:
+            entry["next_at"], entry["longest"] = free, longest or shortest
+
+
+def use_store(root: Optional[Path], make: bool = True, later: Optional[Path] = None) -> None:
+    """Keep this process's requests to a store's record of its services, or, with None, to this process alone. later names a
+    store that is not there yet: current_store turns to it once it is, and end_store keeps the refusals of a run in it, also
+    when no save has made it, unless make is false, as for a plan."""
+    _store[:] = [root, make, later]
+
+
+def current_store() -> Optional[Path]:
+    """The store whose record of services this process keeps to now, or None: the one that use_store named, also when that was
+    not there yet and this run's first save or another project has made it since. The refusals met until then go into it."""
+    with _store_lock:
+        if _store[0] is None and _store[2] is not None and _store[2].is_dir() and not _is_link(_store[2]):
+            while _unkept:
+                keep_refusal(_store[2], _unkept[0][0], "http-{0}".format(_unkept[0][1]), "a request of study_fetch.py")
+                del _unkept[0]
+            _store[0], _store[2] = _store[2], None
+        return _store[0]
+
+
+def use_named_store(root: Path, plan: bool) -> None:
+    """use_store for the store that --out-dir names."""
+    there = root.is_dir() and not _is_link(root)
+    use_store(root if there else None, not plan, None if there or _is_link(root) else root)
+
+
+def end_store(before: tuple = (None, True, None)) -> None:
+    """End a run that use_named_store began: keep the refusals it met before its store was there, and go back to before."""
+    try:
+        while _unkept and _store[2] is not None and current_store() is None:
+            if not _store[1]:
+                raise StudyError("a plan makes no store")
+            keep_refusal(_store[2], _unkept[0][0], "http-{0}".format(_unkept[0][1]), "a request of study_fetch.py")
+            del _unkept[0]
+    except (StudyError, OSError) as err:
+        for service, code in _unkept:
+            print("error: {0} refused a request (HTTP {1}), and {2} could not keep that: {3}. Ask it nothing until the owner "
+                  "allows it.".format(service, code, _store[2], err), file=sys.stderr)
+    _unkept.clear()
+    _store[:] = before
+
+
+@contextlib.contextmanager
+def keeping_to(root: Path, plan: bool = False):
+    """Keep the requests of one call to a store's record of its services, for a program that imports this module. main and
+    study_queue.py name their store once for all their calls, which stays. Of several calls at the same time, from threads of
+    the program, the last one to end lets the store go; they must all name the same one."""
+    root = Path(root)
+    with _keeper_lock:
+        if not _keepers[0] and root in (_store[0], _store[2]):
+            _keepers[1] = None   # named for longer than this call
+        elif not _keepers[0]:
+            _keepers[1:] = [root, tuple(_store), list(_unkept)]
+            _unkept.clear()
+            use_named_store(root, plan)
+        elif root != _keepers[1]:
+            raise StudyError("This program is saving to {0}; save to {1} once that has ended.".format(_keepers[1], root))
+        counted = _keepers[1] is not None
+        _keepers[0] += counted
+        _store[1] = _store[1] or not plan
+    try:
+        yield
+    finally:
+        with _keeper_lock:
+            _keepers[0] -= counted
+            if counted and not _keepers[0]:
+                end_store(_keepers[2])
+                _unkept.extend(_keepers[3])   # refusals that wait for the store named before
+
+
 def _request(url: str, label: str, accept: Optional[str] = None, limit: Optional[int] = None,
-             extra: Optional[dict] = None, timeout: float = 60, data: Optional[bytes] = None) -> Optional[tuple]:
+             extra: Optional[dict] = None, timeout: float = 60, data: Optional[bytes] = None,
+             turn: Optional[Callable] = None, site: Optional[bool] = None) -> Optional[tuple]:
+    """Send one request and return (bytes, the address that answered, its charset), or None on HTTP 404. A service that limits its
+    requests and names the wait is asked again after it, once (see rate_limited): turn waits for a platform's next turn, after
+    the caller took the first. site is true for a page or a file, which takes its site's turn here, false for one whose caller
+    took that turn and counts it, and None for a platform's request."""
     url = ascii_address(url)
+    if site:
+        site_turn(url)
+    while True:
+        sites = None if site is None else {service_of(url)}   # those that a page's request asked, each redirect's too
+        try:
+            return _send(url, label, accept, limit, extra, timeout, data, sites)
+        except Limited as err:
+            if turn is None and site is None:
+                raise err.refusal
+        finally:
+            for name in sites if site else ():
+                site_ended(name)
+        turn() if turn is not None else site_turn(url)
+
+
+class Limited(Exception):
+    """A service limits its requests and named the wait, so the request can be sent again after it."""
+
+    def __init__(self, refusal: Refused):
+        super().__init__(str(refusal))
+        self.refusal = refusal
+
+
+def _send(url: str, label: str, accept: Optional[str], limit: Optional[int], extra: Optional[dict], timeout: float,
+          data: Optional[bytes], sites: Optional[set]) -> Optional[tuple]:
+    """One attempt of _request."""
+    check_service(url)
     request = urllib.request.Request(url, data=data, headers=dict(
         HEADERS, **({"Accept": accept} if accept else {}), **({"Content-Type": "application/json"} if data else {})))
+    request.sites = sites
     for name, value in (extra or {}).items():
         request.add_unredirected_header(name, value)  # an Authorization header never follows a redirect elsewhere
+    sent = time.monotonic()
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             data = response.read() if limit is None else response.read(limit + 1)
+            limit_over(response.geturl(), sent)
             return data, response.geturl(), response.headers.get_content_charset()
     except urllib.error.HTTPError as err:
+        if err.code not in (403, 429, 503):
+            limit_over(err.geturl() or url, sent)
         if err.code == 404:
             return None
-        headers = err.headers or {}
-        if err.code == 429:
-            until = headers.get("x-ratelimit-retry-after") or headers.get("Retry-After") or ""
-            raise Refused("{0} is limiting this IP address (HTTP 429){1}; wait before the next request.".format(
-                label, " until " + until.strip() if until.strip() else ""), 429, retry_seconds(headers))
-        if err.code in (403, 503):
-            raise Refused("{0} request failed (HTTP {1}).".format(label, err.code), err.code, retry_seconds(headers))
+        headers, at = err.headers or {}, err.geturl() or url  # the address that answered, after any redirect
+        if err.code in (403, 429, 503):
+            until = (headers.get("x-ratelimit-retry-after") or headers.get("Retry-After") or "").strip()
+            refusal = Refused("{0} is limiting this IP address (HTTP 429){1}; wait before the next request.".format(
+                label, " until " + until if until else "") if err.code == 429 else "{0} request failed (HTTP {1}).".format(
+                    label, err.code), err.code, retry_seconds(headers), at)
+            if rate_limited(at, err.code, refusal.retry_after, sent):
+                raise Limited(refusal)
+            stop_service(at, err.code)
+            raise refusal
         raise StudyError("{0} request failed (HTTP {1}).".format(label, err.code))
     except urllib.error.URLError as err:
         if isinstance(err.reason, OSError) and _blocked(err.reason):
@@ -884,73 +1399,219 @@ def _request(url: str, label: str, accept: Optional[str] = None, limit: Optional
 
 
 def retry_seconds(headers) -> Optional[float]:
-    """The seconds a Retry-After header asks for, given as a number or an HTTP date, or None when it gives neither."""
-    value = (headers.get("Retry-After") or "").strip() if headers else ""
-    if re.fullmatch(r"\d+(?:\.\d+)?", value):
-        return float(value)
-    try:
-        return max(0.0, float(email.utils.parsedate_to_datetime(value).timestamp() - time.time()))
-    except (TypeError, ValueError, OverflowError):
-        return None
+    """The seconds that a Retry-After header, or the X-RateLimit-Retry-After that CORE sends, asks for, given as a number, an HTTP
+    date or an ISO time, or None when neither names them."""
+    for name in ("Retry-After", "X-RateLimit-Retry-After"):
+        value = (headers.get(name) or "").strip() if headers else ""
+        if re.fullmatch(r"\d+(?:\.\d+)?", value):
+            return float(value)
+        for read in (email.utils.parsedate_to_datetime, _iso_time):
+            try:
+                return max(0.0, float(read(value).timestamp() - time.time()))
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return None
 
 
-def _reserve(last: list, interval: float, sleep: Optional[Callable], clock: Optional[Callable]) -> None:
-    """Wait for this caller's turn: turns start at least interval seconds apart, however many threads ask."""
+def _iso_time(value: str) -> datetime.datetime:
+    """An ISO time that names its zone, as Python 3.9 reads it too: Z and +0000 as +00:00."""
+    read = datetime.datetime.fromisoformat(re.sub(r"([+-]\d\d)(\d\d)$", r"\1:\2", re.sub(r"[Zz]$", "+00:00", value)))
+    if read.tzinfo is None:
+        raise ValueError("a time without its zone")
+    return read
+
+
+def _reserve(last: list, interval: float, sleep: Optional[Callable], clock: Optional[Callable],
+             longest: Optional[float] = None) -> None:
+    """Wait for this caller's turn: turns start at least interval seconds apart, or a random time from interval to longest, however
+    many threads ask, and however many commands on the store that use_store names. A service that refused a request is not
+    waited for, and one that limits its requests is not asked before the time it named."""
+    name = service_of("https://{0}/".format(last[1])) if len(last) > 1 else ""
+    if name:
+        check_service("https://{0}/".format(last[1]))
+    apart = random.uniform(interval, longest) if longest else interval
+    if name and sleep is None and clock is None and current_store() is not None:
+        if last[0]:  # a request of this process from before the store was there
+            time.sleep(max(limit_left(name), last[0] + apart - time.monotonic()))
+        take_turn(_store[0], last[1], interval, longest, told=lambda wait: wait <= interval and not longest or print(
+            "waiting {0:.0f} s before the next request to {1}".format(wait, last[1]), file=sys.stderr, flush=True))
+        return
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     with _pace_lock:
         now = clock()
-        start = max(now, last[0] + interval) if last[0] else now
+        start = max(now + limit_left(name), last[0] + apart if last[0] else now)
         last[0] = start
     if start > now:
         sleep(start - now)
+
+
+def last_of(name: str) -> list:
+    """When this process last asked a service, whose platform's API and pages share one record."""
+    if not _last_sites:
+        _last_sites.update({service_of("https://{0}/".format(last[1])): last for last in (
+            _last_core, _last_s2, _last_crossref, _last_openalex, _last_openaire, _last_pubmed)})
+    return _last_sites.setdefault(name, [0.0, name])
+
+
+def site_turn(url: str) -> None:
+    """Wait until the site that url belongs to may send the next page or file: interval_of's seconds after the last one, whatever
+    other sites do meanwhile. doi.org holds no page and only sends a request on, to a site that has its own turn (see
+    UnrequestedRedirects), so its requests are spaced as Crossref's are."""
+    name = service_of(url)
+    if name == "doi.org":
+        _reserve(last_of(name), CROSSREF_INTERVAL, None, None)
+    else:
+        shortest, longest = interval_of(current_store(), name)
+        _reserve(last_of(name), shortest, None, None, longest)
+
+
+def site_ended(name: str) -> None:
+    """Count a site's seconds from its answer, so that a slow one never shortens them."""
+    if name == "doi.org":
+        return
+    if current_store() is None:
+        last_of(name)[0] = time.monotonic()
+    else:
+        turn_ended(_store[0], name, *interval_of(_store[0], name))
 
 
 def is_arxiv_address(url: str) -> bool:
     """An address on arXiv's servers: arxiv.org or one of its subdomains, such as export.arxiv.org, or an arXiv DOI,
     which doi.org sends on to arxiv.org."""
     parts = urllib.parse.urlsplit(url or "")
-    host = (parts.hostname or "").lower()
+    host = (parts.hostname or "").lower().rstrip(".")  # arxiv.org. is the same host
     if host == "arxiv.org" or host.endswith(".arxiv.org"):
         return True
     return host in ("doi.org", "dx.doi.org") and urllib.parse.unquote(parts.path).lower().startswith("/10.48550/")
 
 
-def arxiv_get(url: str, sleep: Optional[Callable] = None, clock: Optional[Callable] = None,
-              call: Optional[Callable] = None):
-    """Send one request to an arXiv address and return what call returns, http_get's bytes by default. Requests go
-    one at a time from any thread: an API request at export.arxiv.org ARXIV_INTERVAL seconds after the previous arXiv
-    request ends, as arXiv's API terms ask, and a page or PDF ARXIV_PAGE_INTERVAL seconds after the previous one
-    ends, as arxiv.org's robots.txt asks. A refusal, HTTP 403, 429 or 503, ends arXiv's part of the run: no later arXiv
-    request is sent in this process, and each raises the reason instead. A Retry-After of at most ARXIV_RETRY_MAX
-    seconds is first waited out and the request sent once more."""
+_browser = {}  # the running Playwright driver, browser and page, started at the first arXiv request of the process
+
+
+def close_browser() -> None:
+    """Close the headless browser and stop Playwright's driver, when this process started them."""
+    for part, close in (("browser", "close"), ("driver", "stop")):
+        if part in _browser:
+            try:
+                getattr(_browser.pop(part), close)()
+            except Exception:  # a browser that already ended needs no closing
+                pass
+    _browser.clear()
+
+
+def _browser_page():
+    """The headless browser page that sends arXiv requests, started once per process: Microsoft Edge, or Google Chrome
+    where Edge is missing, driven by Playwright for Python. The page lets only its own main-frame navigation through;
+    every image, style, script and frame request is aborted before it is sent. Playwright's driver answers only the thread that
+    started it."""
+    if _browser.get("thread", threading.get_ident()) != threading.get_ident():
+        raise StudyError("arXiv's requests must all come from one thread of a program: another one started the headless browser "
+                         "that sends them, and it answers only that thread.")
+    if "page" in _browser:
+        return _browser["page"]
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        raise StudyError("arXiv is fetched only through a headless browser, and Playwright for Python is not installed "
+                         "in {0}; install it there, with the owner's yes, or save the arXiv work from a browser and "
+                         "add it with --add-file.".format(sys.executable))
+    driver = sync_playwright().start()
+    _browser["driver"], _browser["thread"] = driver, threading.get_ident()
+    atexit.register(close_browser)
+    failures = []
+    for channel in BROWSER_CHANNELS:
+        try:
+            _browser["browser"] = driver.chromium.launch(channel=channel, headless=True)
+            break
+        except Exception as err:  # Playwright raises its own Error when a channel is not installed
+            failures.append("{0}: {1}".format(channel, str(err).strip().splitlines()[0] if str(err).strip() else err))
+    else:
+        close_browser()
+        raise StudyError("No installed Microsoft Edge or Google Chrome could start headless for arXiv ({0}).".format(
+            "; ".join(failures)))
+    page = _browser["browser"].new_context(locale="en-US").new_page()
+
+    def main_document_only(route) -> None:
+        request = route.request
+        if request.is_navigation_request() and request.frame == page.main_frame:
+            route.continue_()
+        else:
+            route.abort()
+    page.route("**/*", main_document_only)
+    _browser["page"] = page
+    return page
+
+
+def browser_get(url: str, label: str = "arXiv", accept: Optional[str] = None, **_) -> Optional[bytes]:
+    """GET an arXiv API address through the headless browser and return its bytes, None on HTTP 404, or raise Refused on
+    HTTP 403, 429 or 503 and StudyError otherwise, as http_get does. accept is not sent: the browser's own headers go
+    with every request."""
+    page = _browser_page()
+    try:
+        response = page.goto(url, wait_until="domcontentloaded", timeout=BROWSER_TIMEOUT * 1000)
+        if response is None:
+            raise StudyError("{0} sent no answer through the headless browser.".format(label))
+        status, headers = response.status, {"Retry-After": response.headers.get("retry-after", "")}
+        if status == 404:
+            return None
+        if status == 429:
+            raise Refused("{0} is limiting this IP address (HTTP 429); wait before the next request.".format(label),
+                          429, retry_seconds(headers), url)
+        if status in (403, 503):
+            raise Refused("{0} request failed (HTTP {1}).".format(label, status), status, retry_seconds(headers), url)
+        if status >= 400:
+            raise StudyError("{0} request failed (HTTP {1}).".format(label, status))
+        return response.body()
+    except StudyError:
+        raise
+    except Exception as err:  # Playwright's own errors and time-outs
+        raise StudyError("Network error reaching {0} through the headless browser: {1}".format(
+            label, str(err).strip().splitlines()[0] if str(err).strip() else type(err).__name__))
+
+
+def in_browser_thread(ask: Callable):
+    """What ask returns or raises, run in the one thread that may use the headless browser: while works are saved at the same
+    time, the one that started them (see _save_linked), else this one."""
+    if _browser_jobs[0] is None or _browser_jobs[0][1] == threading.get_ident():
+        return ask()
+    answer = concurrent.futures.Future()
+    _browser_jobs[0][0].put((ask, answer))
+    return answer.result()
+
+
+def arxiv_get(url: str, sleep: Optional[Callable] = None, clock: Optional[Callable] = None):
+    """Send one request to arXiv's API and return browser_get's bytes. Requests go one at a time, all from the thread that sent
+    the first one, ARXIV_INTERVAL seconds after the previous one ends, also when another command on the store sent it, as
+    arXiv's API terms ask. A limit that names its wait is waited out, once (see rate_limited). After any other refusal, HTTP
+    403, 429 or 503, no later arXiv request is sent in this process, and each raises the reason instead."""
+    store = current_store() if sleep is None and clock is None else None
     sleep, clock = sleep or time.sleep, clock or time.monotonic
-    call = call or (lambda: http_get(url, "arXiv"))
-    page = (urllib.parse.urlsplit(url).hostname or "").lower() != "export.arxiv.org"
-    with _arxiv_lock:
-        for attempt in (1, 2):
-            if _arxiv_refused[0]:
-                raise StudyError(_arxiv_refused[0])
+    one = contextlib.nullcontext() if store is None else locked(
+        opened_store(store) / ARXIV_LOCK, "another command is asking arXiv; waiting for its answer")
+    with _arxiv_lock, one:
+        while True:
+            check_service(url)
+            if store is not None:
+                take_turn(store, "export.arxiv.org", ARXIV_INTERVAL)
             now = clock()
-            start = _last_arxiv[0] + ARXIV_INTERVAL if _last_arxiv[0] else now
-            if page and _last_arxiv_page[0]:
-                start = max(start, _last_arxiv_page[0] + ARXIV_PAGE_INTERVAL)
+            start = max(_last_arxiv[0] + ARXIV_INTERVAL if _last_arxiv[0] else now, now + limit_left("arxiv.org"))
             if start > now:
                 sleep(start - now)
-            retry = None
+            check_service(url)  # another command may have met a refusal during the wait
+            sent = clock()
             try:
-                return call()
+                answer = browser_get(url, "arXiv")
+                limit_over(url, sent)
+                return answer
             except Refused as err:
-                if attempt == 1 and err.retry_after is not None and err.retry_after <= ARXIV_RETRY_MAX:
-                    retry = err.retry_after
-                else:
-                    _arxiv_refused[0] = ("arXiv refused an earlier request in this run (HTTP {0}), so no further "
-                                         "request was sent to arXiv; wait hours before one new request.".format(err.code))
+                if not rate_limited(url, err.code, err.retry_after, sent):
+                    stop_service(url, err.code)
+                    err.temporary = True  # arXiv's HTTP 403 is a pace refusal too, which ends after hours
                     raise
             finally:
                 _last_arxiv[0] = clock()
-                if page:
-                    _last_arxiv_page[0] = _last_arxiv[0]
-            sleep(retry)
+                if store is not None:
+                    turn_ended(store, "export.arxiv.org", ARXIV_INTERVAL)
 
 
 def use_keys(folder: Optional[Path]) -> None:
@@ -989,14 +1650,17 @@ def openalex_get(key: str) -> Optional[bytes]:
     api_key = platform_key("openalex", "OPENALEX_API_KEY")
     if api_key:
         url += "?api_key=" + urllib.parse.quote(api_key, safe="")
-    return http_get(url, "OpenAlex")
+    turn = lambda: _reserve(_last_openalex, OPENALEX_INTERVAL, None, None)
+    turn()
+    return http_get(url, "OpenAlex", turn=turn)
 
 
 def pubmed_journal(pmid: str, sleep: Optional[Callable] = None, clock: Optional[Callable] = None) -> str:
     """PubMed's abbreviation of the journal that published pmid, its esummary "source" (such as "AMIA Annu Symp
     Proc"), or "" when PubMed has none; requests start PUBMED_INTERVAL seconds apart and carry no contact details."""
-    _reserve(_last_pubmed, PUBMED_INTERVAL, sleep, clock)
-    raw = http_get(PUBMED_SUMMARY.format(pmid=urllib.parse.quote(str(pmid), safe="")), "PubMed")
+    turn = lambda: _reserve(_last_pubmed, PUBMED_INTERVAL, sleep, clock)
+    turn()
+    raw = http_get(PUBMED_SUMMARY.format(pmid=urllib.parse.quote(str(pmid), safe="")), "PubMed", turn=turn)
     try:
         found = ((json.loads(raw.decode("utf-8")).get("result") or {}).get(str(pmid)) or {}) if raw else {}
     except ValueError:
@@ -1010,35 +1674,30 @@ def core_get(url: str, sleep: Optional[Callable] = None, clock: Optional[Callabl
     may overlap; its key, from the core record or CORE_API_KEY, is a bearer token no redirect carries, never printed."""
     api_key = platform_key("core", "CORE_API_KEY")
     headers = {"Authorization": "Bearer " + api_key} if api_key else None
-    _reserve(_last_core, CORE_INTERVAL, sleep, clock)
-    answer = _request(url, "CORE", accept, None, headers, CORE_TIMEOUT)
+    turn = lambda: _reserve(_last_core, CORE_INTERVAL, sleep, clock)
+    turn()
+    answer = _request(url, "CORE", accept, None, headers, CORE_TIMEOUT, turn=turn)
     return None if answer is None else answer[0]
 
 
 def s2_get(url: str, data: Optional[bytes] = None, sleep: Optional[Callable] = None,
            clock: Optional[Callable] = None) -> Optional[bytes]:
-    """GET, or POST data to, Semantic Scholar's Graph API, one request every S2_INTERVAL seconds, retrying an HTTP 429
-    from the limit keyless callers share three times; its key, from the semanticscholar record or S2_API_KEY, goes
-    in the x-api-key header and is never printed."""
+    """GET, or POST data to, Semantic Scholar's Graph API, one request every S2_INTERVAL seconds; its key, from the
+    semanticscholar record or S2_API_KEY, goes in the x-api-key header and is never printed."""
     api_key = platform_key("semanticscholar", "S2_API_KEY")
     headers = {"x-api-key": api_key} if api_key else None
-    for attempt in range(4):
-        _reserve(_last_s2, S2_INTERVAL, sleep, clock)
-        try:
-            answer = _request(url, "Semantic Scholar", JSON_ACCEPT, None, headers, 60, data)
-            return None if answer is None else answer[0]
-        except StudyError as err:
-            if "HTTP 429" not in str(err) or attempt == 3:
-                raise
-            (sleep or time.sleep)(2.0 * 2 ** attempt)
-    return None
+    turn = lambda: _reserve(_last_s2, S2_INTERVAL, sleep, clock)
+    turn()
+    answer = _request(url, "Semantic Scholar", JSON_ACCEPT, None, headers, 60, data, turn=turn)
+    return None if answer is None else answer[0]
 
 
 def openaire_get(url: str, sleep: Optional[Callable] = None, clock: Optional[Callable] = None) -> Optional[bytes]:
     """GET OpenAIRE's Graph API, a search engine over the repositories and publishers OpenAIRE harvests, its requests
     starting OPENAIRE_INTERVAL seconds apart from any thread."""
-    _reserve(_last_openaire, OPENAIRE_INTERVAL, sleep, clock)
-    return http_get(url, "OpenAIRE", JSON_ACCEPT)
+    turn = lambda: _reserve(_last_openaire, OPENAIRE_INTERVAL, sleep, clock)
+    turn()
+    return http_get(url, "OpenAIRE", JSON_ACCEPT, turn=turn)
 
 
 def parse_arxiv_entry(xml: bytes, arxiv_id: str) -> dict:
@@ -1169,15 +1828,20 @@ class _TextParser(html.parser.HTMLParser):
             self.parts.append(data)
 
 
-def not_work_page(data: bytes, charset: Optional[str] = None) -> str:
-    """Return why a page is not the work, or "": a bot check, or an empty page, one without readable text."""
+def _page_text(data: bytes, charset: Optional[str] = None) -> tuple:
+    """A page's title and its readable text, each with runs of white space made single spaces."""
     parser = _TextParser()
     parser.feed(decode_page(data, charset))
     parser.close()
-    title = re.sub(r"\s+", " ", parser.title).strip()
+    return re.sub(r"\s+", " ", parser.title).strip(), re.sub(r"\s+", " ", "".join(parser.parts)).strip()
+
+
+def not_work_page(data: bytes, charset: Optional[str] = None) -> str:
+    """Return why a page is not the work, or "": a bot check, or an empty page, one without readable text."""
+    title, text = _page_text(data, charset)
     if title and NOT_WORK_TITLE_RE.search(title):
         return "a bot check ({0!r})".format(title[:80])
-    if not re.sub(r"\s+", " ", "".join(parser.parts)).strip():
+    if not text:
         return "an empty page, without readable text"
     return ""
 
@@ -1188,12 +1852,19 @@ def _is_html(name: str, data: bytes) -> bool:
 
 
 def fulltext_reason(data: bytes, charset: Optional[str] = None) -> str:
-    """Return why a fetched page cannot be the study, or "": it is not an HTML page, or it is a bot check or an empty
+    """Return why a page cannot be the study, or "": it is not an HTML page, it is a bot check or an empty page, or
+    its readable text is shorter than STUDY_MIN_WORDS words, too short to be a study's full text, such as a landing
     page."""
     if not re.search(rb"<html[\s>]", data[:65536], re.I):
         return "not an HTML page" + (" (JATS XML)" if re.search(rb"<!doctype article|<article[\s>]", data[:4096], re.I)
                                      else "")
-    return not_work_page(data, charset)
+    reason = not_work_page(data, charset)
+    if reason:
+        return reason
+    words = len(re.findall(r"\w+", _page_text(data, charset)[1]))
+    if words < STUDY_MIN_WORDS:
+        return "a page of {0} words, too short to be the study's full text, such as a landing page".format(words)
+    return ""
 
 
 BARE_HOST_RE = re.compile(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?:[/:?#]|$)")
@@ -1225,13 +1896,22 @@ def _unique(items: list) -> list:
 
 
 def unrequested(url: str) -> str:
-    """Why the script never requests an address, or "": a paywalled publisher's page, such as ScienceDirect's, or a page
-    of a site that shows scripts a security check, ResearchGate's, whose copy is downloaded in a browser."""
+    """Why the script never requests an address as a copy, or "": a paywalled publisher's page, such as ScienceDirect's,
+    or one whose copy is downloaded in a browser, ResearchGate's or arXiv's."""
+    if is_arxiv_address(url):
+        return ARXIV_NOTE
     host = (urllib.parse.urlsplit(url or "").hostname or "").lower().rstrip(".")   # www.example.org. is the same host
     for sites, note in ((PAYWALLED_SITES, PAYWALLED_NOTE), (BROWSER_SITES, BROWSER_NOTE)):
         if any(host == site or host.endswith("." + site) for site in sites):
             return note
     return ""
+
+
+def is_arxiv_help(url: str) -> bool:
+    """A page about arXiv itself, which is read as any web page is: its help, now on info.arxiv.org."""
+    parts = urllib.parse.urlsplit(url or "")
+    host = (parts.hostname or "").lower().rstrip(".")
+    return host == "info.arxiv.org" or host in ("arxiv.org", "www.arxiv.org") and re.match(r"/help(?:/|$)", parts.path) is not None
 
 
 class UnrequestedRedirect(StudyError):
@@ -1252,6 +1932,23 @@ class Redirected(str):
         return value
 
 
+class Unanswered(str):
+    """Why a source gave no answer this time, so nothing is known about its copy and a later run is worth trying: a
+    platform's lookup that failed, or a candidate whose site refused the request for now."""
+
+
+def unanswered_sources(tried: list) -> list:
+    """The platforms and sites that gave no answer in a search for a copy, each once: a platform whose lookup failed by
+    its name, a candidate by its host."""
+    names = []
+    for item in tried:
+        if isinstance(item["result"], Unanswered):
+            name = (urllib.parse.urlsplit(item["url"]).hostname if item["url"] else "") or item["source"]
+            if name not in names:
+                names.append(name)
+    return names
+
+
 def tried_entry(label: str, url: str, why: str) -> dict:
     """One tried candidate; a blocked redirect is listed under the page it leads to, with where it came from."""
     if isinstance(why, Redirected):
@@ -1260,14 +1957,28 @@ def tried_entry(label: str, url: str, why: str) -> dict:
 
 
 class UnrequestedRedirects(urllib.request.HTTPRedirectHandler):
-    """Follow a redirect only to an address the script requests: one to ScienceDirect or ResearchGate is not
-    followed, and the request ends with why, as a candidate listed there would."""
+    """Follow a redirect only to an address the script requests: one to ScienceDirect, ResearchGate or arXiv, or to a
+    service that refused an earlier request, is not followed, and the request ends with why. One to another service first waits
+    for that service's turn, a page's as site_turn has it and a DOI's record as Crossref's requests do."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        why = unrequested(newurl)
+        why = "" if is_arxiv_help(newurl) else unrequested(newurl)
         if why:
             raise UnrequestedRedirect(req.full_url, newurl, why)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        check_service(newurl)
+        name, sites = service_of(newurl), getattr(req, "sites", None)
+        moved = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if moved is not None:
+            moved.sites = sites
+        if name != service_of(req.full_url) and (sites is None or name not in sites):
+            if fp is not None:
+                fp.close()   # the wait can take long
+            if sites is None:
+                _reserve(last_of(name), CROSSREF_INTERVAL, None, None)
+            else:
+                site_turn(newurl)
+                sites.add(name)
+        return moved
 
 
 def document_sources(ids: dict, arxiv_meta: dict, openalex: dict) -> tuple:
@@ -1278,7 +1989,6 @@ def document_sources(ids: dict, arxiv_meta: dict, openalex: dict) -> tuple:
     if arxiv_id:
         version = arxiv_meta.get("version")
         suffix = "v{0}".format(version) if version else ""
-        html_urls.append(("arXiv", "https://arxiv.org/html/{0}{1}".format(arxiv_id, suffix)))
         pdf_urls.append(("arXiv", "https://arxiv.org/pdf/{0}{1}".format(arxiv_id, suffix)))
     for location in [openalex.get("best_oa_location")] + list(openalex.get("locations") or []):
         if isinstance(location, dict) and location.get("is_oa") is not False:
@@ -1303,11 +2013,15 @@ def _s2_pdf(paper) -> str:
     return url if isinstance(url, str) and url.startswith(("http://", "https://")) else ""
 
 
-def prefetch(dois) -> dict:
+def prefetch(dois, store: Optional[Path] = None) -> dict:
     """Ask CORE about several DOIs at once, CORE_BATCH to a search, Semantic Scholar's batch endpoint S2_BATCH_SIZE to
     a request and OpenAIRE OPENAIRE_BATCH to a request, one request at a time, keeping the answers for this process
-    so that saving many studies waits on a few searches instead of one per study. A DOI a full page of CORE or
-    OpenAIRE results may have cut off is left to its own search. Returns counts of the searches made and failed."""
+    so that saving many studies waits on a few searches instead of one per study. store is the one the studies are saved to,
+    whose record of its services the requests keep to. --links asks as its works need it instead (see batched). Returns counts of
+    the searches made and failed."""
+    if store is not None:
+        with keeping_to(store):
+            return prefetch(dois)
     wanted = sorted({d.lower() for d in dois if d and DOI_QUERY_RE.match(d)})
     report = {"dois": len(wanted), "core_searches": 0, "core_failed": 0, "s2_requests": 0, "s2_failed": 0,
               "openaire_requests": 0, "openaire_failed": 0}
@@ -1318,41 +2032,69 @@ def prefetch(dois) -> dict:
         except StudyError:
             report["openaire_failed"] += 1
 
-    def core_chunk(chunk: list) -> dict:
-        results = _core_search(" OR ".join('doi:"{0}"'.format(d) for d in chunk), CORE_BATCH_SEARCH)
-        found = {d: [] for d in chunk}
-        for result in results:
-            doi = (result.get("doi") or "").lower()
-            if doi in found:
-                found[doi].append(result)
-        return found if len(results) < CORE_PAGE else {d: rows for d, rows in found.items() if rows}
-
     for i in range(0, len(wanted), CORE_BATCH):
         try:
-            _core_cache.update(core_chunk(wanted[i:i + CORE_BATCH]))
+            _core_cache.update(core_results(wanted[i:i + CORE_BATCH]))
             report["core_searches"] += 1
         except StudyError:
             report["core_failed"] += 1
     for i in range(0, len(wanted), S2_BATCH_SIZE):
-        part = wanted[i:i + S2_BATCH_SIZE]
         try:
-            raw = s2_get(S2_BATCH, json.dumps({"ids": ["DOI:" + d for d in part]}).encode("utf-8"))
-            papers = json.loads(raw.decode("utf-8")) if raw else []
-            if isinstance(papers, list) and len(papers) == len(part):
-                _s2_cache.update({d: _s2_pdf(paper) for d, paper in zip(part, papers)})
-                report["s2_requests"] += 1
-            else:
-                report["s2_failed"] += 1
-        except (StudyError, ValueError):
-            report["s2_failed"] += 1
+            answers = s2_papers(wanted[i:i + S2_BATCH_SIZE])
+        except StudyError:
+            answers = {}
+        _s2_cache.update(answers)
+        report["s2_requests" if answers else "s2_failed"] += 1
     return report
 
 
-def prefetch_arxiv(arxiv_ids) -> dict:
+def core_results(dois: list) -> dict:
+    """Ask CORE about DOIs in one search; return {lowercase DOI: [its records]}. When a full page of results may have cut some
+    off, only the DOIs found are returned, so the rest are asked again alone."""
+    results = _core_search(" OR ".join('doi:"{0}"'.format(d) for d in dois), CORE_BATCH_SEARCH)
+    found = {d: [] for d in dois}
+    for result in results:
+        doi = (result.get("doi") or "").lower()
+        if doi in found:
+            found[doi].append(result)
+    return found if len(results) < CORE_PAGE else {d: rows for d, rows in found.items() if rows}
+
+
+def s2_papers(dois: list) -> dict:
+    """Ask Semantic Scholar about DOIs in one request; return {lowercase DOI: its open access PDF or ""}, or {} when the answer
+    does not fit the question."""
+    raw = s2_get(S2_BATCH, json.dumps({"ids": ["DOI:" + d for d in dois]}).encode("utf-8"))
+    try:
+        papers = json.loads(raw.decode("utf-8")) if raw else []
+    except ValueError:
+        papers = []
+    return {d: _s2_pdf(paper) for d, paper in zip(dois, papers)} if isinstance(papers, list) and len(papers) == len(dois) else {}
+
+
+def batched(last: list, cache: dict, doi: str, size: int, ask: Callable, ask_one: Callable):
+    """A platform's answer about a DOI: from cache, or asked together with up to size - 1 DOIs of the links file whose works have
+    not ended and that have no answer yet, so that one request serves them all, or alone. Works that need the same platform
+    meanwhile wait for this answer; those that do not need it wait for nothing. last is the platform's, as _reserve takes it."""
+    key = doi.lower()
+    if key not in cache:
+        limit_left(service_of("https://{0}/".format(last[1])))   # before the lock, which a work that waits for the platform can hold
+    with _batch_locks.setdefault(id(cache), threading.Lock()):
+        others = [d for d in list(_batch) if d != key and d not in cache][:size - 1] if key not in cache else []
+        if others and DOI_QUERY_RE.match(key):
+            cache.update(ask([key] + others))
+        if key not in cache:
+            cache[key] = ask_one(key)
+        return cache[key]
+
+
+def prefetch_arxiv(arxiv_ids, store: Optional[Path] = None) -> dict:
     """Ask arXiv's API for many records at once, ARXIV_BATCH IDs to a request through id_list, and keep each answer
     for this process, so that saving many arXiv works sends a few API requests instead of one per work. An ID the
     answer lacks is left to its own request. A refusal ends the prefetch, and the works then name it without a
-    request. Returns counts of the requests made and failed."""
+    request. store is as for prefetch. Returns counts of the requests made and failed."""
+    if store is not None:
+        with keeping_to(store):
+            return prefetch_arxiv(arxiv_ids)
     wanted = sorted({i for i in arxiv_ids if i})
     report = {"arxiv_ids": len(wanted), "arxiv_requests": 0, "arxiv_failed": 0}
     for i in range(0, len(wanted), ARXIV_BATCH):
@@ -1364,7 +2106,7 @@ def prefetch_arxiv(arxiv_ids) -> dict:
             xml = None
         if xml is None:
             report["arxiv_failed"] += 1
-            if _arxiv_refused[0]:
+            if "arxiv.org" in _stopped:
                 break
             continue
         report["arxiv_requests"] += 1
@@ -1379,15 +2121,14 @@ def prefetch_arxiv(arxiv_ids) -> dict:
 
 def s2_sources(doi: str) -> list:
     """PDF candidates from Semantic Scholar's open access PDF for a DOI, from prefetch or one lookup."""
-    key = doi.lower()
-    if key not in _s2_cache:
+    def one(_: str) -> str:
         raw = s2_get(S2_PAPER.format(doi=urllib.parse.quote(doi, safe="/")))
         try:
-            paper = json.loads(raw.decode("utf-8")) if raw else {}
+            return _s2_pdf(json.loads(raw.decode("utf-8")) if raw else {})
         except ValueError:
-            paper = {}
-        _s2_cache[key] = _s2_pdf(paper)
-    return [("Semantic Scholar", _s2_cache[key])] if _s2_cache[key] else []
+            return ""
+    found = batched(_last_s2, _s2_cache, doi, S2_BATCH_SIZE, s2_papers, one)
+    return [("Semantic Scholar", found)] if found else []
 
 
 def _product_dois(product: dict) -> set:
@@ -1421,11 +2162,10 @@ def openaire_products(dois: list) -> dict:
 def openaire_sources(doi: str) -> tuple:
     """Return (HTML candidates, PDF candidates) from OpenAIRE's copies of a DOI: repository records, PubMed and
     publisher pages, from prefetch or one request."""
-    key = doi.lower()
-    if key not in _openaire_cache:
-        _openaire_cache.update(openaire_products([doi]))
+    found = batched(_last_openaire, _openaire_cache, doi, OPENAIRE_BATCH, openaire_products,
+                    lambda key: openaire_products([doi]).get(key))
     html_urls, pdf_urls = [], []
-    for product in _openaire_cache.get(key) or []:
+    for product in found or []:
         for instance in product.get("instances") or []:
             if not isinstance(instance, dict):
                 continue
@@ -1439,9 +2179,7 @@ def openaire_sources(doi: str) -> tuple:
 def core_sources(doi: str) -> tuple:
     """Return (HTML candidates, PDF candidates) from CORE's records of a DOI: full-text links and repository files,
     from prefetch or one search."""
-    results = _core_cache.get(doi.lower())
-    if results is None:
-        results = _core_search('doi:"{0}"'.format(doi))
+    results = batched(_last_core, _core_cache, doi, CORE_BATCH, core_results, lambda _: _core_search('doi:"{0}"'.format(doi)))
     results = [r for r in results if isinstance(r, dict) and (r.get("doi") or "").lower() == doi.lower()]
     html_urls, pdf_urls = [], []
     for result in results:
@@ -1481,19 +2219,19 @@ def fetch_document(label: str, url: str, want: str, declared: Optional[list] = N
     given, as (label + " page", address)."""
     served = url
     try:
-        if label == "arXiv" or is_arxiv_address(url):  # arXiv's pacing, whichever source listed the address
-            data, charset = arxiv_get(url), None
-        elif label == "CORE API":
+        if label == "CORE API":
             data, charset = core_get(url, accept=PDF_ACCEPT), None
         elif want == "html":
             data, served, charset = fetch_page(url, timeout=DOC_TIMEOUT)
         else:
             data, charset = http_get(url, urllib.parse.urlsplit(url).hostname or "the site", PDF_ACCEPT,
-                                     timeout=DOC_TIMEOUT), None
+                                     timeout=DOC_TIMEOUT, site=True), None
     except UnrequestedRedirect as err:
         return None, Redirected(err.why, err.target)
+    except Paused:
+        raise   # find_document tries it again
     except StudyError as err:
-        return None, str(err)
+        return None, Unanswered(err) if err.temporary else str(err)
     if data is None:
         return None, "not found"
     if data.lstrip()[:5] == b"%PDF-":
@@ -1504,14 +2242,43 @@ def fetch_document(label: str, url: str, want: str, declared: Optional[list] = N
     return (None, reason) if reason else (("html", data), "")
 
 
-def find_document(ids: dict, arxiv_meta: dict, openalex: dict, links: tuple = ()) -> tuple:
+def unfinished(name: str, data: bytes) -> str:
+    """Why a downloaded file is not complete, or "": a browser's unfinished download, or a PDF cut off before its end."""
+    if name.lower().endswith(UNFINISHED_SUFFIXES):
+        return "a download the browser has not finished"
+    if data.lstrip()[:5] == b"%PDF-" and b"%%EOF" not in data[-2048:]:
+        return "a PDF that ends before its end marker, so its download was cut off"
+    return ""
+
+
+def check_identity(record: dict, data: bytes, source: str = "", version: Optional[str] = None) -> dict:
+    """study_identity's verdict on whether a copy is the study record names."""
+    return study_identity.check_copy(record, data, source, version)
+
+
+def find_document(ids: dict, arxiv_meta: dict, openalex: dict, links: tuple = (), record: Optional[dict] = None,
+                  checks: Optional[dict] = None) -> tuple:
     """Find the study itself, HTML before PDF from arXiv and OpenAlex's locations, then Semantic Scholar's open
     access PDF, then the copies OpenAIRE lists, HTML before PDF, then CORE's records, which CORE's tight request limit
     keeps for last, and only then the given links, (label, address) pairs found elsewhere, such as by a search engine
     or in a session's fetches, in their order, followed by the PDFs their refused pages declare. A paywalled
-    publisher's page or a ResearchGate page is never requested and is listed once with why. Return
-    ((extension, bytes, source URL) or None, [tried candidates with what each turned out to be])."""
+    publisher's page, a ResearchGate page or an arXiv full text is never requested and is listed once with why. A copy
+    check_identity does not match with record is listed with why and never returned; the returned copy's verdict goes
+    into checks under "found". A service that limits its requests is left for the end, and its wait is waited out only when no
+    other source has a copy. Return ((extension, bytes, source URL) or None, [tried candidates with what each turned out to be])."""
     tried, noted = [], set()
+
+    def accepted(label: str, url: str, found: tuple) -> bool:
+        cut_off = unfinished("", found[1])
+        verdict = {"verdict": "match"} if record is None or cut_off else check_identity(record, found[1], url)
+        if cut_off or verdict["verdict"] != "match":
+            tried.append({"source": label, "url": url, "result": cut_off or "{0}: {1}".format(
+                "another work" if verdict["verdict"] == "mismatch" else "perhaps not the study, so a person decides",
+                "; ".join(verdict["why"]))})
+            return False
+        if checks is not None:
+            checks["found"] = verdict
+        return True
 
     def skipped(label: str, url: str) -> bool:
         why = unrequested(url)
@@ -1521,67 +2288,77 @@ def find_document(ids: dict, arxiv_meta: dict, openalex: dict, links: tuple = ()
         return bool(why)
     html_urls, pdf_urls = document_sources(ids, arxiv_meta, openalex)
     stages = [(html_urls, "html"), (pdf_urls, "pdf"), ("Semantic Scholar", "pdf"), ("OpenAIRE", "html"),
-              ("OpenAIRE", "pdf"), (None, "html"), (None, "pdf")]
-    core, openaire, declared, attempted = None, None, [], set()
-    for urls, want in stages:
-        if urls == "Semantic Scholar":
-            urls = []
-            if ids.get("doi"):
-                try:
-                    urls = s2_sources(ids["doi"])
-                except StudyError as err:
-                    tried.append({"source": "Semantic Scholar", "url": "", "result": str(err)})
-        elif urls == "OpenAIRE":
-            if openaire is None:
-                openaire = ([], [])
-                if ids.get("doi"):
-                    try:
-                        openaire = openaire_sources(ids["doi"])
-                    except StudyError as err:
-                        tried.append({"source": "OpenAIRE", "url": "", "result": str(err)})
-            urls = openaire[0] if want == "html" else openaire[1]
-        elif urls is None:
-            if not ids.get("doi"):
-                continue
-            if core is None:
-                try:
-                    core = core_sources(ids["doi"])
-                    if not core[0] and not core[1]:
-                        tried.append({"source": "CORE", "url": "", "result": "no record of the DOI with a copy"})
-                except StudyError as err:
-                    tried.append({"source": "CORE", "url": "", "result": str(err)})
-                    core = ([], [])
-            urls = core[0] if want == "html" else core[1]
-        if want == "pdf":  # the PDFs refused landing pages declared follow the source's own PDFs
-            urls, declared = list(urls) + declared, []
-        for label, url in urls:
-            if (want, url) in attempted:
-                continue
-            attempted.add((want, url))
-            if skipped(label, url):
-                continue
-            found, why = fetch_document(label, url, want, declared if want == "html" else None)
-            if found:
-                return (found[0], found[1], url), tried
+              ("OpenAIRE", "pdf"), ("CORE", "html"), ("CORE", "pdf")]
+    platforms = {"Semantic Scholar": lambda doi: ([], s2_sources(doi)), "OpenAIRE": openaire_sources, "CORE": core_sources}
+    listed, attempted, later = {}, set(), []
+
+    def put_off(stage: tuple) -> bool:
+        """Leave a stage whose service limits its requests for the end, unless this is the end."""
+        if longest_wait():
+            return False
+        later.append(stage)
+        return True
+
+    def addresses(source, want: str) -> list:
+        """One stage's addresses, for a platform those that it lists for the DOI."""
+        if not isinstance(source, str):
+            return source
+        if source not in listed and ids.get("doi"):
+            try:
+                listed[source] = platforms[source](ids["doi"])
+                if source == "CORE" and not any(listed[source]):
+                    tried.append({"source": "CORE", "url": "", "result": "no record of the DOI with a copy"})
+            except StudyError as err:
+                if isinstance(err, Paused) and put_off((source, want)):
+                    return []
+                tried.append({"source": source, "url": "", "result": Unanswered(err)})
+                listed[source] = ([], [])
+        return listed.get(source, ([], []))[want == "pdf"]
+
+    def fetched(label: str, url: str, want: str, declared: Optional[list]) -> Optional[tuple]:
+        if (want, url) in attempted:
+            return None
+        attempted.add((want, url))
+        if skipped(label, url):
+            return None
+        try:
+            found, why = fetch_document(label, url, want, declared)
+        except Paused as err:
+            if put_off(([(label, url)], want)):
+                attempted.discard((want, url))
+                return None
+            found, why = None, Unanswered(err)
+        if found and accepted(label, url, found):
+            return found[0], found[1], url
+        if not found:
             tried.append(tried_entry(label, url, why))
-    # The given links supplement the platforms: tried last, each a page or a PDF by its address. arXiv's own
-    # addresses keep arXiv's pacing.
-    declared = []
-    for stage in (list(links), declared):
-        for label, url in list(stage):
-            want = "pdf" if stage is declared or urllib.parse.urlsplit(url).path.lower().endswith(".pdf") else "html"
-            if (want, url) in attempted:
-                continue
-            attempted.add((want, url))
-            if skipped(label, url):
-                continue
-            host = (urllib.parse.urlsplit(url).hostname or "").lower()
-            fetch_label = "arXiv" if host in ("arxiv.org", "www.arxiv.org") else label
-            found, why = fetch_document(fetch_label, url, want, declared if stage is not declared else None)
-            if found:
-                return (found[0], found[1], url), tried
-            tried.append(tried_entry(label, url, why))
-    return None, tried
+        return None
+
+    def search(stages: list, links: tuple) -> Optional[tuple]:
+        declared = []
+        for source, want in stages:
+            urls = addresses(source, want)
+            if want == "pdf":  # the PDFs refused landing pages declared follow the source's own PDFs
+                urls, declared = list(urls) + declared, []
+            for label, url in urls:
+                found = fetched(label, url, want, declared if want == "html" else None)
+                if found:
+                    return found
+        # The given links supplement the platforms: tried last, each a page or a PDF by its address.
+        declared = []
+        for stage in (list(links), declared):
+            for label, url in list(stage):
+                want = "pdf" if stage is declared or urllib.parse.urlsplit(url).path.lower().endswith(".pdf") else "html"
+                found = fetched(label, url, want, declared if stage is not declared else None)
+                if found:
+                    return found
+        return None
+    _waiting.longest = 0.0
+    try:
+        found = search(stages, links)
+    finally:
+        del _waiting.longest
+    return found or search(list(later), ()), tried
 
 
 def held_document(available: dict) -> Optional[str]:
@@ -1716,7 +2493,9 @@ def _is_link(path: Path) -> bool:
 
 
 def _plain_dirs(folder: Path) -> list:
-    return sorted(p for p in folder.iterdir() if p.is_dir() and not _is_link(p)) if folder.is_dir() else []
+    """The folders in a folder, without links and without one a save is still writing or left when it was stopped."""
+    return sorted(p for p in folder.iterdir() if p.is_dir() and not _is_link(p) and not p.name.startswith(STAGE)
+                  ) if folder.is_dir() else []
 
 
 def record_files(folder: Path) -> list:
@@ -1737,15 +2516,16 @@ def tree_of(root: Path, folder: Path) -> str:
 def index_store(root: Path) -> dict:
     """Map every stored ID key to the set of work folders, in every tree, whose record holds it."""
     index = {}
-    for tree in TREES.values():
-        tree_dir = root / tree
-        if _is_link(tree_dir):
-            raise StudyError("The {0} tree must not be a symlink or junction: {1}".format(tree, tree_dir))
-        for study_dir in work_folders(tree_dir):
-            for record_path in record_files(study_dir):
-                record = json.loads(record_path.read_text(encoding="utf-8"))
-                for key in id_keys(record.get("ids") or {}):
-                    index.setdefault(key, set()).add(study_dir)
+    with store_held(root):
+        for tree in TREES.values():
+            tree_dir = root / tree
+            if _is_link(tree_dir):
+                raise StudyError("The {0} tree must not be a symlink or junction: {1}".format(tree, tree_dir))
+            for study_dir in work_folders(tree_dir):
+                for record_path in record_files(study_dir):
+                    record = json.loads(record_path.read_text(encoding="utf-8"))
+                    for key in id_keys(record.get("ids") or {}):
+                        index.setdefault(key, set()).add(study_dir)
     return index
 
 
@@ -1760,6 +2540,14 @@ def find_existing(root: Path, ids: dict) -> Optional[Path]:
     return next(iter(folders)) if folders else None
 
 
+def folder_state(folder: Optional[Path]) -> Optional[dict]:
+    """The files of a work's folder with their sizes and times, which show whether another save wrote there since."""
+    if folder is None:
+        return None
+    found = {path.name: path.stat() for path in folder.iterdir() if not path.name.startswith(STAGE)}
+    return {name: (stat_of.st_size, stat_of.st_mtime_ns) for name, stat_of in found.items()}
+
+
 def _require_plain(path: Path, label: str, root: Path) -> None:
     if _is_link(path):
         raise StudyError("{0} must not be a symlink or junction: {1}".format(label, path))
@@ -1769,6 +2557,28 @@ def _require_plain(path: Path, label: str, root: Path) -> None:
         raise StudyError("{0} escapes the research store root: {1}".format(label, path))
 
 
+def check_store(root: Path) -> None:
+    """Stop before anything waits, asks or writes when a path cannot be the research store."""
+    if root.name.lower() in TREES.values():
+        raise StudyError("--out-dir is the research store, which holds studies/, opinions/ and documentation/, "
+                         "not {0}".format(root))
+    _require_plain(root, "research store root", root)
+
+
+def complete(folder: Path, digest: Optional[str] = None) -> bool:
+    """Whether a work's folder holds a whole save: one record, the document it names with the digest it lists, and the
+    summary. The record is written last, so one that names a document means that its save ended. digest, when given, must
+    be the document's."""
+    records = record_files(folder)
+    record = json.loads(records[0].read_text(encoding="utf-8")) if len(records) == 1 else {}
+    name = record.get("document") or ""
+    if not name or not (folder / name).is_file() or not (folder / "SUMMARY_{0}.md".format(record["id"])).is_file():
+        return False
+    held = sha256_bytes((folder / name).read_bytes())
+    listed = next((f.get("sha256") for f in record.get("files", []) if f["name"] == name), None)
+    return listed in (None, held) and digest in (None, held)
+
+
 def split_summary(text: str) -> str:
     """Return the body of an existing summary, after its front matter."""
     if text.startswith("---\n"):
@@ -1776,6 +2586,20 @@ def split_summary(text: str) -> str:
         if end != -1:
             return text[end + 5:]
     return text
+
+
+def summaries_without_body(root: Path) -> list:
+    """Every stored study, opinion and documentation page whose summary holds front matter only, or is missing, as
+    (the summary's path beneath the store, the work's title), in path order: the works still to read."""
+    found = []
+    for tree in TREES.values():
+        for folder in work_folders(root / tree):
+            for record_path in record_files(folder):
+                record = json.loads(record_path.read_text(encoding="utf-8"))
+                summary = folder / "SUMMARY_{0}.md".format(record["id"])
+                if not summary.is_file() or not split_summary(summary.read_text(encoding="utf-8")).strip():
+                    found.append((summary.relative_to(root).as_posix(), record.get("title") or ""))
+    return sorted(found)
 
 
 # --------------------------------------------------------------------------- key check
@@ -1815,9 +2639,10 @@ def check_keys() -> list:
 def crossref_get(doi: str) -> Optional[dict]:
     """Crossref's record of a DOI, its requests sent one at a time and CROSSREF_INTERVAL seconds apart, as its public
     pool allows; no contact details are sent."""
+    turn = lambda: _reserve(_last_crossref, CROSSREF_INTERVAL, None, None)
     with _crossref_lock:
-        _reserve(_last_crossref, CROSSREF_INTERVAL, None, None)
-        raw = http_get(CROSSREF_WORK.format(doi=urllib.parse.quote(doi, safe="/")), "Crossref", JSON_ACCEPT)
+        turn()
+        raw = http_get(CROSSREF_WORK.format(doi=urllib.parse.quote(doi, safe="/")), "Crossref", JSON_ACCEPT, turn=turn)
     try:
         return (json.loads(raw.decode("utf-8")).get("message") or {}) if raw else None
     except ValueError:
@@ -1836,8 +2661,9 @@ def openalex_works(kind: str, values: list) -> dict:
         url = OPENALEX_LIST.format(filter=urllib.parse.quote("{0}:{1}".format(kind, "|".join(part)), safe=":|/"))
         if api_key:
             url += "&api_key=" + urllib.parse.quote(api_key, safe="")
-        _reserve(_last_openalex, OPENALEX_INTERVAL, None, None)
-        raw = http_get(url, "OpenAlex")
+        turn = lambda: _reserve(_last_openalex, OPENALEX_INTERVAL, None, None)
+        turn()
+        raw = http_get(url, "OpenAlex", turn=turn)
         try:
             results = json.loads(raw.decode("utf-8")).get("results") or [] if raw else []
         except ValueError:
@@ -1971,15 +2797,32 @@ def render_summary(record: dict, fetched: str, body: str) -> str:
 
 
 def _write(path: Path, data: bytes) -> None:
-    fd, temp = tempfile.mkstemp(prefix=".study-stage-", suffix=".tmp", dir=os.fspath(path.parent))
+    fd, temp = tempfile.mkstemp(prefix=STAGE, suffix=".tmp", dir=os.fspath(path.parent))
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
-        os.replace(temp, os.fspath(path))
+        _patiently(os.replace, temp, os.fspath(path))
     except Exception:
         if os.path.lexists(temp):
             os.unlink(temp)
         raise
+
+
+def _rename(old: Path, new: Path) -> None:
+    """Rename a folder just written; on Windows a scanner that still reads a file in it delays the rename."""
+    _patiently(os.rename, os.fspath(old), os.fspath(new))
+
+
+def _patiently(step: Callable, *names) -> None:
+    """Do one step on a file or folder, which Windows refuses for as long as another program or save reads it."""
+    for attempt in range(50):
+        try:
+            step(*names)
+            return
+        except PermissionError:
+            if attempt == 49:
+                raise
+            time.sleep(0.1)
 
 
 # --------------------------------------------------------------------------- command
@@ -1990,8 +2833,8 @@ def gather(identifier: dict) -> dict:
     fetched = {"arxiv_xml": None, "arxiv": None, "openalex_raw": None, "openalex": None, "csl": None}
     arxiv_id = identifier["value"] if identifier["type"] == "arxiv" else None
     if arxiv_id:
-        xml = (_arxiv_cache.get(arxiv_id)
-               or arxiv_get(ARXIV_API.format(arxiv_id=urllib.parse.quote(arxiv_id, safe="/."))))
+        xml = in_browser_thread(lambda: _arxiv_cache.get(arxiv_id)
+                                or arxiv_get(ARXIV_API.format(arxiv_id=urllib.parse.quote(arxiv_id, safe="/."))))
         if xml is None:
             raise StudyError("arXiv's API did not answer for {0}.".format(arxiv_id))
         fetched["arxiv_xml"], fetched["arxiv"] = xml, parse_arxiv_entry(xml, arxiv_id)
@@ -2004,7 +2847,11 @@ def gather(identifier: dict) -> dict:
     if raw is not None:
         fetched["openalex_raw"], fetched["openalex"] = raw, json.loads(raw.decode("utf-8"))
     elif identifier["type"] == "doi":
-        csl = http_get(DOI_CSL.format(doi=urllib.parse.quote(identifier["value"], safe="/")), "doi.org", CSL_ACCEPT)
+        address = DOI_CSL.format(doi=urllib.parse.quote(identifier["value"], safe="/"))
+        turn = lambda: site_turn(address)   # the agency that doi.org sends the request on to has a turn of its own
+        with _crossref_lock:
+            turn()
+            csl = http_get(address, "doi.org", CSL_ACCEPT, turn=turn)
         if csl is None:
             raise StudyError("{0} was found on neither OpenAlex nor doi.org.".format(identifier["value"]))
         try:
@@ -2016,15 +2863,28 @@ def gather(identifier: dict) -> dict:
     return fetched
 
 
-def gather_web(identifier: dict, page_path: Optional[str]) -> dict:
-    """Read a web article from its address or from a page saved earlier; nothing is written here."""
+def read_checked(source: Path, digest: Optional[str]) -> bytes:
+    """A file's bytes, which must still be the ones a caller compared and approved when it gives their SHA-256."""
+    data = source.read_bytes()
+    if digest is not None and sha256_bytes(data) != digest:
+        raise StudyError("{0} changed after it was checked; nothing was saved.".format(source))
+    return data
+
+
+def gather_web(identifier: dict, page_path: Optional[str], choice: Optional[str] = None,
+               page_from: Optional[dict] = None) -> dict:
+    """Read a web article from its address or from a page saved earlier; nothing is written here. choice is
+    --page-address, as page_url takes it. page_from says what is known about a saved page: "served", the address that
+    answered, "charset", which its headers declared, and "sha256", its digest when it was checked."""
     fetched = {"arxiv_xml": None, "arxiv": None, "openalex_raw": None, "openalex": None, "csl": None}
     if page_path is not None:
         source = Path(page_path)
         if not source.is_file() or _is_link(source):
             raise StudyError("--page is not a plain file: {0}".format(page_path))
-        data, served, charset = source.read_bytes(), identifier["value"], None
-        origin = "copied from " + Path(os.path.abspath(source)).as_posix()
+        known = page_from or {}
+        data, served, charset = (read_checked(source, known.get("sha256")), known.get("served") or identifier["value"],
+                                 known.get("charset"))
+        origin = "downloaded from {0}, copied from {1}".format(served, Path(os.path.abspath(source)).as_posix())
     else:
         data, served, charset = fetch_page(identifier["value"])
         origin = served
@@ -2035,10 +2895,68 @@ def gather_web(identifier: dict, page_path: Optional[str]) -> dict:
         raise StudyError("The page for {0} is {1}, not the work; nothing was saved. Save the page from a browser once "
                          "it shows the work, and pass it with --page.".format(identifier["value"], reason))
     page = read_page(data, charset)
-    canonical = urllib.parse.urljoin(served, page["canonical"]) if page["canonical"] else ""
-    address = canonical if urllib.parse.urlsplit(canonical).scheme in ("http", "https") else served
-    fetched.update({"web": page, "page_raw": data, "page_origin": origin, "address": address, "served": served})
+    try:
+        declared = urllib.parse.urljoin(served, page["canonical"]) if page["canonical"] else ""
+        address, unused = page_url(declared, served, choice)
+    except ValueError:  # an address urllib cannot split, such as one with an unclosed [
+        declared, address, unused = "", served, "it is not a web address"
+    fetched.update({"web": page, "page_raw": data, "page_origin": origin, "address": address, "served": served,
+                    "declared": declared, "declared_unused": unused})
     return fetched
+
+
+def stored_page_source(folder: Path) -> str:
+    """The address a stored web page came from: the one its source names, or, for a page copied from a file without
+    one, the address its record gives the work."""
+    record = json.loads(record_files(folder)[0].read_text(encoding="utf-8"))
+    name = "{0}.page.html".format(record["id"])
+    source = next((f.get("source") or "" for f in record.get("files", []) if f["name"] == name), "")
+    return source_address(source) or (record.get("ids") or {}).get("url") or ""
+
+
+def find_page(root: Path, fetched: dict, ids: dict, choice: Optional[str]) -> tuple:
+    """Return (the stored folder of a fetched web page or None, whether --page-address served moves it to the page's own
+    address). A page stored under the address it declares, before that address was refused, is found by it when both
+    copies came from the same address, and keeps it, in ids and fetched, unless choice is "served". A stored page that
+    came from another address stops the script, since a site can declare one address on several pages, unless choice
+    is "declared"."""
+    served = normalize_url(fetched["served"])
+    existing, moves = find_existing(root, ids), False
+    if existing is None and fetched["declared_unused"] and fetched["declared"]:
+        try:
+            declared = normalize_url(fetched["declared"])
+        except StudyError:
+            return None, False
+        stored = find_existing(root, {"url": declared})
+        if stored is None or normalize_url(stored_page_source(stored)) != served:
+            return None, False
+        existing, moves = stored, choice == "served"
+        if not moves:
+            ids["url"], fetched["address"] = declared, fetched["declared"]
+            fetched["kept_address"] = True
+    if existing is not None and choice != "declared":
+        source = stored_page_source(existing)
+        if normalize_url(source) != served:
+            raise StudyError(
+                "{0} holds the page from {1}, and this one comes from {2}, though both go by the address {3}; nothing "
+                "was saved. Compare the two. When this one should replace the stored one, pass --page-address declared. "
+                "When they are two pages, pass --page-address served, and when that stops here too, save the stored "
+                "one again with it first.".format(existing, source, fetched["served"], ids["url"]))
+    return existing, moves
+
+
+def address_note(fetched: dict, old_id: Optional[str]) -> str:
+    """What to tell about a web page's address when the one the page declares was refused, or "". old_id is the ID the
+    stored page had when --page-address served moved it to its own address."""
+    if not fetched["declared_unused"]:
+        return ""
+    if fetched.get("kept_address"):
+        return ("the page declares the address {0}, which would not be used now because {1}; the record was saved under "
+                "it earlier and keeps it. If it is wrong, --page-address served moves the record to {2}.".format(
+                    fetched["declared"], fetched["declared_unused"], fetched["served"]))
+    return "the page declares the address {0}, not used because {1}; {2} {3}.".format(
+        fetched["declared"] or fetched["web"]["canonical"], fetched["declared_unused"],
+        "the record moved from {0} to".format(old_id) if old_id else "the page is saved under", fetched["served"])
 
 
 def build_ids(identifier: dict, fetched: dict) -> dict:
@@ -2098,14 +3016,82 @@ def work_venue(work: dict, pmid: Optional[str]) -> str:
     return name
 
 
+def work_authors(fetched: dict) -> list:
+    """A scholarly work's authors from its fetched records: arXiv's, else OpenAlex's, else the DOI agency's."""
+    return ((fetched.get("arxiv") or {}).get("authors")
+            or [((a.get("author") or {}).get("display_name") or "")
+                for a in (fetched.get("openalex") or {}).get("authorships") or []]
+            or csl_authors(fetched.get("csl") or {}))
+
+
+def work_published(fetched: dict) -> str:
+    """A scholarly work's date from its fetched records, in work_authors' order."""
+    return ((fetched.get("arxiv") or {}).get("published") or (fetched.get("openalex") or {}).get("publication_date")
+            or csl_date(fetched.get("csl") or {}) or "")
+
+
+@contextlib.contextmanager
+def store_held(root: Path, write: bool = False):
+    """Hold the store while its works are looked up or, with write, while a save writes its files, so that no command reads what
+    another one is writing. A store that no save has locked yet is read without the lock. What a thread does under the lock can ask
+    for it again."""
+    if getattr(_holding, "store", None) == root or not (write or os.path.lexists(root / STORE_LOCK)):
+        yield
+        return
+    with _store_turn, locked(root / STORE_LOCK, "another save in {0} is writing; waiting for it to end".format(root)):
+        _holding.store = root
+        try:
+            yield
+        finally:
+            _holding.store = None
+
+
 def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files: tuple = (), want_document: bool = True,
                plan: bool = False, today: Optional[str] = None, kind: Optional[str] = None,
                page: Optional[str] = None, name: Optional[str] = None, links: tuple = (),
-               title: Optional[str] = None, downloaded_from: Optional[str] = None) -> dict:
-    """Fetch one study, opinion or documentation page and save or update its folder; return what was written. links,
+               title: Optional[str] = None, downloaded_from: Optional[str] = None,
+               page_address: Optional[str] = None, confirmed: Optional[str] = None,
+               version: Optional[str] = None, page_from: Optional[dict] = None) -> dict:
+    """Save one work as _save_one does. Saves in one store, also from other threads and commands, run at the same time: only each
+    service's own turns hold a request back, as the store's record of its services has them. When another save changed what this
+    one had read, it is planned again with the answers it has."""
+    options = dict(field=field, add_files=add_files, want_document=want_document, plan=plan, today=today, kind=kind,
+                   page=page, name=name, links=links, title=title, downloaded_from=downloaded_from,
+                   page_address=page_address, confirmed=confirmed, version=version, page_from=page_from)
+    check_store(Path(out_dir))
+    answers = {}
+    with keeping_to(Path(out_dir), plan):
+        while True:
+            answers.pop("changed", None)
+            try:
+                saved = _save_one(value, out_dir, answers, **options)
+            except (StudyError, OSError):
+                changed = answers.pop("changed", None)
+                if changed is None or not changed():
+                    raise
+            else:
+                if saved is not None:
+                    return saved
+
+
+def _save_one(value: str, out_dir: Path, answers: dict, field: Optional[str] = None, add_files: tuple = (), want_document: bool = True,
+              plan: bool = False, today: Optional[str] = None, kind: Optional[str] = None,
+              page: Optional[str] = None, name: Optional[str] = None, links: tuple = (),
+              title: Optional[str] = None, downloaded_from: Optional[str] = None,
+              page_address: Optional[str] = None, confirmed: Optional[str] = None,
+              version: Optional[str] = None, page_from: Optional[dict] = None) -> Optional[dict]:
+    """Fetch one study, opinion or documentation page and save or update its folder; return what was written, or None when
+    another save changed meanwhile what this one had read: nothing is written then, and answers, which holds what the services
+    said, keeps the next try from asking again. links,
     (label, address) pairs, are tried for the study itself after the platforms find no copy. title, the work's title
     as published, replaces the source's and is recorded as given. downloaded_from, the web address the added files
-    were downloaded from, such as a ResearchGate page, is recorded in each added file's source."""
+    were downloaded from, such as a ResearchGate page, is recorded in each added file's source. page_address,
+    "declared" or "served", settles which address names a web page (see page_url and find_page). An added file that
+    becomes the study itself must match the record (see check_identity): another work's is refused, and a doubtful one
+    is saved only with confirmed, who decided that it is the study and why. version names the version of that file, one
+    of study_identity.VERSIONS, when a person or an agent read it there. Both go into the record's document_check, or, when
+    another file stays the study, into the added file's own entry. An added file is a path, (name, path) or (name,
+    path, its SHA-256 when it was checked); page_from says as much about page, as gather_web takes it."""
     given_name = name
     given_title = None if title is None else re.sub(r"\s+", " ", title).strip()
     if given_title is not None and not comparable_title(given_title):
@@ -2120,6 +3106,8 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
     identifier = parse_identifier(value)
     if page is not None and identifier["type"] != "web":
         raise StudyError("--page is only for a web article's address.")
+    if page_address is not None and (identifier["type"] != "web" or page_address not in ("declared", "served")):
+        raise StudyError("--page-address is declared or served, and only for a web article's address.")
     if downloaded_from is not None:
         parts = urllib.parse.urlsplit(downloaded_from)
         if not add_files:
@@ -2127,9 +3115,15 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise StudyError("--downloaded-from must be the http(s) address the file was downloaded from: {0!r}".format(
                 downloaded_from))
+    if version is not None and version not in study_identity.VERSIONS:
+        raise StudyError("--copy-version is {0}: {1!r}".format(", ".join(study_identity.VERSIONS), version))
+    for value_given, flag in ((confirmed, "--confirmed"), (version, "--copy-version")):
+        if value_given is not None and not (value_given.strip() and add_files):
+            raise StudyError("{0} says something about the file --add-file brings; give both.".format(flag))
+    told = {key: value.strip() for key, value in (("version", version), ("confirmed", confirmed)) if value}
     locals_read = []
     for item in add_files:
-        name, path = item if isinstance(item, tuple) else (None, item)
+        name, path, digest = (item + (None,))[:3] if isinstance(item, tuple) else (None, item, None)
         source = Path(path)
         if not source.is_file() or _is_link(source):
             raise StudyError("--add-file is not a plain file: {0}".format(path))
@@ -2137,14 +3131,40 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
         if not FILE_NAME_RE.match(name):
             raise StudyError("File name must be letters, digits, '.', '_' or '-', start with a letter or digit and be at "
                              "most 120 characters: {0!r}".format(name))
-        data = source.read_bytes()
-        reason = not_work_page(data) if _is_html(name, data) else ""
+        data = read_checked(source, digest)
+        reason = unfinished(source.name, data) or (not_work_page(data) if _is_html(name, data) else "")
         if reason:
             raise StudyError("--add-file {0} is {1}, not the work; nothing was saved.".format(path, reason))
         locals_read.append((name, data, Path(os.path.abspath(source)).as_posix()))
-    fetched = gather_web(identifier, page) if identifier["type"] == "web" else gather(identifier)
+
+    def once(what: str, ask: Callable):
+        """What the services said to one question of this save, asked the first time."""
+        if what not in answers:
+            answers[what] = ask()
+        return answers[what]
+    fetched = dict(once("record", lambda: gather_web(identifier, page, page_address, page_from)
+                        if identifier["type"] == "web" else gather(identifier)))
     web = fetched.get("web")
     ids = build_ids(identifier, fetched)
+
+    def look_up() -> tuple:
+        return find_page(root, fetched, ids, page_address) if web else (find_existing(root, ids), False)
+    folder_name = None
+    with store_held(root):
+        existing, moves = look_up()
+        state = folder_state(existing)
+
+    def changed() -> bool:
+        """Whether another save has written, since this one read them, the work's folder or one that has the name chosen for it."""
+        with store_held(root, write=root.is_dir()):
+            try:
+                if look_up() != (existing, moves) or folder_state(existing) != state:
+                    return True
+            except (StudyError, OSError):
+                return True
+            return folder_name in store_names(root) - {existing.name if existing is not None else None}
+    if not plan:
+        answers["changed"] = changed
     id_kind, folder_id = primary_id(ids)
 
     def classify(custom: Optional[str], title: str) -> tuple:
@@ -2152,8 +3172,7 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
             return web_kind(web, custom)
         return (custom, "custom") if custom else resolve_kind(title, ids, fetched["openalex"], fetched["csl"])
 
-    existing = find_existing(root, ids)
-    record, record_path, moved_from = None, None, None
+    record, record_path, moved_from, old_id, left = None, None, None, None, []
     if existing is not None:
         records = record_files(existing)
         if len(records) != 1:
@@ -2161,9 +3180,15 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
                 existing))
         record_path = records[0]
         record = json.loads(record_path.read_text(encoding="utf-8"))
+        if moves:  # --page-address served: the page goes from the address it declares to its own, and so does its ID
+            old_id, record["id"] = record["id"], folder_id
+            record["ids"]["url"] = ids["url"]
         for key, stored in (record.get("ids") or {}).items():
             if stored and ids.get(key) and stored.lower() != ids[key].lower():
                 raise StudyError("Stored {0} {1} differs from fetched {2} in {3}".format(key, stored, ids[key], existing))
+        # The names that a save which was stopped had given up already: they go now, unless their files were changed since.
+        left = [old for old in record.pop("replaced", []) if (existing / old["name"]).is_file() and not _is_link(existing / old["name"])
+                and sha256_bytes((existing / old["name"]).read_bytes()) == old["sha256"]]
         record["ids"] = {k: (record["ids"].get(k) or ids.get(k)) for k in ID_KINDS}
         folder_id = record["id"]
         tree_kind = tree_of(root, existing)
@@ -2223,11 +3248,8 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
         "openalex_primary_topic": {k: ((topic.get(k) or {}).get("display_name") if k != "topic" else topic.get("display_name"))
                                    for k in ("topic", "subfield", "field", "domain")} if topic else record.get("openalex_primary_topic"),
         "openalex_topic_score": topic.get("score", record.get("openalex_topic_score")),
-        "authors": page_meta.get("authors") or arxiv_meta.get("authors")
-                   or [((a.get("author") or {}).get("display_name") or "") for a in openalex.get("authorships") or []]
-                   or csl_authors(csl) or record.get("authors", []),
-        "published": (page_meta.get("published") or arxiv_meta.get("published") or openalex.get("publication_date")
-                      or csl_date(csl) or record.get("published", "")),
+        "authors": page_meta.get("authors") or work_authors(fetched) or record.get("authors", []),
+        "published": page_meta.get("published") or work_published(fetched) or record.get("published", ""),
         "venue": (page_meta.get("site") or work_venue(openalex, record["ids"].get("pmid"))
                   or csl_text(csl.get("container-title")) or record.get("venue", "")),
         "type": page_type or openalex.get("type") or csl.get("type") or record.get("type", ""),
@@ -2255,25 +3277,35 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
     record_name = folder_id + RECORD_SUFFIXES[new_kind]
     reserved = ({name for name, _, _ in writes} | {folder_id + suffix for suffix in RECORD_SUFFIXES.values()}
                 | {"SUMMARY_{0}.md".format(folder_id), REFERENCES_FILE})
-    copies, skipped = [], []
+    copies, skipped, given = [], [], {}  # given: the source of each file --add-file names, copied now or held already
     for name, data, source in locals_read:
         if name in reserved:
             raise StudyError("--add-file {0} would replace a record the script writes.".format(source))
         target = current_dir / name
-        if target.exists():
-            if target.read_bytes() == data:
-                skipped.append(name)
-                continue
+        if target.exists() and target.read_bytes() != data:
             raise StudyError("{0} already holds a different {1}; rename the file to add it.".format(study_dir, name))
+        # The study itself is held under the work's ID: the same bytes under another name are not kept twice.
+        twins = [name, folder_id + ".pdf", folder_id + ".html"]
+        twin = next((n for n in twins if (current_dir / n).is_file() and (current_dir / n).read_bytes() == data), None)
+        if twin:
+            given[twin] = source
+            if twin not in skipped:
+                skipped.append(twin)
+            continue
         if any(c[0] == name for c in copies):
             raise StudyError("Two --add-file paths share the name {0}.".format(name))
+        given[name] = source
         copies.append((name, data, ("downloaded from {0}, ".format(downloaded_from) if downloaded_from else "")
                        + "copied from " + source))
 
     # The study itself: a file the work already has or gains in this run, otherwise an open copy found online. A copy
     # held under another name takes the study's own, <id>.html or <id>.pdf.
     tried, renames = [], []
-    if new_kind == "study" and want_document and not web:
+    if old_id:  # the record file itself is written under the new ID and the old one removed, as when a kind changes
+        renames = [(old, new) for old, new in (("{0}.page.html".format(old_id), "{0}.page.html".format(folder_id)),
+                                               ("SUMMARY_{0}.md".format(old_id), "SUMMARY_{0}.md".format(folder_id)))
+                   if (current_dir / old).is_file()]
+    if want_document and not web and (new_kind == "study" or locals_read):   # for another kind, only a file that is given
         available = {}
         if existing is not None:
             for entry in record.get("files", []):
@@ -2283,11 +3315,39 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
             available[name] = lambda path=current_dir / name: path.read_bytes()
         for name, data, _ in copies:
             available[name] = lambda data=data: data
-        stored = record.get("document")
-        held = stored if stored in available else held_document(available)
+        stored, found_check, untried = record.get("document"), {}, dict(available)
+        held = stored if stored in available else held_document(untried)
+        # A file that becomes the study itself in this run must be the study, and so must the study when its file is
+        # given again with a version or a confirmation, which then replace the ones in its record. After a file that the
+        # folder held already and that is not the study, the others it holds are tried.
+        while held and (held != stored or held in given and (version or confirmed)):
+            added, earlier = given.get(held), record.get("document_check") or {}
+            entry = next((f for f in record.get("files", []) if f["name"] == held), {})
+            confirmed = confirmed or (earlier.get("confirmed") if held == stored else None)
+            origin = downloaded_from if added and downloaded_from else source_address(entry.get("source") or "")
+            read = earlier.get("version") if held == stored and earlier.get("version") != "unknown" else None
+            verdict = check_identity(record, available[held](), origin or "", version or read if added else None)
+            doubt = "; ".join(verdict["why"])
+            if verdict["verdict"] == "mismatch" or verdict["verdict"] == "unsure" and not (added and confirmed):
+                if added:
+                    raise StudyError("--add-file {0} {1}: {2}; nothing was saved.{3}".format(
+                        added, "is another work, not {0!r}".format(record.get("title", ""))
+                        if verdict["verdict"] == "mismatch" else "may not be {0!r}".format(record.get("title", "")), doubt,
+                        "" if verdict["verdict"] == "mismatch" else " Compare the two, and when the owner decides that "
+                        "it is the study, give --confirmed with who decided and why."))
+                tried.append({"source": "the work's folder", "url": "", "result": "{0} is not taken as the study: {1}".format(
+                    held, doubt)})
+                del untried[held]
+                held = held_document(untried)
+            else:
+                found_check["found"] = dict(verdict, **({"confirmed": confirmed.strip()} if verdict["verdict"] == "unsure"
+                                                        else {}))
+                break
         if held:
             canonical = "{0}.{1}".format(folder_id, "html" if held.lower().endswith((".html", ".htm")) else "pdf")
-            if held != canonical and canonical not in available and not os.path.lexists(current_dir / canonical):
+            free = not os.path.lexists(current_dir / canonical) or (   # a stopped save can have left its copy there
+                (current_dir / canonical).is_file() and (current_dir / canonical).read_bytes() == available[held]())
+            if held != canonical and canonical not in available and free:
                 added = next((i for i, c in enumerate(copies) if c[0] == held), None)
                 if added is not None:
                     copies[added] = (canonical,) + copies[added][1:]
@@ -2295,23 +3355,40 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
                     renames.append((held, canonical))
                 held = canonical
             record["document"] = held
+        elif new_kind != "study":
+            pass   # no copy is looked for, and what was added stays beside the record
         elif plan:  # a plan reads the records but fetches no copy: it lists the addresses a run tries first
             html_urls, pdf_urls = document_sources(record["ids"], arxiv_meta, openalex)
-            tried = [{"source": label, "url": url, "result": unrequested(url) or "not fetched in a plan"}
-                     for label, url in html_urls + pdf_urls + list(links)]
+            tried += [{"source": label, "url": url, "result": unrequested(url) or "not fetched in a plan"}
+                      for label, url in html_urls + pdf_urls + list(links)]
             record["document"] = ""
         else:
-            found, tried = find_document(record["ids"], arxiv_meta, openalex, links)
-            name = found and "{0}.{1}".format(folder_id, found[0])
-            if name and (name in available or name in reserved or os.path.lexists(current_dir / name)):
-                name = "{0}.study-copy.{1}".format(folder_id, found[0])
-            record["document"] = name or ""
+            found, searched, checked = once("document", lambda: (*find_document(
+                record["ids"], arxiv_meta, openalex, links, record, found_check), found_check))
+            tried += searched
+            found_check.update(checked)
+            record["document"] = ""
             if found:
+                # The first name that no file has, on a disk that takes A.pdf for a.pdf too, unless it is this very copy, left
+                # there by a stopped save.
+                taken, tail, number = {n.lower() for n in (*available, *reserved)}, "", 1
+                while True:
+                    name = "{0}{1}.{2}".format(folder_id, tail, found[0])
+                    there = current_dir / name
+                    if name.lower() not in taken and (not os.path.lexists(there) or (
+                            there.is_file() and not _is_link(there) and there.read_bytes() == found[1])):
+                        break
+                    tail, number = ".study-copy" + ("-{0}".format(number) if number > 1 else ""), number + 1
+                record["document"] = name
                 writes.append((name, found[1], found[2]))
-        if record["document"]:
+        if found_check.get("found"):  # what the copy was compared with, and which version it is
+            record["document_check"] = dict(found_check["found"], checked=today)
+        if record.get("document"):
             record.pop("document_search", None)
-        else:
+        elif new_kind == "study":
             record["document_search"] = {"checked": today, "tried": tried}
+            if unanswered_sources(tried):  # the search is incomplete: "no copy" is not known yet
+                record["document_search"]["unanswered"] = unanswered_sources(tried)
 
     # A study's references, once: the list its publisher filed with Crossref, OpenAlex's cited works, or its own HTML.
     if new_kind == "study" and (current_dir / REFERENCES_FILE).is_file():
@@ -2324,10 +3401,13 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
             if data is None and (current_dir / source_name).is_file():
                 data = (current_dir / source_name).read_bytes()
             document = (doc_name, data) if data is not None else None
-        try:
-            references, why = build_references(record, openalex, document, today), "no reference list was found"
-        except StudyError as err:
-            references, why = None, str(err)
+
+        def list_references() -> tuple:
+            try:
+                return build_references(record, openalex, document, today), "no reference list was found"
+            except StudyError as err:
+                return None, str(err)
+        references, why = once("references", list_references)
         if references:
             writes.append((REFERENCES_FILE, json_text(references).encode("utf-8"), references["source"]))
             record.pop("references_search", None)
@@ -2340,33 +3420,51 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
             files[new] = dict(files.pop(old), name=new)
     for name, data, source in writes + copies:
         files[name] = {"name": name, "sha256": sha256_bytes(data), "source": source, "saved": today}
-    for name in skipped if downloaded_from else []:   # the same bytes, not copied again: the address is still recorded
+    for name in skipped if downloaded_from else [n for n in skipped if dict(renames).get(n, n) not in files]:
+        # The same bytes, not copied again: the address is still recorded, and so is a file a stopped save left unlisted.
         final = dict(renames).get(name, name)   # under the name the file ends with; its bytes are read where it is now
         held = files.get(final) or {"name": final, "sha256": sha256_bytes((current_dir / name).read_bytes()),
                                     "source": "", "saved": today}
-        recorded = {part[len("downloaded from "):] for part in held["source"].split(", ")
-                    if part.startswith("downloaded from ")}
-        if downloaded_from not in recorded:   # each address once; the earlier ones stay
+        recorded = downloaded_addresses(held["source"])
+        if not downloaded_from:
+            files[final] = dict(held, source=held["source"] or "copied from " + given[name])
+        elif downloaded_from not in recorded:   # each address once; the earlier ones stay
             files[final] = dict(held, source="downloaded from {0}".format(downloaded_from)
                                + (", " + held["source"] if held["source"] else ""))
+    if told:   # what was said of a file that is kept beside the study belongs to that file
+        for name in {dict(renames).get(n, n) for n in given} & files.keys() - {record.get("document")}:
+            files[name] = dict(files[name], **told)
     kept = {n for n, _, _ in writes + copies} | {new for _, new in renames}
     record["files"] = sorted((f for n, f in files.items() if n in kept or (current_dir / n).is_file()),
                              key=lambda f: f["name"])
     summary_path = current_dir / "SUMMARY_{0}.md".format(folder_id)
-    body = split_summary(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else ""
-    outputs = writes + copies + [(record_name, json_text(record).encode("utf-8"), ""),
-                                 (summary_path.name, render_summary(record, today, body).encode("utf-8"), "")]
+    held_summary = current_dir / "SUMMARY_{0}.md".format(old_id or folder_id)
+    body = split_summary(held_summary.read_text(encoding="utf-8")) if held_summary.exists() else ""
+    outputs = writes + copies + [(summary_path.name, render_summary(record, today, body).encode("utf-8"), ""),
+                                 (record_name, json_text(record).encode("utf-8"), "")]   # the record last: see _publish
     result = {"directory": study_dir, "existing": existing is not None, "moved_from": moved_from, "id": folder_id,
               "field": record["field"], "kind": new_kind, "files": [name for name, _, _ in outputs],
-              "skipped": skipped, "record": record, "tried": tried, "renamed": renames, "title_current": title_current}
+              "skipped": skipped, "record": record, "tried": tried, "renamed": renames, "title_current": title_current,
+              "address_note": address_note(fetched, old_id) if web else ""}
     if plan:
         return result
 
-    if root.exists():
-        _require_plain(root, "research store root", root)
-    else:
-        root.mkdir(parents=True)
-    tree_dir = root / TREES[new_kind]
+    root.mkdir(parents=True, exist_ok=True)
+    _require_plain(root, "research store root", root)
+    with store_held(root, write=True):
+        if changed():
+            return None
+        del answers["changed"]   # from here on what changes is this save's own doing
+        _publish(root, root / TREES[new_kind], study_dir, moved_from, renames, outputs, record_path, left)
+    return result
+
+
+def _publish(root: Path, tree_dir: Path, study_dir: Path, moved_from: Optional[Path], renames: list, outputs: list,
+             record_path: Optional[Path], left: list) -> None:
+    """Write a planned save. outputs, (name, bytes, source), end with the record. A new work's folder appears whole. In a
+    stored work's folder the record is written last and in place of the old one, so until then the old record and all it
+    names are still there, and a save that was stopped is made again from them. Only after it do the old names go, with those in
+    left, which a stopped save gave up: until they are gone the record lists them under replaced, so that the next save removes them."""
     levels = [(tree_dir, "tree folder")]
     for part in study_dir.parent.relative_to(tree_dir).parts:
         levels.append((levels[-1][0] / part, "field folder"))
@@ -2376,7 +3474,7 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
             folder_path.mkdir()
     if moved_from is not None:
         old_tree = root / TREES[tree_of(root, moved_from)]
-        os.rename(os.fspath(moved_from), os.fspath(study_dir))
+        _patiently(os.rename, os.fspath(moved_from), os.fspath(study_dir))
         parent = moved_from.parent
         while parent != old_tree:
             try:
@@ -2385,22 +3483,42 @@ def save_study(value: str, out_dir: Path, field: Optional[str] = None, add_files
                 break
             parent = parent.parent
     _require_plain(study_dir, "work folder", root)
-    if not study_dir.exists():
-        study_dir.mkdir()
+    if not study_dir.exists():  # a new work's folder appears whole, so a stop never leaves a part of one
+        stage = study_dir.with_name(STAGE + os.urandom(4).hex())
+        stage.mkdir()
+        try:
+            for name, data, _ in outputs:
+                (stage / name).write_bytes(data)
+            _rename(stage, study_dir)
+        except BaseException:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
+        return
+    record_name, record_data, _ = outputs[-1]
+    files = {name: data for name, data, _ in outputs[:-1]}
     for old, new in renames:
-        if _is_link(study_dir / old) or os.path.lexists(study_dir / new):
+        if _is_link(study_dir / old):
             raise StudyError("Cannot rename {0} to {1} in {2}.".format(old, new, study_dir))
-        os.rename(os.fspath(study_dir / old), os.fspath(study_dir / new))
-    for name, data, _ in outputs:
+        if new not in files:
+            files[new] = (study_dir / old).read_bytes()
+            if (study_dir / new).is_file() and (study_dir / new).read_bytes() != files[new]:
+                raise StudyError("Cannot rename {0} to {1} in {2}.".format(old, new, study_dir))
+    for name in [*files, record_name]:
         target = study_dir / name
         if _is_link(target) or (target.exists() and not target.is_file()):
             raise StudyError("Not a plain file: {0}".format(target))
-        _write(target, data)
-    if record_path is not None and record_path.name != record_name:
-        stale = study_dir / record_path.name
-        if stale.is_file() and not _is_link(stale):
-            stale.unlink()
-    return result
+    for name, data in files.items():
+        _write(study_dir / name, data)
+    gone = [{"name": old, "sha256": sha256_bytes((study_dir / old).read_bytes())} for old, _ in renames if old not in files]
+    gone += [old for old in left if old["name"] not in files and old not in gone]
+    current = study_dir / (record_path.name if record_path is not None else record_name)
+    _write(current, json_text(dict(json.loads(record_data.decode("utf-8")), replaced=gone)).encode("utf-8") if gone else record_data)
+    if current.name != record_name:   # one step, so the folder never holds two records
+        _patiently(os.replace, os.fspath(current), os.fspath(study_dir / record_name))
+    if gone:
+        for old in gone:
+            _patiently(lambda name: (study_dir / name).unlink(missing_ok=True), old["name"])
+        _write(study_dir / record_name, record_data)
 
 
 def read_links(path: Path) -> dict:
@@ -2434,34 +3552,69 @@ def read_links(path: Path) -> dict:
 
 
 def save_linked(path: Path, out_dir: Path, plan: bool = False) -> list:
-    """Save every work a links file names with its links (see save_study), one at a time, works already stored first,
-    after one prefetch of their DOIs and of their arXiv records. Return [(ID, result or None, why it failed or "")],
-    one failure never stopping the rest; once arXiv refuses, the works still to come name the refusal without asking
-    arXiv again."""
+    """Save every work a links file names with its links (see save_study), all at the same time, so that a work waits only for
+    the services it needs itself. A platform is asked about several of their DOIs in one request (see batched), and arXiv about
+    all their records first. Return [(ID, result or None, why it failed or "")], the works already stored first; one failure
+    never stops the rest, and once arXiv refuses, the works that need it name the refusal without asking arXiv again."""
     entries = read_links(path)
+    with keeping_to(Path(out_dir), plan):
+        return _save_linked(entries, Path(out_dir), plan)
+
+
+def _save_linked(entries: dict, root: Path, plan: bool) -> list:
     idents = {value: parse_identifier(value) for value in entries}
-    prefetch([ident["value"] for ident in idents.values() if ident["type"] == "doi"])
-    prefetch_arxiv([ident["value"] for ident in idents.values() if ident["type"] == "arxiv"])
-    root = Path(out_dir)
     index = index_store(root) if root.is_dir() else {}
     stored = [v for v in entries if any(index.get(key) for key in id_keys({idents[v]["type"]: idents[v]["value"]}))]
-    results = []
-    for value in stored + [v for v in entries if v not in stored]:
+    results = {value: None for value in stored + [v for v in entries if v not in stored]}
+    dois = {v: ident["value"].lower() for v, ident in idents.items()
+            if ident["type"] == "doi" and DOI_QUERY_RE.match(ident["value"].lower())}
+
+    def save(value: str) -> None:
         try:
-            results.append((value, save_study(value, root, plan=plan, links=tuple(entries[value])), ""))
+            results[value] = (value, save_study(value, root, plan=plan, links=tuple(entries[value])), "")
         except StudyError as err:
-            results.append((value, None, str(err)))
+            results[value] = (value, None, str(err))
         except Exception as err:  # one work's failure is reported and the batch goes on
-            results.append((value, None, "{0}: {1}".format(type(err).__name__, err)))
-    return results
+            results[value] = (value, None, "{0}: {1}".format(type(err).__name__, err))
+        finally:
+            if value in dois:
+                _batch.remove(dois[value])
+    # A thread for each work: most of them only wait for a service, and those that wait for one hold up no other. They end with
+    # the command, also when it is stopped. arXiv's requests come back to this thread, the only one its browser answers.
+    savers = [threading.Thread(target=save, args=(value,), daemon=True) for value in results]
+    jobs = queue.SimpleQueue()
+    _batch[:], _browser_jobs[0] = dois.values(), (jobs, threading.get_ident())
+    try:
+        for saver in savers:
+            saver.start()
+        prefetch_arxiv([ident["value"] for ident in idents.values() if ident["type"] == "arxiv"])
+        while any(saver.is_alive() for saver in savers) or not jobs.empty():
+            with contextlib.suppress(queue.Empty):
+                ask, answer = jobs.get(timeout=0.1)
+                try:
+                    answer.set_result(ask())
+                except Exception as err:
+                    answer.set_exception(err)
+    finally:
+        _browser_jobs[0] = None
+        _batch.clear()
+    return list(results.values())
 
 
 def main(argv=None) -> int:
+    _unkept.clear()
+    try:
+        return run_command(argv)
+    finally:
+        end_store()   # also into a store that no save has made, so that the next run knows
+
+
+def run_command(argv: Optional[list]) -> int:
     urllib.request.install_opener(urllib.request.build_opener(UnrequestedRedirects))
     parser = argparse.ArgumentParser(description="Save one study, opinion or documentation page into the research store.")
     parser.add_argument("study", nargs="?",
                         help="arXiv ID, DOI, OpenAlex, PMC or PubMed ID, bare or as a URL, or a web article's address")
-    parser.add_argument("--out-dir", type=Path, help="the research store, such as research, which holds a tree for each kind")
+    parser.add_argument("--out-dir", type=Path, help="the research store, $RESEARCH, which holds a tree for each kind")
     parser.add_argument("--field", help="custom field when the source has none that fits: <main subject>/<sub topic>, "
                                         "or an OpenAlex subfield's slug")
     parser.add_argument("--kind", choices=sorted(TREES), help="the work's kind, when its own type does not decide it")
@@ -2471,12 +3624,21 @@ def main(argv=None) -> int:
     parser.add_argument("--title", help="the work's title as published, after reading the work, when the source's "
                                         "title is wrong; recorded as given, and on a stored work it replaces the title")
     parser.add_argument("--page", help="a web article's page saved earlier, read instead of fetching the address")
+    parser.add_argument("--page-address", choices=("declared", "served"),
+                        help="the address that names a web page, after comparing the pages: declared, the one the page "
+                             "gives, which also replaces a stored page that came from another address, or served, the "
+                             "one it came from, which also moves a stored page there")
     parser.add_argument("--add-file", action="append", default=[], help="local file to copy into the work's folder")
     parser.add_argument("--add-file-as", nargs=2, action="append", default=[], metavar=("NAME", "PATH"),
                         help="local file to copy into the work's folder under NAME")
     parser.add_argument("--downloaded-from", metavar="ADDRESS",
                         help="the web address the added files were downloaded from in a browser, such as a "
                              "ResearchGate page; recorded in each added file's source")
+    parser.add_argument("--confirmed", metavar="WHO-AND-WHY",
+                        help="who decided that an added file the identity check doubts is the study, and why; recorded "
+                             "with the file, and never enough for a file that is another work")
+    parser.add_argument("--copy-version", choices=study_identity.VERSIONS,
+                        help="the version of the added file, read in the file, when the check cannot tell it")
     parser.add_argument("--no-document", action="store_true", help="skip fetching the study itself")
     parser.add_argument("--links", type=Path,
                         help="a JSON file from each work's ID to addresses found elsewhere, such as by a search engine "
@@ -2489,7 +3651,11 @@ def main(argv=None) -> int:
     parser.add_argument("--check-keys", action="store_true",
                         help="send one request to each platform whose key is stored or set, with that key, and print "
                              "whether the platform accepts it")
-    parser.add_argument("--plan", action="store_true", help="print the folder and files without writing")
+    parser.add_argument("--without-body", action="store_true",
+                        help="list the stored works whose summary has no body yet, each summary's path and title, and "
+                             "save nothing")
+    parser.add_argument("--plan", action="store_true", help="print the folder and files without writing them; a store that is there still records "
+                        "the turns of its lookups and a service's refusal")
     parser.add_argument("--self-test", action="store_true", help="run the self-test offline under --work and exit")
     parser.add_argument("--work", type=Path, help="an approved folder for the self-test's sample files")
     args = parser.parse_args(argv)
@@ -2508,11 +3674,23 @@ def main(argv=None) -> int:
         for label, result in results:
             print("{0}: {1}".format(label, result))
         return 1 if any(r.startswith("FAIL") for _, r in results) else 0
+    if args.without_body:
+        if args.study or args.links is not None or args.out_dir is None or not args.out_dir.is_dir():
+            print("error: --without-body lists the store --out-dir names, which must exist, and saves no work",
+                  file=sys.stderr)
+            return 2
+        found = summaries_without_body(args.out_dir)
+        for path, title in found:
+            print("{0}\t{1}".format(path, title))
+        print("{0} summaries without a body".format(len(found)), file=sys.stderr)
+        return 0
     if args.links is not None:
         others = [flag for flag, used in (("a work's ID", args.study), ("--field", args.field), ("--kind", args.kind),
                                           ("--name", args.name), ("--title", args.title), ("--page", args.page),
                                           ("--add-file", args.add_file or args.add_file_as),
                                           ("--downloaded-from", args.downloaded_from),
+                                          ("--page-address", args.page_address), ("--confirmed", args.confirmed),
+                                          ("--copy-version", args.copy_version),
                                           ("--no-document", args.no_document)) if used]
         if others or args.out_dir is None:
             print("error: --links names its own works and takes only --out-dir, --keys and --plan{0}".format(
@@ -2524,6 +3702,7 @@ def main(argv=None) -> int:
             return 2
         try:
             use_keys(project_keys(args.keys))
+            use_named_store(args.out_dir, args.plan)
             results = save_linked(args.links, args.out_dir, args.plan)
         except StudyError as err:
             print("error: {0}".format(err), file=sys.stderr)
@@ -2541,24 +3720,26 @@ def main(argv=None) -> int:
                 print("{0}: the study itself is not fetched in a plan; a run tries {1} addresses first".format(
                     value, len(result["tried"])), file=sys.stderr)
             else:
-                print("{0}: no copy accepted; {1} candidates tried".format(value, len(result["tried"])),
-                      file=sys.stderr)
+                waiting = unanswered_sources(result["tried"])
+                print("{0}: no copy accepted; {1} candidates tried{2}".format(
+                    value, len(result["tried"]), "; no answer this time from {0}, so a later run is worth trying".format(
+                        ", ".join(waiting)) if waiting else ""), file=sys.stderr)
         browser = [(value, entry["url"]) for value, result, why in results
                    if not why and not result["record"].get("document")
-                   for entry in result["tried"] if entry.get("result") == BROWSER_NOTE]
+                   for entry in result["tried"] if entry.get("result") in (BROWSER_NOTE, ARXIV_NOTE)]
         found = sum(1 for _, result, why in results if not why and result["record"].get("document"))
         failed = sum(1 for _, _, why in results if why)
         print("{0} works: {1} hold the study, {2} {3}, {4} failed".format(
             len(results), found, len(results) - found - failed, "to fetch" if args.plan else "without a copy",
             failed), file=sys.stderr)
         if browser:
-            print("{0} ResearchGate page{1} to download in a browser, each PDF added with --add-file and "
+            print("{0} page{1} to download from in a browser, each PDF added with --add-file and "
                   "--downloaded-from:".format(len(browser), "" if len(browser) == 1 else "s"), file=sys.stderr)
             for value, url in browser:
                 print("  {0}: {1}".format(value, url), file=sys.stderr)
         return 1 if failed else 0
     if not args.study or args.out_dir is None:
-        print("error: a work's ID or address and --out-dir are required; name the project's research folder",
+        print("error: a work's ID or address and --out-dir are required; name the research store, $RESEARCH",
               file=sys.stderr)
         return 2
     if args.out_dir.name.lower() in TREES.values():
@@ -2567,10 +3748,12 @@ def main(argv=None) -> int:
         return 2
     try:
         use_keys(project_keys(args.keys))
+        use_named_store(args.out_dir, args.plan)
         added = tuple(args.add_file) + tuple((name, path) for name, path in args.add_file_as)
         result = save_study(args.study, args.out_dir, args.field, added, not args.no_document, args.plan,
                             kind=args.kind, page=args.page, name=args.name, title=args.title,
-                            downloaded_from=args.downloaded_from)
+                            downloaded_from=args.downloaded_from, page_address=args.page_address,
+                            confirmed=args.confirmed, version=args.copy_version)
     except StudyError as err:
         print("error: {0}".format(err), file=sys.stderr)
         return 1
@@ -2586,10 +3769,18 @@ def main(argv=None) -> int:
     if result["title_current"]:
         print("  note: the source's title is now {0!r}; the record keeps {1!r}. Read the work and give --title with its "
               "title as published.".format(result["title_current"], result["record"].get("title", "")), file=sys.stderr)
+    if result["address_note"]:
+        print("  note: {0}".format(result["address_note"]), file=sys.stderr)
     if result["record"].get("document"):
-        print("  the study itself: {0}".format(result["record"]["document"]), file=sys.stderr)
+        copy = result["record"].get("document_check") or {}
+        print("  the study itself: {0}{1}".format(result["record"]["document"], " ({0}, checked against the record{1})".format(
+            "version unknown" if copy.get("version") == "unknown" else copy.get("version"),
+            ", and confirmed: " + copy["confirmed"] if copy.get("confirmed") else "") if copy else ""), file=sys.stderr)
     elif "document" in result["record"]:
+        waiting = unanswered_sources(result["tried"])
         print("  the study itself is not fetched in a plan; a run tries first:" if args.plan
+              else "  the search for an open copy is incomplete: no answer this time from {0}, so a later run is worth "
+                   "trying; tried:".format(", ".join(waiting)) if waiting
               else "  no open copy of the study was found; tried:", file=sys.stderr)
         for item in result["tried"]:
             print("    {0}: {1}".format(" ".join(filter(None, (item["source"], item["url"]))), item["result"]),
@@ -2602,9 +3793,13 @@ def main(argv=None) -> int:
 
 def run_self_test(work: Path) -> int:
     """Run the self-test offline, with cases that must pass and cases that must be refused, in an approved folder."""
-    import shutil
+    import email.message
+    import io
+    import types
     from unittest import mock
 
+    real_browser_page = _browser_page  # the browser checks drive the real function against a fake Playwright
+    real_identity = check_identity  # most fixtures hold no study's text, so only the identity checks drive the real one
     module = sys.modules[__name__]
     work = Path(os.path.abspath(work))
     work.mkdir(parents=True, exist_ok=True)
@@ -2672,8 +3867,8 @@ def run_self_test(work: Path) -> int:
 
     fixture_pdf = b"%PDF-1.7 fixture\n%%EOF\n"
 
-    def network(openalex_works: dict, pdf: bytes = fixture_pdf, calls: Optional[list] = None,
-                csl: Optional[dict] = None, arxiv_html: Optional[bytes] = None, served: Optional[dict] = None):
+    def network(openalex_works: dict, calls: Optional[list] = None, csl: Optional[dict] = None,
+                served: Optional[dict] = None):
         def fake(url: str, label: str, accept: Optional[str] = None, **_):
             if calls is not None:
                 calls.append(label)
@@ -2681,10 +3876,8 @@ def run_self_test(work: Path) -> int:
                 return served[url]
             if "export.arxiv.org" in url:
                 return atom
-            if "arxiv.org/pdf" in url:
-                return pdf
-            if "arxiv.org/html" in url:
-                return arxiv_html
+            if "arxiv.org/" in url:
+                raise AssertionError("an arXiv full text was requested")
             if url.startswith("https://doi.org/"):
                 return json.dumps(csl).encode("utf-8") if csl and accept == CSL_ACCEPT else None
             for key, work_record in openalex_works.items():
@@ -2696,14 +3889,24 @@ def run_self_test(work: Path) -> int:
     def run(patch, func):
         _last_arxiv[0] = _last_core[0] = _last_s2[0] = _last_crossref[0] = _last_openalex[0] = _last_openaire[0] = 0.0
         _last_pubmed[0] = 0.0
-        _last_arxiv_page[0], _arxiv_refused[0] = 0.0, ""
+        _stopped.clear()
+        _paused.clear()
+        _last_sites.clear()
         _arxiv_cache.clear()
         _core_cache.clear()
         _s2_cache.clear()
         _openaire_cache.clear()
         use_keys(None)
         offline = mock.patch.object(module, "_request", side_effect=StudyError("offline self-test: no network"))
-        with offline, patch, mock.patch.object(module, "time") as fake_time:
+        # arXiv's browser requests reach the same faked http_get as every other request
+        browser = mock.patch.object(module, "browser_get", side_effect=lambda url, label="arXiv", **_:
+                                    module.http_get(url, label))
+        same = mock.patch.object(module, "check_identity", side_effect=lambda record, data, source="", version=None: {
+            "verdict": "match", "version": version or "unknown", "why": []})
+        clock, waited = time, []   # the real module, whose name the fake one takes; a faked wait moves its clock on
+        with offline, browser, same, patch, mock.patch.object(module, "time") as fake_time:
+            fake_time.time.side_effect, fake_time.localtime.side_effect = lambda: clock.time() + sum(waited), clock.localtime
+            fake_time.sleep.side_effect = waited.append
             fake_time.monotonic.return_value = 100.0
             fake_time.strftime.return_value = "2026-11-26"
             return func()
@@ -2793,19 +3996,29 @@ def run_self_test(work: Path) -> int:
                 and raises(lambda: resolve_field(None, topic("Space Law")), "no folder")
                 and raises(lambda: resolve_field(None, {"primary_topic": None}), "no field"))
 
-    @check("layout_arxiv", "an arXiv preprint lands in <field>/<the name its main title gives>/ with its one record, "
-                           "no saved lookups, and, without an HTML version, its PDF as the study itself")
+    @check("layout_arxiv", "an arXiv preprint lands in <field>/<the name its main title gives>/ with its one record and "
+                           "no saved lookups; its full text is never requested but listed for the browser, and the "
+                           "PDF added from there is the study itself")
     def _():
         root = temporary / "arxiv"
-        result = run(network({"doi:10.48550/arxiv.2609.26532": work_arxiv}),
-                     lambda: save_study("https://arxiv.org/abs/2609.26532", root))
+        net = lambda: network({"doi:10.48550/arxiv.2609.26532": work_arxiv})
+        result = run(net(), lambda: save_study("https://arxiv.org/abs/2609.26532", root))
         folder = root / "studies" / "computer_science" / "artificial_intelligence" / "reflex-jev"
+        first, tried = sorted(p.name for p in folder.iterdir()), result["record"]["document_search"]["tried"]
+        saved = temporary / "arxiv-download"
+        saved.mkdir()
+        (saved / "2609.26532v2.pdf").write_bytes(fixture_pdf)
+        run(net(), lambda: save_study("2609.26532", root, add_files=(str(saved / "2609.26532v2.pdf"),),
+                                      downloaded_from="https://arxiv.org/pdf/2609.26532v2", version="preprint"))
         names = sorted(p.name for p in folder.iterdir())
         record = json.loads((folder / "2609.26532.study.json").read_text(encoding="utf-8"))
-        return (result["directory"] == folder and names == ["2609.26532.pdf", "2609.26532.study.json",
-                                                            "SUMMARY_2609.26532.md"]
+        return (result["directory"] == folder and first == ["2609.26532.study.json", "SUMMARY_2609.26532.md"]
+                and tried == [{"source": "arXiv", "url": "https://arxiv.org/pdf/2609.26532v2", "result": ARXIV_NOTE}]
+                and names == ["2609.26532.pdf"] + first
                 and (record["folder_name"], record["name_basis"]) == ("reflex-jev", "title")
                 and record["document"] == "2609.26532.pdf" and "document_search" not in record
+                and record["document_check"] == {"verdict": "match", "version": "preprint", "why": [],
+                                                 "checked": "2026-11-26"}
                 and record["arxiv_primary_category"] == "cs.AI" and record["ids"]["openalex"] == "W7214081128"
                 and (record["kind"], record["kind_basis"]) == ("study", "arXiv paper")
                 and all(b"\r" not in (folder / n).read_bytes() for n in names if not n.endswith(".pdf")))
@@ -2881,7 +4094,7 @@ def run_self_test(work: Path) -> int:
         net = lambda: network({"doi:10.3389/fpsyg.2017.01197": work_editorial, "W2741234567": work_editorial})
         first = run(net(), lambda: save_study("10.3389/fpsyg.2017.01197", root, kind="study"))
         summary = first["directory"] / "SUMMARY_10.3389_fpsyg.2017.01197.md"
-        summary.write_text(summary.read_text(encoding="utf-8") + "Body.\n", encoding="utf-8", newline="\n")
+        summary.write_bytes((summary.read_text(encoding="utf-8") + "Body.\n").encode("utf-8"))
         sticky = run(net(), lambda: save_study("10.3389/fpsyg.2017.01197", root))
         planned = run(net(), lambda: save_study("W2741234567", root, kind="opinion", plan=True))
         plan_kept = first["directory"].exists() and not (root / "opinions").exists()
@@ -2985,8 +4198,148 @@ def run_self_test(work: Path) -> int:
                      lambda: save_study("https://www.bas.ac.uk/news/moss/", root, field="biology/plants",
                                         page=str(saved / "page.html")))
         entry = [f for f in result["record"]["files"] if f["name"].endswith(".page.html")][0]
-        return (entry["source"].startswith("copied from ") and entry["source"].endswith("/saved/page.html")
+        return (entry["source"].startswith("downloaded from https://www.bas.ac.uk/news/moss/, copied from ")
+                and entry["source"].endswith("/saved/page.html")
                 and raises(lambda: save_study("10.1509/jmr.13.0350", root, page=str(saved / "page.html")), "only for a web"))
+
+    def site_pages(declared: str, *paths: str) -> dict:
+        """Pages of one site, by address, that all declare the same og:url."""
+        return {"https://design.example.test" + path: page(
+            '<title>{0}</title><meta property="og:url" content="{1}">'.format(path.strip("/").title(), declared))
+            for path in paths}
+
+    def save_page(root: Path, pages: dict, path: str, **options) -> dict:
+        return run(web_network(pages), lambda: save_study("https://design.example.test" + path, root,
+                                                          field="computer_science/design", kind="documentation", **options))
+
+    @check("declared_address", "a declared address is used only on the served page's host, and the site's front page only "
+                               "for itself; --page-address settles it")
+    def _():
+        color = "https://www.design.example.test/color/"
+        front = "https://design.example.test/"
+        used = ["https://design.example.test/color", "http://design.example.test/colour"]
+        refused = {"https://REPLACE_ME/": "another host", "https://internal.design.example.test/color": "another host",
+                   front: "front page", "https://design.example.test:99999/x": "not a web address"}
+        return (all(page_url(declared, color) == (declared, "") for declared in used)
+                and all(page_url(declared, color)[0] == color and why in page_url(declared, color)[1]
+                        for declared, why in refused.items())
+                and all(page_url(declared, color) == (color, "") for declared in ("", "mailto:press@example.test"))
+                and page_url(front, front + "?utm_source=x") == (front, "")
+                and page_url(front, front + "?p=123") == (front + "?p=123", "it is the site's front page")
+                and page_url(front, front + "?p=123", "declared") == (front, "")
+                and page_url(front + "?p=123", front + "?p=123&utm_source=x") == (front + "?p=123", "")
+                and page_url("https://REPLACE_ME/", color, "declared") == ("https://REPLACE_ME/", "")
+                and page_url("https://design.example.test/colour", color, "served")[0] == color
+                and source_address("downloaded from https://a.example/x, copied from D:/p.html") == "https://a.example/x"
+                and source_address("https://a.example/x") == "https://a.example/x"
+                and source_address("copied from D:/p.html") == "")
+
+    @check("shared_placeholder", "two pages of one site that declare the same placeholder og:url are two works, and "
+                                 "neither replaces the other")
+    def _():
+        root = temporary / "placeholder"
+        pages = site_pages("https://REPLACE_ME/", "/color", "/onboarding")
+        first = save_page(root, pages, "/color")
+        second = save_page(root, pages, "/onboarding", name="fluent-onboarding")
+        stored = first["directory"] / (first["id"] + ".page.html")
+        return (first["id"] == web_id("https://design.example.test/color") and not second["existing"]
+                and second["directory"].name == "fluent-onboarding" and second["moved_from"] is None
+                and stored.read_bytes() == pages["https://design.example.test/color"]
+                and "REPLACE_ME" in first["address_note"] and "another host" in first["address_note"])
+
+    @check("stored_page_kept", "a page from another address that shares a stored page's address stops, with --plan too; "
+                               "--page-address declared replaces the stored page and served saves both")
+    def _():
+        root = temporary / "shared-address"
+        pages = site_pages("https://design.example.test/start", "/color", "/icons", "/start")
+        first = save_page(root, pages, "/color")
+        stored = first["directory"] / (first["id"] + ".page.html")
+        stops = all(raises(lambda p=p, o=o: save_page(root, pages, p, name="other-page", **o), "nothing was saved")
+                    for p in ("/icons", "/start") for o in ({}, {"plan": True}))
+        untouched = (stored.read_bytes() == pages["https://design.example.test/color"]
+                     and sorted(d.name for d in first["directory"].parent.iterdir()) == ["color"])
+        again = save_page(root, pages, "/color")
+        icons = save_page(root, pages, "/icons", page_address="served")
+        replaced = save_page(root, pages, "/start", page_address="declared")
+        return (stops and untouched and again["existing"] and not icons["existing"]
+                and icons["id"] == web_id("https://design.example.test/icons")
+                and replaced["directory"] == first["directory"]
+                and stored.read_bytes() == pages["https://design.example.test/start"]
+                and raises(lambda: save_study("10.1509/jmr.13.0350", root, page_address="served"), "only for a web"))
+
+    @check("stored_file_page_kept", "a page given with --page records its address, so a page from another address stops "
+                                    "too; one stored from a file without an address goes by its record's address")
+    def _():
+        root, saved = temporary / "file-address", temporary / "file-pages"
+        saved.mkdir()
+        pages = site_pages("https://design.example.test/start", "/color", "/start")
+        (saved / "color.html").write_bytes(pages["https://design.example.test/color"])
+        first = save_page(root, {}, "/color", page=str(saved / "color.html"))
+        stops = raises(lambda: save_page(root, pages, "/start"), "holds the page from https://design.example.test/color")
+        record_path = record_files(first["directory"])[0]
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        for entry in record["files"]:
+            entry["source"] = "copied from D:/pages/color.html"  # as the script recorded such a page before
+        record_path.write_bytes((json_text(record)).encode("utf-8"))
+        return (stops and raises(lambda: save_page(root, pages, "/color"), "nothing was saved")
+                and save_page(root, pages, "/start")["existing"])
+
+    @check("wrong_address_moved", "a page stored under a declared address refused now is found again and keeps it, with a "
+                                  "note; --page-address served moves its ID, files and summary body to its own address")
+    def _():
+        root = temporary / "wrong-address"
+        pages = site_pages("https://internal.example.test/color", "/color", "/icons")
+        first = save_page(root, pages, "/color", page_address="declared")   # as every earlier version stored it
+        old = web_id("https://internal.example.test/color")
+        summary = first["directory"] / "SUMMARY_{0}.md".format(old)
+        summary.write_bytes((summary.read_text(encoding="utf-8") + "Read in full.\n").encode("utf-8"))
+        kept = save_page(root, pages, "/color")
+        other = save_page(root, pages, "/icons")
+        planned = save_page(root, pages, "/color", page_address="served", plan=True)
+        unmoved = summary.is_file()
+        new, real_write, real_replace = web_id("https://design.example.test/color"), _write, os.replace
+
+        def stopped(path, data):   # a stop just before the record, when the new names are written already
+            if path.name.endswith(".documentation.json"):
+                raise KeyboardInterrupt
+            real_write(path, data)
+
+        def unnamed(old_name, new_name):   # a stop between the new record and its name
+            if str(new_name).endswith(new + ".documentation.json"):
+                raise KeyboardInterrupt
+            real_replace(old_name, new_name)
+        between, real_unlink = [], Path.unlink
+
+        def left(path, missing_ok=False):   # a stop before the old names go
+            if old in path.name and not path.name.endswith(".json"):
+                raise KeyboardInterrupt
+            real_unlink(path, missing_ok=missing_ok)
+        for target, name, broken in ((module, "_write", stopped), (os, "replace", unnamed), (Path, "unlink", left)):
+            try:
+                with mock.patch.object(target, name, new=broken):
+                    save_page(root, pages, "/color", page_address="served")
+            except KeyboardInterrupt:
+                between.append((len(record_files(first["directory"])), summary.is_file()))
+        other_root = temporary / "wrong-address-edited"   # the same, but the owner wrote in the old summary after the stop
+        shutil.copytree(root, other_root)
+        edited = other_root / summary.relative_to(root)
+        edited.write_bytes(edited.read_bytes() + b"Written since.\n")
+        kept_edit = save_page(other_root, pages, "/color")["directory"]
+        kept_edit = (edited.is_file() and not (kept_edit / (old + ".page.html")).exists()
+                     and "replaced" not in json.loads(record_files(kept_edit)[0].read_text(encoding="utf-8")))
+        moved = save_page(root, pages, "/color", page_address="served")
+        record = json.loads(record_files(moved["directory"])[0].read_text(encoding="utf-8"))
+        return (between == [(1, True)] * 3 and kept_edit and "replaced" not in record
+                and first["id"] == kept["id"] == old and "keeps it" in kept["address_note"] and not other["existing"]
+                and planned["id"] == new and unmoved and moved["id"] == new and moved["directory"] == first["directory"]
+                and sorted(p.name for p in moved["directory"].iterdir()) == sorted(
+                    [new + ".documentation.json", new + ".page.html", "SUMMARY_{0}.md".format(new)])
+                and (moved["directory"] / "SUMMARY_{0}.md".format(new)).read_text(encoding="utf-8").endswith(
+                    "---\nRead in full.\n")
+                and record["id"] == new and record["document"] == new + ".page.html"
+                and record["url"] == record["ids"]["url"] == "https://design.example.test/color"
+                and [f["name"] for f in record["files"]] == [new + ".page.html"]
+                and save_page(root, pages, "/color")["address_note"].startswith("the page declares"))
 
     @check("not_work_refused", "bot checks and empty pages, without readable text, are refused, fetched, given or "
                                "added; noscript text counts")
@@ -3206,7 +4559,7 @@ def run_self_test(work: Path) -> int:
     def _():
         root, local = temporary / "add-renamed", temporary / "local-renamed"
         local.mkdir()
-        (local / "paper.pdf").write_bytes(b"%PDF-1.4 held")
+        (local / "paper.pdf").write_bytes(b"%PDF-1.4 held\n%%EOF")
         net = lambda: network({"doi:10.1509/jmr.13.0350": work_doi})
         run(net(), lambda: save_study("10.1509/jmr.13.0350", root, add_files=(str(local / "paper.pdf"),),
                                       want_document=False))
@@ -3277,16 +4630,238 @@ def run_self_test(work: Path) -> int:
                                                "pdf_url": "https://publisher.example/article/valuable-virality.pdf"},
                    locations=[{"is_oa": False, "landing_page_url": "https://paywall.example/valuable-virality"}])
 
-    @check("study_html_first", "the study itself is saved as HTML when arXiv serves its full text as a page")
+    @check("study_html_first", "the study itself is saved as HTML when an open location serves its full text as a page, "
+                               "and its PDF is not asked for")
     def _():
         root = temporary / "study-html"
-        result = run(network({"doi:10.48550/arxiv.2609.26532": work_arxiv},
-                             arxiv_html=full_text("REFLEX with Jev: Selective Control")),
-                     lambda: save_study("2609.26532", root))
+        result = run(together(network({"doi:10.1509/jmr.13.0350": located}),
+                              web_network({landing: full_text("Valuable Virality")})),
+                     lambda: save_study("10.1509/jmr.13.0350", root))
         record = result["record"]
-        return (record["document"] == "2609.26532.html" and "2609.26532.pdf" not in result["files"]
-                and [f["source"] for f in record["files"] if f["name"] == "2609.26532.html"]
-                == ["https://arxiv.org/html/2609.26532v2"])
+        return (record["document"] == "10.1509_jmr.13.0350.html" and "10.1509_jmr.13.0350.pdf" not in result["files"]
+                and [f["source"] for f in record["files"] if f["name"] == record["document"]] == [landing])
+
+    text_pdf = study_identity.sample_pdf
+    filler = ["This article studies how readers share what they see and why some of it spreads."] * 6
+    virality = dict(work_doi, publication_date="2017-04-01", authorships=[
+        {"author": {"display_name": "Ezgi Akpinar"}}, {"author": {"display_name": "Jonah Berger"}}])
+    own_pdf = text_pdf("Valuable Virality", "Ezgi Akpinar and Jonah Berger", "Journal of Marketing Research, Vol. 54, 2017",
+                       *filler)
+    other_pdf = text_pdf("Moss Revived From Antarctic Ice", "Peter Convey", "Current Biology 2014", *filler)
+    retitled_pdf = text_pdf("What Makes Advertising Spread", "Ezgi Akpinar and Jonah Berger", "Working paper, 2016", *filler)
+
+    def pdf_reader() -> bool:
+        try:
+            import pypdf  # noqa: F401
+        except ImportError:
+            return False
+        return True
+
+    @check("copy_identity", "an added file that would become the study is compared with the record: the study is saved "
+                            "with its version, another work is refused even when confirmed and nothing is written, and "
+                            "a doubtful one is saved only with who confirmed it and why")
+    def _():
+        if not pdf_reader():
+            return None
+        root, local = temporary / "identity", temporary / "identity-files"
+        local.mkdir()
+        for name, data in (("own.pdf", own_pdf), ("other.pdf", other_pdf), ("retitled.pdf", retitled_pdf)):
+            (local / name).write_bytes(data)
+
+        def save(name: str, store: Path, **options):
+            patches = together(network({"doi:10.1509/jmr.13.0350": virality}), no_core(), web_network({}),
+                               mock.patch.object(module, "check_identity", new=real_identity))
+            return run(patches, lambda: save_study("10.1509/jmr.13.0350", store, add_files=(str(local / name),), **options))
+        wrong = raises(lambda: save("other.pdf", root), "is another work, not 'Valuable Virality'")
+        forced = raises(lambda: save("other.pdf", root, confirmed="the owner: it is the one"), "is another work")
+        doubtful = raises(lambda: save("retitled.pdf", root), "may not be 'Valuable Virality'.*--confirmed")
+        untouched = not root.exists()
+        own = save("own.pdf", root)["record"]
+        confirmed = save("retitled.pdf", temporary / "identity-confirmed", confirmed="the owner: the 2016 working paper",
+                         version="preprint")["record"]
+        # What is said of a file that is kept beside the study goes to that file, and the study keeps what was said of it.
+        second = save("retitled.pdf", root, confirmed="the owner: the 2016 working paper", version="preprint")["record"]
+        beside = {f["name"]: (f.get("version"), f.get("confirmed")) for f in second["files"] if f["name"].endswith(".pdf")}
+        return (wrong and forced and doubtful and untouched and own["document"] == "10.1509_jmr.13.0350.pdf"
+                and beside == {"10.1509_jmr.13.0350.pdf": (None, None), "retitled.pdf": ("preprint", "the owner: the 2016 working paper")}
+                and second["document_check"] == own["document_check"] and second["document"] == own["document"]
+                and (own["document_check"]["verdict"], own["document_check"]["version"]) == ("match", "published")
+                and own["document_check"]["authors"] == "2 of 2" and "confirmed" not in own["document_check"]
+                and confirmed["document_check"]["confirmed"] == "the owner: the 2016 working paper"
+                and confirmed["document_check"]["version"] == "preprint"
+                and raises(lambda: save_study("10.1509/jmr.13.0350", root, confirmed="the owner"), "give both")
+                and raises(lambda: save("own.pdf", root, version="final"), "--copy-version is published"))
+
+    @check("found_copy_identity", "a copy the script finds is saved only when it is the study: another work or a "
+                                  "doubtful one is listed with why, and the search goes on to the next address")
+    def _():
+        if not pdf_reader():
+            return None
+        root = temporary / "identity-found"
+        addresses = ["https://one.example/a.pdf", "https://two.example/b.pdf", "https://three.example/c.pdf"]
+        patches = together(network({"doi:10.1509/jmr.13.0350": virality},
+                                   served=dict(zip(addresses, (other_pdf, retitled_pdf, own_pdf)))), no_core(),
+                           mock.patch.object(module, "check_identity", new=real_identity))
+        result = run(patches, lambda: save_study("10.1509/jmr.13.0350", root,
+                                                 links=tuple(("link", address) for address in addresses)))
+        why = {entry["url"]: entry["result"] for entry in result["tried"]}
+        source = [f["source"] for f in result["record"]["files"] if f["name"] == result["record"]["document"]]
+        return (source == [addresses[2]] and why[addresses[0]].startswith("another work: ")
+                and why[addresses[1]].startswith("perhaps not the study, so a person decides: "))
+
+    @check("held_file_identity", "a file already in the folder that never was the study's document is not taken as the "
+                                 "study when it is another work; one named as the document before stays")
+    def _():
+        if not pdf_reader():
+            return None
+        root, local = temporary / "identity-held", temporary / "identity-held-files"
+        local.mkdir()
+        (local / "notes.pdf").write_bytes(other_pdf)
+        real = lambda: together(network({"doi:10.1509/jmr.13.0350": virality}), no_core(), web_network({}),
+                                mock.patch.object(module, "check_identity", new=real_identity))
+        run(real(), lambda: save_study("10.1509/jmr.13.0350", root, add_files=(str(local / "notes.pdf"),),
+                                       want_document=False))
+        later = run(real(), lambda: save_study("10.1509/jmr.13.0350", root))["record"]
+        kept_root = temporary / "identity-kept"
+        run(together(network({"doi:10.1509/jmr.13.0350": virality}), no_core()),
+            lambda: save_study("10.1509/jmr.13.0350", kept_root, add_files=(str(local / "notes.pdf"),)))
+        kept = run(real(), lambda: save_study("10.1509/jmr.13.0350", kept_root))["record"]
+        # Of a page and a PDF, both kept beside the work, the page is tried first; when it is another work, the PDF is next.
+        (local / "page.html").write_bytes(b"<html><head><title>Another Work Entirely</title></head><body><p>"
+                                          + b"The page of another work, long enough to be a full text. " * 200 + b"</p></body></html>")
+        (local / "own.pdf").write_bytes(own_pdf)
+        both_root = temporary / "identity-both"
+        run(real(), lambda: save_study("10.1509/jmr.13.0350", both_root, want_document=False, add_files=(
+            str(local / "page.html"), str(local / "own.pdf"))))
+        both = run(real(), lambda: save_study("10.1509/jmr.13.0350", both_root))["record"]
+        return (both["document"] == "10.1509_jmr.13.0350.pdf" and both["document_check"]["verdict"] == "match"
+                and {f["name"] for f in both["files"]} >= {"page.html", "10.1509_jmr.13.0350.pdf"}
+                and later["document"] == "" and [f["name"] for f in later["files"]] == ["notes.pdf"]
+                and later["document_search"]["tried"][0]["result"].startswith("notes.pdf is not taken as the study")
+                and kept["document"] == "10.1509_jmr.13.0350.pdf")
+
+    @check("found_copy_name", "a copy found online takes a name that no file in the folder has, and writes over none of them")
+    def _():
+        if not pdf_reader():
+            return None
+        root, local, address = temporary / "copy-name", temporary / "copy-name-files", "https://one.example/a.pdf"
+        local.mkdir()
+        names = ("10.1509_jmr.13.0350.pdf", "10.1509_jmr.13.0350.STUDY-COPY.pdf")
+        others = [other_pdf, other_pdf + b"% another copy\n%%EOF"]
+        for name, data in zip(names, others):
+            (local / name).write_bytes(data)
+        real = lambda **more: together(network({"doi:10.1509/jmr.13.0350": virality}, **more), no_core(), web_network({}),
+                                       mock.patch.object(module, "check_identity", new=real_identity))
+        folder = run(real(), lambda: save_study("10.1509/jmr.13.0350", root, want_document=False, add_files=tuple(
+            str(local / name) for name in names)))["directory"]
+        find = lambda: run(real(served={address: own_pdf}), lambda: save_study("10.1509/jmr.13.0350", root, links=(("link", address),)))
+        (folder / "10.1509_jmr.13.0350.study-copy-2.pdf").write_bytes(own_pdf)   # left by a save that was stopped
+        record = find()["record"]
+        # A file given in the same save is not in the folder yet, and its name counts too, whatever its case.
+        (local / "10.1509_JMR.13.0350.PDF").write_bytes(b"notes that are no PDF")
+        beside = run(real(served={address: own_pdf}), lambda: save_study(
+            "10.1509/jmr.13.0350", temporary / "copy-name-beside", links=(("link", address),),
+            add_files=(str(local / "10.1509_JMR.13.0350.PDF"),)))
+        return (record["document"] == "10.1509_jmr.13.0350.study-copy-2.pdf" and complete(folder)
+                and beside["record"]["document"] == "10.1509_jmr.13.0350.study-copy.pdf" and complete(beside["directory"])
+                and [(folder / name).read_bytes() for name in names] == others and len(list(folder.glob("*.pdf"))) == 3)
+
+    @check("given_opinion", "the file that is given for a scholarly opinion or documentation becomes its document, checked as a "
+                            "study's is; without one no copy is looked for")
+    def _():
+        if not pdf_reader():
+            return None
+        local, outcomes = temporary / "given-opinion-files", []
+        local.mkdir()
+        for name, data in (("own.pdf", own_pdf), ("other.pdf", other_pdf), ("notes.txt", b"notes")):
+            (local / name).write_bytes(data)
+        for kind in ("opinion", "documentation"):
+            root = temporary / "given-{0}".format(kind)
+
+            def save(*names, **options):
+                patches = together(network({"doi:10.1509/jmr.13.0350": virality}), web_network({}),
+                                   mock.patch.object(module, "find_document", side_effect=AssertionError("a copy was looked for")),
+                                   mock.patch.object(module, "check_identity", new=real_identity))
+                return run(patches, lambda: save_study("10.1509/jmr.13.0350", root, kind=kind, add_files=tuple(
+                    str(local / name) for name in names), **options))
+            bare = save()["record"]
+            beside = save("notes.txt")["record"]
+            wrong_one = raises(lambda: save("other.pdf"), "is another work")
+            result = save("own.pdf")
+            outcomes.append("document" not in bare and "document" not in beside and "document_search" not in beside and wrong_one
+                            and result["record"]["document"] == "10.1509_jmr.13.0350.pdf" and result["kind"] == kind
+                            and result["record"]["document_check"]["verdict"] == "match" and complete(result["directory"]))
+        return outcomes == [True, True]
+
+    @check("unfinished_download", "a browser's unfinished download and a PDF cut off before its end are refused, added "
+                                  "or found")
+    def _():
+        root, local = temporary / "unfinished", temporary / "unfinished-files"
+        local.mkdir()
+        (local / "paper.pdf.crdownload").write_bytes(fixture_pdf)
+        (local / "cut.pdf").write_bytes(b"%PDF-1.7 " + b"x" * 5000)
+        net = lambda: together(network({"doi:10.1509/jmr.13.0350": work_doi},
+                                       served={"https://one.example/a.pdf": b"%PDF-1.7 cut"}), no_core())
+        found = run(net(), lambda: save_study("10.1509/jmr.13.0350", root, links=(("link", "https://one.example/a.pdf"),)))
+        return (raises(lambda: run(net(), lambda: save_study("10.1509/jmr.13.0350", root, add_files=(
+                    ("paper.pdf", str(local / "paper.pdf.crdownload")),))), "has not finished")
+                and raises(lambda: run(net(), lambda: save_study("10.1509/jmr.13.0350", root, add_files=(
+                    str(local / "cut.pdf"),))), "was cut off")
+                and found["record"]["document"] == "" and "cut off" in found["tried"][-1]["result"])
+
+    @check("service_stops", "after a service refuses with HTTP 403, 429 or 503 no later request goes to it, at another "
+                            "host or address of the same service or through a redirect either, and nothing is retried; "
+                            "another service and an ordinary error are not affected")
+    def _():
+        sent, told = [], []
+
+        def fake_open(request, timeout=0):
+            sent.append(request.full_url)
+            code = 429 if "semanticscholar" in request.full_url else 403 if "one.ac.uk" in request.full_url else 500
+            raise urllib.error.HTTPError(request.full_url, code, "Refused", {}, None)
+
+        def asked(url: str) -> str:
+            try:
+                _request(url, "the site")
+            except StudyError as err:
+                return str(err)
+            return ""
+        _stopped.clear()
+        _last_s2[0] = 0.0
+        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open), \
+                mock.patch.object(module, "platform_key", return_value=""):
+            _on_refusal[0] = lambda service, code: told.append((service, code))
+            try:
+                first = raises(lambda: s2_get("https://api.semanticscholar.org/graph/v1/paper/DOI:x",
+                                              sleep=lambda seconds: None), "HTTP 429")
+                again = asked("https://pdfs.semanticscholar.org/x.pdf")
+                asked("https://www.one.ac.uk/a")
+                other_host, other_site = asked("https://eprints.one.ac.uk/b"), asked("https://two.ac.uk/b")
+                asked("https://two.ac.uk/c")
+            finally:
+                _on_refusal[0] = None
+            handler, blocked = UnrequestedRedirects(), None
+            request = urllib.request.Request("https://doi.org/10.1/x")
+            blocked = raises(lambda: handler.redirect_request(request, None, 302, "Found", {}, "https://one.ac.uk/c"),
+                             "refused an earlier request")
+            # arXiv's help is a page like any other, but a work there is downloaded in a browser, whatever its address looks like.
+            for target in ("https://info.arxiv.org/help/api/user-manual", "https://arxiv.org/help", "https://www.arxiv.org/help/x"):
+                blocked = blocked and handler.redirect_request(request, None, 301, "Moved", {}, target).full_url == target
+            for target in ("https://arxiv.org/pdf/2407.01407", "https://export.arxiv.org/e-print/2407.01407", "https://arxiv.org/helpful/2407.01407",
+                           "https://arxiv.org/abs/2407.01407?u=info.arxiv.org/help", "https://doi.org/10.48550/arXiv.2407.01407"):
+                blocked = blocked and raises(lambda: handler.redirect_request(request, None, 301, "Moved", {}, target), "which is not requested")
+            _stopped["arxiv.org"] = "arXiv refused an earlier request"
+            blocked = blocked and raises(lambda: handler.redirect_request(request, None, 301, "Moved", {}, "https://info.arxiv.org/help"), "refused")
+        _stopped.clear()
+        names = {"https://scholar.google.com/x": "google", "https://www.google.co.uk/x": "google",
+                 "https://doi.org/10.48550/arXiv.1": "arxiv.org", "https://export.arxiv.org/api": "arxiv.org",
+                 "https://pmc.ncbi.nlm.nih.gov/x": "nih.gov", "https://zenodo.org/x": "zenodo.org",
+                 "http://127.0.0.1:8000/x": "127.0.0.1"}
+        return (first and sent == ["https://api.semanticscholar.org/graph/v1/paper/DOI:x", "https://www.one.ac.uk/a",
+                                   "https://two.ac.uk/b", "https://two.ac.uk/c"]
+                and "refused an earlier request" in again and "refused an earlier request" in other_host
+                and "HTTP 500" in other_site and blocked and told == [("semanticscholar.org", 429), ("one.ac.uk", 403)]
+                and all(service_of(url) == name for url, name in names.items()))
 
     @check("study_pdf_fallback", "every open OpenAlex location's page is tried before the PDFs and a closed one never; "
                                  "a bot check is refused and a location's PDF is saved instead, without asking CORE; "
@@ -3310,7 +4885,7 @@ def run_self_test(work: Path) -> int:
         return (record["document"] == "10.1509_jmr.13.0350.pdf"
                 and visited == [landing]
                 and fulltext_reason(full_text("Valuable Virality")) == ""
-                and fulltext_reason(page("<title>Another Paper Entirely</title>")) == ""
+                and fulltext_reason(full_text("Another Paper Entirely")) == ""
                 and fulltext_reason(jats.replace(b"<html>", b"").replace(b"</html>", b"")) == "not an HTML page (JATS XML)")
 
     @check("landing_pdf_followed", "a refused repository landing page's citation_pdf_url, relative or absolute, is "
@@ -3334,6 +4909,1024 @@ def run_self_test(work: Path) -> int:
         return (record["document"] == "10.1509_jmr.13.0350.pdf"
                 and [f["source"] for f in record["files"] if f["name"] == record["document"]] == [pdf_address]
                 and not bare and landing_pdfs(landing_page, "utf-8", handle) == [pdf_address])
+
+    @check("landing_page_refused", "a page too short to be a study's full text, such as a landing page with a "
+                                   "description, is refused and the PDF it names is saved; a folder's short HTML file "
+                                   "gives way to its PDF, a full text does not")
+    def _():
+        root = temporary / "study-short-landing"
+        record_page = "https://records.example/records/24837581"
+        pdf_address = "https://records.example/records/24837581/files/paper.pdf"
+        landing = page('<title>Valuable Virality</title><meta name="citation_pdf_url" content="' + pdf_address + '">')
+        work = dict(work_doi, best_oa_location={"is_oa": True, "landing_page_url": record_page})
+        result = run(together(network({"doi:10.1509/jmr.13.0350": work}, served={pdf_address: fixture_pdf}),
+                              web_network({record_page: landing}),
+                              mock.patch.object(module, "core_get", side_effect=AssertionError("CORE reached"))),
+                     lambda: save_study("10.1509/jmr.13.0350", root))
+        record = result["record"]
+        return (record["document"] == "10.1509_jmr.13.0350.pdf"
+                and [f["source"] for f in record["files"] if f["name"] == record["document"]] == [pdf_address]
+                and not any(f["name"].endswith(".html") for f in record["files"])
+                and fulltext_reason(landing).startswith("a page of ")
+                and held_document({"a.html": lambda: landing, "a.pdf": lambda: fixture_pdf}) == "a.pdf"
+                and held_document({"a.html": lambda: full_text("Valuable Virality"),
+                                   "a.pdf": lambda: fixture_pdf}) == "a.html")
+
+    @check("arxiv_through_browser", "every arXiv API request goes through the headless browser and never through the "
+                                    "Python client")
+    def _():
+        fresh_arxiv()
+        sent = []
+        with mock.patch.object(module, "browser_get", side_effect=lambda url, label="arXiv", **_: sent.append(url)
+                               or b"x"), \
+                mock.patch.object(module, "http_get", side_effect=AssertionError("the Python client reached arXiv")):
+            answers = [arxiv_get(url, sleep=lambda seconds: None, clock=lambda: 500.0)
+                       for url in ("https://export.arxiv.org/api/query?id_list=x", "https://export.arxiv.org/api/query?id_list=y")]
+        fresh_arxiv()
+        return answers == [b"x", b"x"] and len(sent) == 2
+
+    @check("browser_main_frame_only", "the headless browser starts Edge, or Chrome where Edge is missing, lets only "
+                                      "its main-frame navigation through, answers 404 with None and 429 with a "
+                                      "refusal, closes, and names Playwright when it is missing")
+    def _():
+        events = []
+
+        class Response:
+            def __init__(self, status: int, body: bytes = b"", headers: Optional[dict] = None):
+                self.status, self._body, self.headers = status, body, headers or {}
+
+            def body(self) -> bytes:
+                return self._body
+        answers = {"https://export.arxiv.org/api/query?id_list=2609.26532": Response(200, b"<feed/>"),
+                   "https://export.arxiv.org/api/none": Response(404),
+                   "https://export.arxiv.org/api/query?id_list=x": Response(429, headers={"retry-after": "5"})}
+
+        class Request:
+            def __init__(self, navigation: bool, frame):
+                self._navigation, self.frame = navigation, frame
+
+            def is_navigation_request(self) -> bool:
+                return self._navigation
+
+        class Route:
+            def __init__(self, request):
+                self.request = request
+
+            def continue_(self):
+                events.append("continue")
+
+            def abort(self):
+                events.append("abort")
+
+        class Page:
+            main_frame = object()
+
+            def __init__(self, context):
+                self.context, self.handler = context, None
+
+            def route(self, pattern: str, handler):
+                self.handler = handler
+
+            def goto(self, url: str, **_):
+                events.append("goto " + url)
+                return answers[url]
+
+        class Context:
+            def new_page(self):
+                return Page(self)
+
+        class Browser:
+            def new_context(self, **_):
+                return Context()
+
+            def close(self):
+                events.append("browser closed")
+
+        class Chromium:
+            def launch(self, channel: str, headless: bool):
+                events.append("launch {0} {1}".format(channel, headless))
+                if channel == "msedge":
+                    raise RuntimeError("Chromium distribution 'msedge' is not found")
+                return Browser()
+
+        class Driver:
+            chromium = Chromium()
+
+            def start(self):
+                return self
+
+            def stop(self):
+                events.append("driver stopped")
+        sync_api = types.ModuleType("playwright.sync_api")
+        sync_api.sync_playwright = Driver
+        package = types.ModuleType("playwright")
+        package.sync_api = sync_api
+        close_browser()
+        real = mock.patch.object(module, "_browser_page", new=real_browser_page)
+        with mock.patch.dict(sys.modules, {"playwright": package, "playwright.sync_api": sync_api}), real, \
+                mock.patch.object(atexit, "register"):
+            got = browser_get("https://export.arxiv.org/api/query?id_list=2609.26532")
+            page_ = _browser["page"]
+            page_.handler(Route(Request(True, page_.main_frame)))
+            page_.handler(Route(Request(False, page_.main_frame)))
+            page_.handler(Route(Request(True, object())))
+            missing = browser_get("https://export.arxiv.org/api/none")
+            try:
+                browser_get("https://export.arxiv.org/api/query?id_list=x")
+                refused = None
+            except Refused as err:
+                refused = (err.code, err.retry_after)
+            other = []   # a call from another thread says why it cannot be answered
+            thread = threading.Thread(target=lambda: other.append(raises(
+                lambda: browser_get("https://export.arxiv.org/api/none"), "must all come from one thread")))
+            thread.start()
+            thread.join()
+            close_browser()
+        closed = events[-2:] == ["browser closed", "driver stopped"] and not _browser
+        with mock.patch.dict(sys.modules, {"playwright": None, "playwright.sync_api": None}), \
+                mock.patch.object(module, "_browser_page", new=real_browser_page):
+            no_playwright = raises(lambda: browser_get("https://export.arxiv.org/api/query?id_list=2609.26532"),
+                                   "Playwright for Python is not installed")
+        return (got == b"<feed/>" and missing is None and refused == (429, 5.0)
+                and events[:2] == ["launch msedge True", "launch chrome True"]
+                and events.count("continue") == 1 and events.count("abort") == 2 and closed and no_playwright and other == [True])
+
+    @contextlib.contextmanager
+    def served_by(answer: Callable):
+        """A clock that only a wait or a slow answer moves, and a network whose answers come from answer(request): bytes, or the code
+        and headers of an HTTP error. Yields the list of (seconds since the start, address) of the requests sent."""
+        moved, sent, begun = [0.0], [], time.time()
+
+        def fake_open(request, timeout=60):
+            sent.append((moved[0], request.full_url))
+            said = answer(request, moved)
+            if isinstance(said, tuple):
+                headers = email.message.Message()
+                for name, value in said[1].items():
+                    headers[name] = value
+                raise urllib.error.HTTPError(getattr(request, "at", request.full_url), said[0], "no", headers, None)
+            response = mock.MagicMock()
+            response.__enter__.return_value = response
+            response.read.return_value, response.geturl.return_value = said, getattr(request, "at", request.full_url)
+            return response
+        clear()
+        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open), \
+                mock.patch.object(time, "sleep", side_effect=lambda seconds: moved.__setitem__(0, moved[0] + seconds)), \
+                mock.patch.object(time, "time", side_effect=lambda: begun + moved[0]), \
+                mock.patch.object(time, "monotonic", side_effect=lambda: 1000 + moved[0]), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            try:
+                yield sent
+            finally:
+                use_store(None)
+                clear()
+
+    def clear() -> None:
+        for kept in (_stopped, _paused, _last_sites):
+            kept.clear()
+        for last in (_last_core, _last_s2, _last_crossref, _last_openalex, _last_openaire, _last_pubmed, _last_arxiv):
+            last[0] = 0.0
+
+    @check("site_spacing", "two downloads from one site are a random 25 to 50 seconds apart, counted from the answer, or the "
+                           "owner's interval, while other sites wait for nothing; a redirect takes the turn of the site it leads "
+                           "to, and doi.org, which only sends requests on, has no such pause")
+    def _():
+        def answer(request, moved):
+            moved[0] += 10   # a slow answer
+            if request.full_url.startswith("https://doi.org/"):
+                target, follow = request.full_url.replace("https://doi.org/", "https://"), UnrequestedRedirects().redirect_request
+                before = moved[0]
+                again = follow(request, None, 302, "Found", {}, target)
+                hops.append(moved[0] - before)
+                before = moved[0]   # over another site and back, within one page: no second turn
+                again = follow(again, None, 302, "Found", {}, "https://login{0}.test/x".format(len(sent)))
+                follow(follow(again, None, 302, "Found", {}, target), None, 302, "Found", {}, target + "/full")
+                backs.append(moved[0] - before)
+                moved[0] += 10   # the site that the redirect leads to is slow too
+                request.at = target
+            return b"page"
+        kept, backs = [], []
+        for store in (temporary / "sites", None):
+            hops = []
+            if store:
+                store.mkdir()
+                with services(store) as entries:
+                    service_entry(entries, "owner.test")["interval"] = [2, 3]
+            pause = 25 if store else 50
+            with served_by(answer) as sent, mock.patch.object(random, "uniform", side_effect=min if store else max):
+                use_store(store)
+                for address in ("https://a.test/1", "https://b.test/1", "https://www.a.test/2", "https://owner.test/1", "https://owner.test/2",
+                                "https://doi.org/c.test/1", "https://doi.org/b.test/2", "https://doi.org/c.test/3", "https://doi.org/c.test/4"):
+                    (http_get(address, "the site", site=True) if address.endswith("2") else fetch_page(address))
+                at = {address: moment for moment, address in sent}
+                gap = lambda first, second: at[second] - at[first] - 10   # since the first one's answer
+                kept.append(at["https://b.test/1"] == at["https://a.test/1"] + 10
+                            and round(gap("https://a.test/1", "https://www.a.test/2"), 3) == pause
+                            and round(gap("https://owner.test/1", "https://owner.test/2"), 3) == (2 if store else 50)
+                            and hops[0] == hops[1] == 0 and round(hops[3] + 10, 3) == pause   # doi.org's slow answer in between
+                            and gap("https://doi.org/c.test/1", "https://doi.org/b.test/2") == 10 and backs[-4:] == [0] * 4)
+                before = sent[-1][0]
+                request = urllib.request.Request("https://doi.org/10.5555/x")   # a DOI's record: its agency's own interval
+                last_of("crossref.org")[0] = time.monotonic() if store is None else 0.0
+                if store:
+                    turn_ended(store, "crossref.org", CROSSREF_INTERVAL)
+                begun = time.monotonic()
+                UnrequestedRedirects().redirect_request(request, None, 302, "Found", {}, "https://api.crossref.org/x")
+                kept.append(0.2 < time.monotonic() - begun <= CROSSREF_INTERVAL + 0.1)
+        return SITE_PAUSE == (25.0, 50.0) and kept == [True] * 4
+
+    @check("rate_limit", "a limit that names its wait holds back that service alone, on the whole store, and the request is sent again "
+                         "after it; one that names none, or that comes again right after the wait, and every other refusal, "
+                         "stops the service until the owner allows it")
+    def _():
+        plan = {}
+
+        def answer(request, moved):
+            moved[0] += plan.get("takes", 0)
+            said = plan.get(request.full_url)
+            return said.pop(0) if said else b"page"
+
+        def ask(address):
+            try:
+                return http_get(address, "the site", site=True)
+            except StudyError as err:
+                return str(err), err.temporary
+        seen = {}
+        for name in ("limits", None):
+            store = temporary / name if name else None
+            if store:
+                store.mkdir()
+            with served_by(answer) as sent:
+                use_store(store)
+                plan.update({"https://a.test/1": [(429, {"Retry-After": "120"})], "https://c.test/1": [(503, {"Retry-After": "60"})] * 2,
+                             "https://d.test/1": [(429, {})], "https://e.test/1": [(403, {"Retry-After": "60"})],
+                             "https://f.test/1": [(503, {})], "https://g.test/1": [(429, {"Retry-After": "7200"})]})
+                got = ask("https://a.test/1")
+                waited = [moment for moment, address in sent if address == "https://a.test/1"]
+                over = store is None or read_services(store)["a.test"]["limited"] is None
+                seen[name] = [got == b"page" and 119 < waited[1] - waited[0] < 121 and "a.test" not in _paused and over]
+                # The second limit right after the wait, one without a wait and other refusals stop the service, and it is asked no more.
+                for site, times in (("c", 2), ("d", 1), ("e", 1), ("f", 1)):
+                    ask("https://{0}.test/1".format(site))
+                    count = len(sent)
+                    again = ask("https://{0}.test/2".format(site))
+                    seen[name].append(site + ".test" in _stopped and len(sent) == count and "refused" in again[0]
+                                      and sum(site + ".test" in address for _, address in sent) == times)
+                began, count = sent[-1][0], len(sent)
+                far = [ask("https://g.test/1"), ask("https://g.test/2")]   # longer than a command waits: said at once
+                seen[name].append(all(said[1] and "run this again after that" in said[0] for said in far) and len(sent) == count + 1
+                                  and "g.test" not in _stopped and ask("https://h.test/1") == b"page" and sent[-1][0] - began < 1)
+                if store is None:
+                    continue
+                # Another command on the store waits out what this one was told, and an answer to a request sent before says nothing new.
+                plan["https://i.test/1"] = [(429, {"X-RateLimit-Retry-After": time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime(time.time() + 90))})]
+                begun = time.monotonic()
+                paused = raises(lambda: _request("https://i.test/1", "the API"), "limiting") and "i.test" not in _stopped
+                late = rate_limited("https://i.test/1", 429, 30.0, begun) and not refusal_of(store, "i.test")
+                limit_over("https://i.test/1", begun)
+                late = late and read_services(store)["i.test"]["limited"]["until"] > time.time() + 85 and "i.test" in _paused
+                _paused.clear()   # as in a new process
+                before = time.monotonic()
+                shared = ask("https://i.test/2") == b"page" and 85 <= time.monotonic() - before <= 91
+                shared = shared and read_services(store)["i.test"]["limited"] is None
+                with services(store) as entries:   # a clock that was set back never makes the wait longer than the one named
+                    service_entry(entries, "j.test")["limited"] = {"when": "", "code": 429, "until": time.time() + 9e6, "seconds": 30.0}
+                before = time.monotonic()
+                back = ask("https://j.test/1") == b"page" and time.monotonic() - before <= 31
+                # A platform's own request and arXiv's wait in the same way.
+                moment, tries = time.monotonic(), [Refused("limited", 503, 40.0), None]
+                plan["https://api.openalex.org/works/W1"] = [(429, {"Retry-After": "15"})]
+                with mock.patch.object(module, "platform_key", return_value=""):
+                    api = openalex_get("W1") == b"page" and 14.5 < time.monotonic() - moment < 16
+
+                def browser(url, label):
+                    said = tries.pop(0)
+                    if said:
+                        raise said
+                    return b"atom"
+                moment = time.monotonic()
+                with mock.patch.object(module, "browser_get", side_effect=browser):
+                    api = api and arxiv_get("https://export.arxiv.org/api/query?id_list=x") == b"atom" and 39.5 < time.monotonic() - moment < 41
+                    over = "arxiv.org" not in _paused and not _stopped.get("arxiv.org")
+                    tries += [Refused("limited", 429, 40.0), Refused("limited", 429, 40.0)]
+                    over = over and raises(lambda: arxiv_get("https://export.arxiv.org/api/query?id_list=y"), "limited") and not tries
+                seen[name] += [paused, late, shared, back, api, over and "arxiv.org" in _stopped]
+        return all(seen["limits"]) and all(seen[None]) and [len(seen[name]) for name in ("limits", None)] == [12, 6]
+
+    @check("limit_put_off", "a search for a copy leaves a source that limits its requests for the end: another source's copy is taken at "
+                            "once, and the wait is waited out only when no other source has one")
+    def _():
+        limits, free = {}, []
+
+        def answer(request, moved):
+            host = urllib.parse.urlsplit(request.full_url).hostname
+            if limits.get(host):
+                return 429, {"Retry-After": str(limits.pop(host))}
+            if host == "api.openaire.eu":
+                return json.dumps({"results": [{"pids": [{"scheme": "doi", "value": "10.5555/x"}], "instances": [{"urls": free}]}]}).encode("utf-8")
+            return b"{}" if host.startswith("api.") else fixture_pdf
+        look = lambda one: find_document({"doi": "10.5555/x"}, {}, {"locations": [{"is_oa": True, "pdf_url": one}]} if one else {})
+        outcomes = []
+        with mock.patch.object(module, "platform_key", return_value=""):
+            one = "https://one.test/a.pdf"
+            for waits, others in (({"one.test": 600}, ["https://two.test/a.pdf"]), ({"one.test": 600}, []),
+                                  ({"api.openaire.eu": 900, "one.test": 600}, ["https://two.test/a.pdf"]), ({"one.test": 7200}, []),
+                                  ({"api.openaire.eu": 900}, ["https://two.test/a.pdf"])):
+                store = temporary / "put-off-{0}".format(len(outcomes))
+                store.mkdir()
+                limits.update(waits)
+                free[:] = others
+                for cache in (_core_cache, _s2_cache, _openaire_cache):
+                    cache.clear()
+                with served_by(answer) as sent:
+                    use_store(store)
+                    found, tried = look(one if len(outcomes) < 4 else "")
+                    outcomes.append((found and found[2], int(sent[-1][0]), [entry["result"] for entry in tried if "limits" in entry["result"]]))
+        return (outcomes[0][0] == "https://two.test/a.pdf" and outcomes[0][1] < 130 and outcomes[0][2] == []
+                and outcomes[1][0] == "https://one.test/a.pdf" and 600 <= outcomes[1][1] < 660 and outcomes[1][2] == []
+                and outcomes[2][0] == "https://one.test/a.pdf" and 600 <= outcomes[2][1] < 660
+                and outcomes[4][0] == "https://two.test/a.pdf" and 900 <= outcomes[4][1] < 960 and outcomes[4][2] == []
+                and outcomes[3][0] is None and outcomes[3][1] < 130 and len(outcomes[3][2]) == 1
+                and isinstance(outcomes[3][2][0], Unanswered) and not hasattr(_waiting, "longest"))
+
+    @check("limit_of_redirect", "a page whose redirect leads to a site that limits its requests is asked for again after that site's wait")
+    def _():
+        limits = [True]
+
+        def answer(request, moved):
+            UnrequestedRedirects().redirect_request(request, None, 302, "Found", {}, "https://k.test/1")
+            request.at = "https://k.test/1"
+            return (429, {"Retry-After": "300"}) if limits and limits.pop() else b"page"
+        with served_by(answer) as sent:
+            got = fetch_page("https://doi.org/10.5555/k")
+        return got[0] == b"page" and len(sent) == 2 and sent[0][0] == 0 and sent[1][0] < 60 and not _stopped
+
+    @check("saves_at_once", "saves in one store run at the same time and still give each work one folder and each folder one work, "
+                            "and a store that is a link is refused with nothing written through it")
+    def _():
+        root, meet = temporary / "at-once", threading.Barrier(4, timeout=20)
+        root.mkdir()
+        same = dict(work_doi, id="https://openalex.org/W99", doi="https://doi.org/10.5555/other")   # another work of the same title
+        works, calls = {"doi:10.1509/jmr.13.0350": work_doi, "doi:10.5555/other": same}, []
+        net, ended = network(works, calls), []
+
+        def together_now(url, label, *args, **more):
+            if label == "OpenAlex" and "filter=" not in url:
+                meet.wait()   # every save has asked before one of them goes on
+            return net.kwargs["side_effect"](url, label, *args, **more)
+
+        def save(doi: str) -> None:
+            try:
+                ended.append((doi, save_study(doi, root, want_document=False)["existing"]))
+            except StudyError as err:
+                ended.append((doi, str(err)))
+
+        def all_of_them() -> None:
+            savers = [threading.Thread(target=save, args=(doi,)) for doi in ["10.1509/jmr.13.0350"] * 3 + ["10.5555/other"]]
+            for saver in savers:
+                saver.start()
+            for saver in savers:
+                saver.join(30)
+        run(mock.patch.object(module, "http_get", side_effect=together_now), all_of_them)
+        folders = [folder for tree in TREES.values() for folder in work_folders(root / tree)]
+        first = sorted(str(said) for doi, said in ended if doi != "10.5555/other")
+        other = [said for doi, said in ended if doi == "10.5555/other"]
+        one = (first == ["False", "True", "True"] and "already named valuable-virality" in str(other[0])
+               or sorted(map(str, first)) != ["False", "True", "True"] and other == [False] and all("already named" in said for said in first))
+        target, linked = temporary / "turns-target", temporary / "turns-link"
+        target.mkdir()
+        try:
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(target), str(linked))
+            else:
+                os.symlink(str(target), str(linked), target_is_directory=True)
+        except (AttributeError, ImportError, NotImplementedError, OSError):
+            return None
+        refused = raises(lambda: save_study("10.1509/jmr.13.0350", linked), "symlink or junction")
+        os.rmdir(linked) if os.name == "nt" else os.unlink(linked)
+        return (len(ended) == 4 and one and [len(record_files(folder)) for folder in folders] == [1] and refused
+                and not list(target.iterdir()))
+
+    @check("links_at_once", "the works of a links file wait only for the services they need: one platform's slow answer holds up "
+                            "no work that needs another, serves several works at once, and arXiv is asked from one thread")
+    def _():
+        root, links = temporary / "links-at-once", temporary / "links-at-once.json"
+        copy, threads, asked, held_up, left = "https://repository.example/fast.pdf", set(), [], [], []
+        works = {"doi:10.5555/work.{0}".format(n): dict(work_doi, id="https://openalex.org/W{0}000".format(n), display_name="Study number " + word,
+                                                       doi="https://doi.org/10.5555/work.{0}".format(n))
+                 for n, word in enumerate(("zero", "one", "two", "three"))}
+        works["doi:10.5555/work.3"]["best_oa_location"] = {"is_oa": True, "pdf_url": copy}
+        works["doi:10.48550/arxiv.2609.26532"] = work_arxiv
+        names = ["10.5555/work.{0}".format(n) for n in range(4)] + ["2609.26532"]
+        links.write_text(json.dumps({name: [] for name in names}), encoding="utf-8")
+
+        def slow_openaire(url, **_):   # answers only once the work that has no need of it is stored
+            asked.append(urllib.parse.unquote(url).count("10.5555/"))
+            limit = time_ends()
+            while not find_existing(root, {"doi": "10.5555/work.3"}):
+                if limit():
+                    held_up.append(url)
+                    break
+            while "10.5555/work.3" in _batch and not limit():   # a work that has ended is asked for no more
+                pass
+            left.append("10.5555/work.3" in _batch)
+            return json.dumps({"results": []}).encode("utf-8")
+
+        def time_ends() -> Callable:
+            import time as clock
+            until = clock.monotonic() + 20
+            return lambda: clock.sleep(0.02) or clock.monotonic() > until
+
+        def arxiv(url, *_, **__):
+            threads.add(threading.get_ident())
+            return None if "max_results" in url else atom   # the batch has no answer, so the work asks for itself
+        results = run(together(network(works, served={copy: fixture_pdf}), mock.patch.object(module, "s2_get", return_value=None),
+                               mock.patch.object(module, "core_get", return_value=None), mock.patch.object(module, "arxiv_get", side_effect=arxiv),
+                               mock.patch.object(module, "openaire_get", side_effect=slow_openaire)), lambda: save_linked(links, root))
+        documents = [bool(result and result["record"].get("document")) for _, result, _ in results]
+        return ([name for name, _, _ in results] == names and [why for _, _, why in results] == [""] * 5 and not held_up
+                and documents == [False, False, False, True, False] and len(asked) == 1 and asked[0] >= 3 and left == [False]
+                and threads == {threading.get_ident()} and not _batch and _browser_jobs == [None])
+
+    @check("stopped_save", "a stop while a new work is written leaves no folder, and one while a stored work is written "
+                           "leaves it incomplete until it is saved again, without keeping the same file twice")
+    def _():
+        root, local = temporary / "stopped", temporary / "stopped-files"
+        local.mkdir()
+        (local / "paper.pdf").write_bytes(b"%PDF-1.4 the study\n%%EOF")
+        net = lambda: network({"doi:10.1509/jmr.13.0350": work_doi})
+        save = lambda **more: run(net(), lambda: save_study("10.1509/jmr.13.0350", root, **more))
+        given = {"add_files": (str(local / "paper.pdf"),)}
+
+        def stop(*args):
+            raise KeyboardInterrupt
+        stops, whole = [], []
+        folder = root / "studies" / "business" / "marketing" / "valuable-virality"
+        for name, options in (("_rename", given), (None, dict(want_document=False)), ("_write", given)):
+            real_write, count = _write, []
+
+            def last(path, data):  # the record is the last file a save writes
+                return stop() if path.name.endswith(".study.json") else real_write(path, data)
+            try:
+                if name is None:
+                    save(**options)
+                else:
+                    with mock.patch.object(module, name, side_effect=stop if name == "_rename" else last):
+                        save(**options)
+            except KeyboardInterrupt:
+                stops.append(name)
+            stops.append(len(index_store(root)))
+            whole.append(folder.is_dir() and complete(folder))
+        half = any(whole) or not (folder / "10.1509_jmr.13.0350.pdf").is_file()
+        save(**given)
+        left = folder.parent / (STAGE + "0")   # a killed process leaves its half-written folder, which is no work
+        shutil.copytree(folder, left)
+        digest = sha256_bytes(b"%PDF-1.4 the study\n%%EOF")
+        return (stops[0] == "_rename" and stops[1] == 0 and stops[2] > 0 and stops[3] == "_write" and not half
+                and complete(folder, digest) and not complete(folder, sha256_bytes(b"other"))
+                and sorted(p.name for p in folder.glob("*.pdf")) == ["10.1509_jmr.13.0350.pdf"]
+                and find_existing(root, {"doi": "10.1509/jmr.13.0350"}) == folder)
+
+    @check("given_again", "a version or a confirmation given with the study's own file again goes into its record; "
+                          "another work's file is still refused")
+    def _():
+        if not pdf_reader():
+            return None
+        local = temporary / "again-files"
+        local.mkdir()
+        for name, data in (("own.pdf", own_pdf), ("retitled.pdf", retitled_pdf), ("other.pdf", other_pdf)):
+            (local / name).write_bytes(data)
+
+        def save(store: str, name: str, **options):
+            patches = together(network({"doi:10.1509/jmr.13.0350": virality}), no_core(), web_network({}),
+                               mock.patch.object(module, "check_identity", new=real_identity))
+            return run(patches, lambda: save_study("10.1509/jmr.13.0350", temporary / store,
+                                                   add_files=(str(local / name),), **options))["record"]
+        save("again-version", "own.pdf")
+        versioned = save("again-version", "own.pdf", version="accepted manuscript")
+        save("again-confirmed", "retitled.pdf", want_document=False)
+        doubted = raises(lambda: save("again-confirmed", "retitled.pdf"), "may not be 'Valuable Virality'")
+        confirmed = save("again-confirmed", "retitled.pdf", confirmed="the owner: the working paper")
+        kept = save("again-confirmed", "retitled.pdf", version="accepted manuscript")
+        reworded = save("again-confirmed", "retitled.pdf", confirmed="the owner: the 2016 paper")["document_check"]
+        corrected = save("again-confirmed", "retitled.pdf", confirmed="the owner: the 2016 paper", version="published")
+        save("again-other", "other.pdf", want_document=False)
+        return (versioned["document_check"]["version"] == "accepted manuscript" and doubted
+                and confirmed["document_check"]["confirmed"] == "the owner: the working paper"
+                and kept["document_check"]["version"] == "accepted manuscript" and kept["document_check"]["confirmed"]
+                and (reworded["version"], reworded["confirmed"]) == ("accepted manuscript", "the owner: the 2016 paper")
+                and corrected["document_check"]["version"] == "published" and len(kept["files"]) == 1 and "version" not in kept["files"][0]
+                and raises(lambda: save("again-other", "other.pdf", confirmed="the owner"), "is another work"))
+
+    @check("approved_bytes", "a file or page that changed after it was checked is not saved, and a page keeps the address "
+                             "that answered, so it cannot replace a page from another one unasked")
+    def _():
+        root, local = temporary / "approved", temporary / "approved.pdf"
+        local.write_bytes(b"%PDF-1.4 approved\n%%EOF")
+        digest = sha256_bytes(local.read_bytes())
+        local.write_bytes(b"%PDF-1.4 changed\n%%EOF")
+        net = lambda: network({"doi:10.1509/jmr.13.0350": work_doi})
+        changed = raises(lambda: run(net(), lambda: save_study("10.1509/jmr.13.0350", root, add_files=(
+            ("downloaded.pdf", str(local), digest),))), "changed after it was checked")
+        pages = site_pages("https://design.example.test/all", "/color", "/icons")   # both pages declare one address
+        save_page(root, pages, "/color")
+        saved = temporary / "approved.html"
+        saved.write_bytes(pages["https://design.example.test/icons"])
+        came = {"served": "https://design.example.test/icons", "charset": "utf-8", "sha256": sha256_bytes(saved.read_bytes())}
+        give = lambda **more: run(web_network({}), lambda: save_study(
+            "https://design.example.test/color", root, page=str(saved), kind="documentation", field="computer_science/software",
+            page_from=came, **more))
+        other_page = raises(lambda: give(), "this one comes from https://design.example.test/icons")
+        came["sha256"] = "0" * 64
+        return changed and other_page and raises(lambda: give(), "changed after it was checked")
+
+    @check("shared_services", "requests from two commands on a store start an API's interval apart, a refusal one queue "
+                              "recorded stops the other's requests, and a damaged record stops all")
+    def _():
+        import io
+        store, waits, real, during = temporary / "services", [], time.time, []
+        store.mkdir()
+
+        def wait(seconds: float) -> None:
+            waits.append(seconds)
+            if during:   # what another command does during this wait, ending as the wait does
+                during.pop()()
+        clock = lambda: real() + sum(waits)
+        with mock.patch.object(time, "sleep", side_effect=wait), mock.patch.object(time, "time", side_effect=clock):
+            for _ in range(2):
+                use_store(store)
+                _last_openaire[0] = 0.0   # as in a new process
+                _reserve(_last_openaire, OPENAIRE_INTERVAL, None, None)
+            paced, waits[:] = list(waits), []
+            # Two commands wait for one time: the other goes first, so this one waits a whole interval more.
+            during.append(lambda: take_turn(store, "api.openaire.eu", OPENAIRE_INTERVAL))
+            take_turn(store, "api.openaire.eu", OPENAIRE_INTERVAL)
+            together, waits[:] = list(waits), []
+            with services(store) as entries:
+                service_entry(entries, "arxiv.org")["next_at"] = time.time() + 9e6
+            take_turn(store, "export.arxiv.org", ARXIV_INTERVAL)
+            set_back, waits[:] = sum(waits), []
+            # The browser and the API ask one service, under whichever host: the browser's longer wait holds for the API too.
+            take_turn(store, "crossref.org", 40, 60)
+            waits[:] = []
+            turn_ended(store, "crossref.org", 40, 60)
+            left = read_services(store)["crossref.org"]["next_at"] - time.time()
+            _last_crossref[0] = 0.0
+            with mock.patch.object(sys, "stderr", io.StringIO()) as said:
+                use_store(store)
+                _reserve(_last_crossref, CROSSREF_INTERVAL, None, None)
+            shared, waits[:] = (39 < left <= 60 and abs(sum(waits) - left) < 1 and "before the next request to api.crossref.org" in said.getvalue()
+                                and "api.crossref.org" not in read_services(store)), []
+            with services(store) as entries:
+                service_entry(entries, "crossref.org")["next_at"] = time.time() + 9e6
+            take_turn(store, "crossref.org", 40, 60)
+            shared, waits[:] = shared and sum(waits) <= 61, []
+            turn_ended(store, "later.test", 40, 60)   # a page whose turn this command did not take, such as after a redirect
+            take_turn(store, "later.test", 1)
+            shared, waits[:] = shared and 39 < sum(waits) <= 60, []
+            take_turn(store, "unanswered.test", 40, 60)   # a turn whose answer has not come yet holds a shorter interval back too
+            take_turn(store, "unanswered.test", 1)
+            shared, waits[:] = shared and 39 < sum(waits) <= 60, []
+            # A refusal that another command meets during the wait stops the request that waited.
+            def refused() -> None:
+                with services(store) as entries:
+                    service_entry(entries, "arxiv.org")["refused"] = {"when": "2026-12-23T07:00:00", "sign": "http-429"}
+            during.append(refused)
+            _stopped.clear()
+            _last_arxiv[0] = 0.0
+            with mock.patch.object(module, "browser_get", side_effect=AssertionError("arXiv was asked")):
+                held_back = raises(lambda: arxiv_get("https://export.arxiv.org/api/query?id_list=x"),
+                                   "until the owner allows it\\.$") and len(waits) == 1
+            # One recorded before the request asks for its turn stops it without a wait, and takes no turn.
+            with services(store) as entries:
+                turn = service_entry(entries, "openaire.eu")["next_at"] = time.time() + 60
+                service_entry(entries, "openaire.eu")["refused"] = {
+                    "when": "2026-12-23T07:00:00", "sign": "http-429"}
+            _stopped.clear()
+            waits[:] = []
+            unwaited = raises(lambda: _reserve(_last_openaire, OPENAIRE_INTERVAL, None, None), "until the owner allows it\\.$")
+            _stopped.clear()
+            unwaited = (raises(lambda: take_turn(store, "api.openaire.eu", OPENAIRE_INTERVAL), "until the owner allows it\\.$")
+                        and unwaited and not waits and read_services(store)["openaire.eu"]["next_at"] == turn)
+            with services(store) as entries:
+                entries["openaire.eu"]["refused"] = None
+            use_store(None)
+            _stopped.clear()
+        with services(store) as entries:
+            service_entry(entries, "example.test")["refused"] = {"when": "2026-12-23T07:00:00", "sign": "captcha", "note": ""}
+        before = (store / SERVICES_FILE).read_bytes()
+        use_store(store, make=False)
+        _stopped.clear()
+        _reserve(_last_openaire, OPENAIRE_INTERVAL, None, lambda: 100.0)
+        stopped = raises(lambda: check_service("https://www.example.test/a"), "until the owner allows it\\.$")
+        check_service("https://other.test/a")
+        unwritten = (store / SERVICES_FILE).read_bytes() == before
+        (store / SERVICES_FILE).write_text("[", encoding="utf-8")
+        _stopped.clear()
+        damaged = raises(lambda: check_service("https://www.example.test/a"), "is not the record of services")
+        use_store(None)
+        _stopped.clear()
+        return (len(paced) == 1 and OPENAIRE_INTERVAL - 5 < paced[0] <= OPENAIRE_INTERVAL and set_back <= ARXIV_INTERVAL + 1
+                and len(together) == 2 and together[1] > OPENAIRE_INTERVAL - 5 and held_back and unwaited and stopped
+                and unwritten and damaged and shared)
+
+    @check("store_made_meanwhile", "a run whose store is not there yet keeps to it as soon as it is: a refusal met before goes into it, and "
+                                   "one that another command records there stops this run's next request")
+    def _():
+        store, asked, waits, clock = temporary / "made-meanwhile", [], [], [100.0]
+
+        def fake_open(request, timeout=60):
+            asked.append(request.full_url)
+            raise urllib.error.HTTPError(request.full_url, 403, "Refused", {}, None)
+        _stopped.clear()
+        _unkept.clear()
+        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open), mock.patch.object(time, "sleep", side_effect=waits.append), \
+                mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]):
+            use_named_store(store, False)
+            _last_openaire[0] = 0.0
+            _reserve(_last_openaire, OPENAIRE_INTERVAL, None, None)
+            first = raises(lambda: _request("https://one.example.test/a", "the site"), "HTTP 403") and not store.exists()
+            store.mkdir()   # this run's first save, or another project
+            keep_refusal(store, "two.test", "captcha", "another queue's")
+            second = raises(lambda: _request("https://two.test/b", "the site"), "until the owner allows it")
+            _reserve(_last_openaire, OPENAIRE_INTERVAL, None, None)   # one interval after the turn taken before the store was there
+            entries = read_services(store)
+            plan = temporary / "plan-meanwhile"
+            use_named_store(plan, True)
+            _stopped.clear()
+            planned = raises(lambda: _request("https://one.example.test/a", "the site"), "HTTP 403") and not plan.exists()
+            plan.mkdir()   # a plan makes no store, but keeps to one that another command makes meanwhile
+            end_store()
+        planned = planned and "HTTP 403" not in read_services(plan)["example.test"]["refused"]["note"] and _store == [None, True, None]
+        _stopped.clear()
+        _last_openaire[0] = 0.0
+        return (first and second and asked == ["https://one.example.test/a"] * 2 and len(entries["example.test"]["refusals"]) == 1 and not _unkept
+                and waits[:1] == [OPENAIRE_INTERVAL] and "openaire.eu" in entries and planned)
+
+    @check("own_interval", "a command waits out its own interval after a service was last asked or answered, also when the one that "
+                           "asked it takes a shorter one, and so does a plan; an answer told again after a stop moves nothing")
+    def _():
+        store, waits, moved, real = temporary / "own-interval", [], [0.0], time.time
+        store.mkdir()
+
+        def wait(seconds: float) -> None:
+            waits.append(seconds)
+            moved[0] += seconds
+
+        def api() -> float:   # what a new process waits before it asks the API
+            waits[:], _last_openaire[0] = [], 0.0
+            _reserve(_last_openaire, OPENAIRE_INTERVAL, None, None)
+            return sum(waits)
+        with mock.patch.object(time, "sleep", side_effect=wait), mock.patch.object(time, "time", side_effect=lambda: real() + moved[0]), \
+                mock.patch.object(sys, "stderr"):
+            use_store(store)
+            take_turn(store, "openaire.eu", 2, 3)   # the browser, at the owner's interval
+            after_turn = api()
+            take_turn(store, "openaire.eu", 2, 3)
+            moved[0] += 30   # a slow page
+            turn_ended(store, "openaire.eu", 2, 3)
+            use_store(store, make=False)
+            after_answer = api()
+            with services(store) as entries:   # written by an earlier version
+                entries["openaire.eu"].pop("asked")
+                entries["openaire.eu"]["next_at"] = 0.0
+            earlier = api()
+            ended = time.time()
+            turn_ended(store, "openaire.eu", 2, 3, ended, ended + 200)
+            once = read_services(store)
+            moved[0] += 60
+            turn_ended(store, "openaire.eu", 2, 3, ended, ended + 200)
+            again = read_services(store) == once
+        use_store(None)
+        _last_openaire[0] = 0.0
+        return (all(OPENAIRE_INTERVAL - 1 < seconds <= OPENAIRE_INTERVAL for seconds in (after_turn, after_answer)) and not earlier and again)
+
+    @check("imported_calls", "a program that imports this module and never names the store sends nothing to a service that the store "
+                             "holds as refused, and what it named before stays named after")
+    def _():
+        store, new, asked = temporary / "imported", temporary / "imported-new", []
+        store.mkdir()
+        for service in ("openalex.org", "core.ac.uk", "openaire.eu", "semanticscholar.org", "arxiv.org"):
+            keep_refusal(store, service, "http-429", "another project's")
+        links = temporary / "imported-links.json"
+        links.write_text(json.dumps({"10.5555/new": ["https://one.example.test/a.pdf"]}), encoding="utf-8")
+
+        def fake_open(request, timeout=60):
+            asked.append(request.full_url)
+            raise urllib.error.HTTPError(request.full_url, 403, "Refused", {}, None)
+        told, stopped = [], []
+        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open), mock.patch.object(module, "browser_get", side_effect=fake_open), \
+                mock.patch.object(module, "platform_key", return_value=""), mock.patch.object(time, "sleep"):
+            for call in (lambda: save_study("10.5555/new", store), lambda: save_study("10.5555/new", store, plan=True),
+                         lambda: save_linked(links, store), lambda: prefetch(["10.5555/new"], store), lambda: prefetch_arxiv(["2609.26532"], store)):
+                _stopped.clear()
+                try:
+                    stopped.append(call())
+                except StudyError as err:
+                    stopped.append("until the owner allows it" in str(err))
+            unasked, _stopped_before = not asked, _stopped.clear()
+            use_store(temporary / "another")
+            _on_refusal[0] = lambda service, code: told.append(service)
+            try:
+                raises(lambda: save_study("10.5555/new", new), "HTTP 403")
+                kept = _store == [temporary / "another", True, None] and told == ["openalex.org"] and not new.exists()
+            finally:
+                _on_refusal[0] = None
+                use_store(None)
+            _stopped.clear()
+            raises(lambda: save_study("10.5555/new", new), "HTTP 403")
+            kept = kept and bool(refusal_of(new, "openalex.org")) and _store == [None, True, None] and not _unkept
+            later = temporary / "imported-later"   # a store that is not there yet, whose refusal waits for it
+            use_named_store(later, False)
+            _unkept.append(("one.test", 403))
+            _stopped.clear()
+            raises(lambda: save_study("10.5555/new", new), "HTTP 403")
+            kept = kept and _unkept == [("one.test", 403)] and "one.test" not in read_services(new)
+            end_store()
+            kept = kept and bool(refusal_of(later, "one.test")) and not _unkept
+        _stopped.clear()
+        return (unasked and kept and stopped[:2] == [True, True] and "until the owner allows it" in stopped[2][0][2]
+                and stopped[3]["core_failed"] == stopped[3]["s2_failed"] == stopped[3]["openaire_failed"] == 1 and stopped[4]["arxiv_failed"] == 1)
+
+    @check("limit_told_at_once", "a search with other sources is told of a limit at once, also while another work waits it out for the "
+                                 "same service or the same platform")
+    def _():
+        store, asleep, go, real_sleep, told = temporary / "told-at-once", threading.Event(), threading.Event(), time.sleep, []
+        answers = {}
+        store.mkdir()
+
+        def sleep(seconds: float) -> None:
+            if seconds > 100:
+                asleep.set()
+                go.wait(20)
+                raise StudyError("woken")
+            real_sleep(seconds)
+
+        def ask(_: str) -> None:
+            take_turn(store, "api.core.ac.uk", 1)
+
+        def waits(call: Callable) -> threading.Thread:
+            asleep.clear()
+            waiter = threading.Thread(target=lambda: raises(call, "woken"))
+            waiter.start()
+            return waiter if asleep.wait(20) else None
+
+        def hurried(call: Callable) -> None:
+            _waiting.longest = 0.0
+            told.append(raises(call, "asks for none before") and not go.is_set())
+
+        def at_once(call: Callable) -> None:   # one that waited too would end only after go
+            hasty = threading.Thread(target=hurried, args=(call,))
+            hasty.start()
+            hasty.join(5)
+        use_store(store)
+        try:
+            with mock.patch.object(time, "sleep", side_effect=sleep):
+                for name, call in (("p.test", lambda: take_turn(store, "p.test", 1)),
+                                   ("core.ac.uk", lambda: batched(_last_core, answers, "10.5555/x", 5, ask, ask))):
+                    go.clear()
+                    rate_limited("https://{0}/".format(name), 429, 600.0, time.monotonic())
+                    waiter = waits(call)
+                    at_once(call)
+                    go.set()
+                    waiter.join(20)
+        finally:
+            use_store(None)
+        return told == [True, True]
+
+    @check("calls_at_once", "of several calls that a program makes from its threads, the last one to end lets the store go, and two "
+                            "stores at the same time are refused")
+    def _():
+        store, seen = temporary / "calls-at-once", []
+        store.mkdir()
+        first, second = keeping_to(store, plan=True), keeping_to(store)
+        first.__enter__()
+        second.__enter__()
+        other = raises(lambda: keeping_to(temporary / "calls-other").__enter__(), "once that has ended")
+        first.__exit__(None, None, None)
+        seen.append(list(_store))
+        second.__exit__(None, None, None)
+        seen.append(list(_store))
+        use_store(store)
+        with keeping_to(store):
+            pass
+        seen.append(_store[0])
+        use_store(None)
+        return other and seen == [[store, True, None], [None, True, None], store] and _keepers[0] == 0
+
+    @check("refusal_kept_once", "a refusal reported again under its request's ID is kept once: it neither comes back after the owner "
+                                "allowed it nor takes the place of a newer one")
+    def _():
+        store = temporary / "kept-once"
+        store.mkdir()
+        keep_refusal(store, "a.test", "captcha", "first", "aaaaaaaa")
+        keep_refusal(store, "a.test", "http-429", "newer")
+        keep_refusal(store, "a.test", "captcha", "first again", "aaaaaaaa")
+        entry = read_services(store)["a.test"]
+        with services(store) as entries:
+            entries["a.test"]["refused"] = None
+        keep_refusal(store, "a.test", "captcha", "and again", "aaaaaaaa")
+        return ([stop["note"] for stop in entry["refusals"]] == ["first", "newer"] and entry["refused"]["note"] == "newer"
+                and not refusal_of(store, "a.test") and len(read_services(store)["a.test"]["refusals"]) == 2)
+
+    @check("refusal_kept", "a refusal met without a queue is kept in the store, with an ID of its own, so that a later run "
+                           "sends the service nothing; a plan keeps one too, but makes no store, and a store that was not there gets "
+                           "it at the end, whether the run made it or not")
+    def _():
+        import io
+        store, asked = temporary / "kept", []
+        store.mkdir()
+
+        def fake_open(request, timeout=60):
+            asked.append(request.full_url)
+            raise urllib.error.HTTPError(request.full_url, 403, "Refused", {}, None)
+
+        def ask(url: str) -> bool:   # as in a new process
+            _stopped.clear()
+            return raises(lambda: _request(url, "the site"), "HTTP 403|until the owner allows it")
+        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open):
+            use_store(store, make=False)
+            planned = ask("https://one.example.test/a") and bool(refusal_of(store, "example.test"))
+            use_store(store)
+            answers = [ask("https://one.example.test/a"), ask("https://two.example.test/b")]
+            entry = read_services(store)["example.test"]
+            # A copy of the store without the lock file: a plan reads the stop and still makes nothing.
+            (store / (SERVICES_FILE + ".lock")).unlink()
+            use_store(store, make=False)
+            answers.append(ask("https://one.example.test/a"))
+            unmade = [path.name for path in store.iterdir()] == [SERVICES_FILE]
+            made, unkept = temporary / "kept-new", temporary / "kept-never"
+
+            def first_save(study, out_dir, *args, **kwargs):
+                ask("https://new.test/a")
+                if out_dir == made:
+                    made.mkdir()
+                raise StudyError("stopped here")
+            with mock.patch.object(module, "save_study", side_effect=first_save), \
+                    mock.patch.object(module, "project_keys", return_value=None), mock.patch.object(sys, "stderr", io.StringIO()) as said:
+                main(["10.5555/new", "--out-dir", str(made)])
+                planned = planned and main(["10.5555/new", "--out-dir", str(unkept), "--plan"]) == 1 and not unkept.exists()
+                main(["10.5555/new", "--out-dir", str(unkept)])
+                count = len(asked)
+                _stopped.clear()   # the next run, in a process of its own
+                main(["10.5555/new", "--out-dir", str(unkept)])
+                quiet = len(asked) == count and [path.name for path in unkept.iterdir() if path.suffix != ".lock"] == [SERVICES_FILE]
+                _stopped.clear()
+                with mock.patch.object(module, "keep_refusal", side_effect=OSError("the disk is full")):
+                    lost = main(["10.5555/new", "--out-dir", str(temporary / "kept-lost")]) == 1
+                lost = lost and "could not keep that: the disk is full" in said.getvalue()
+            later = read_services(made)["new.test"]["refused"]
+        use_store(None)
+        _stopped.clear()
+        return (planned and quiet and lost and all(answers) and entry["refused"] == entry["refusals"][0] and unmade
+                and [url for url in asked if "example" in url] == ["https://one.example.test/a"]   # by the plan, and by nothing after it
+                and len(entry["refusals"]) == 1 and entry["refused"]["sign"] == "http-403" and len(entry["refused"]["id"]) == 8
+                and later["sign"] == "http-403" and later["id"] != entry["refused"]["id"])
+
+    @check("openalex_interval", "OpenAlex's single records are asked OPENALEX_INTERVAL seconds apart, as its lists are")
+    def _():
+        waits = []
+        _last_openalex[0] = 0.0
+        with mock.patch.object(module, "http_get", return_value=None), mock.patch.object(module, "platform_key", return_value=""), \
+                mock.patch.object(time, "sleep", side_effect=waits.append), mock.patch.object(time, "monotonic", return_value=50.0):
+            openalex_get("W1")
+            openalex_works("openalex", ["W2"])
+            openalex_get("W3")
+        _last_openalex[0] = 0.0
+        return [round(seconds, 3) for seconds in waits] == [OPENALEX_INTERVAL, 2 * OPENALEX_INTERVAL]
+
+    @check("arxiv_one_command", "a request to arXiv's API keeps every other command on the store waiting from its turn to "
+                                "its answer, and the interval counts from the answer, also in a store that is made for it")
+    def _():
+        store, moved, real, seen = temporary / "arxiv-turns", [0.0], time.time, []
+
+        def another() -> None:   # another command, which does not wait
+            with locked(store / ARXIV_LOCK, "arXiv is being asked", 0.0):
+                seen.append("free")
+
+        def slow(url: str, label: str) -> bytes:
+            seen.append(raises(another, "being asked"))
+            moved[0] += 40   # longer than the interval
+            return b"answer"
+        with mock.patch.object(time, "sleep", side_effect=lambda seconds: moved.__setitem__(0, moved[0] + seconds)), \
+                mock.patch.object(time, "time", side_effect=lambda: real() + moved[0]), \
+                mock.patch.object(module, "browser_get", side_effect=slow):
+            use_store(store)
+            _stopped.clear()
+            _last_arxiv[0] = 0.0
+            try:
+                answer = arxiv_get("https://export.arxiv.org/api/query?id_list=x")
+                left = read_services(store)["arxiv.org"]["next_at"] - time.time()
+            finally:
+                use_store(None)
+                _last_arxiv[0] = 0.0
+        another()
+        return answer == b"answer" and seen == [True, "free"] and ARXIV_INTERVAL - 1 < left <= ARXIV_INTERVAL
+
+    @check("raced_saves", "a save that another one overtakes plans again from what the store holds now, asks no service twice and "
+                          "loses nothing the other wrote, in a new store too; one whose stored work was moved meanwhile finds it again")
+    def _():
+        root, local, real, calls = temporary / "raced", temporary / "raced.pdf", render_summary, []
+        local.write_bytes(b"%PDF-1.4 the study\n%%EOF")
+        save = lambda **more: save_study("10.1509/jmr.13.0350", root, **more)
+        net = lambda: network({"doi:10.1509/jmr.13.0350": work_doi}, calls)
+
+        def overtaken_by(other: Callable, **options) -> dict:   # another save ends after this one was planned, before it writes
+            waiting = [other]
+
+            def overtake(*args):
+                if waiting:
+                    waiting.pop()()
+                return real(*args)
+
+            def first():
+                with mock.patch.object(module, "render_summary", side_effect=overtake):
+                    return save(**options)
+            return run(net(), first)
+        first = overtaken_by(lambda: save(want_document=False), add_files=(str(local),))
+        asked = calls.count("OpenAlex")   # each of the two saves asked once
+        summary = first["directory"] / "SUMMARY_10.1509_jmr.13.0350.md"
+
+        def written_by_hand() -> None:
+            summary.write_text(summary.read_text(encoding="utf-8") + "\nRead and summarized meanwhile.\n", encoding="utf-8")
+        second = overtaken_by(written_by_hand, title="Valuable Virality: Given")
+        kept = "summarized meanwhile" in summary.read_text(encoding="utf-8") and second["record"]["title"] == "Valuable Virality: Given"
+        moved = overtaken_by(lambda: save(name="virality-moved"), title="Valuable Virality: Again")
+        # The files that a plan reads can go while it reads them: that is no failure of its own.
+        real_split, gone = split_summary, [None]
+
+        def vanish(body: str) -> str:
+            if gone:
+                gone.pop()
+                save(name="virality-again")
+                raise FileNotFoundError("moved away")
+            return real_split(body)
+
+        def reading() -> dict:
+            with mock.patch.object(module, "split_summary", side_effect=vanish):
+                return save(title="Valuable Virality: Last")
+        last = run(net(), reading)
+        folders = [folder.name for tree in TREES.values() for folder in work_folders(root / tree)]
+        root = temporary / "raced-name"   # the other one gives the same work a name of its own
+        named = overtaken_by(lambda: save(name="virality-first"), want_document=False)
+        folders += [folder.name for tree in TREES.values() for folder in work_folders(root / tree)]
+        failing = []
+
+        def fails(*args) -> None:
+            failing.append(None)
+            raise OSError("the disk is full")
+        with mock.patch.object(module, "_publish", side_effect=fails):   # its own failure to write is no reason to plan again
+            try:
+                run(net(), lambda: save(title="Never written"))
+            except OSError as err:
+                failing.append(str(err))
+        return (first["existing"] and first["record"]["document"] and asked == 2 and kept
+                and moved["directory"].name == "virality-moved" and moved["record"]["title"] == "Valuable Virality: Again"
+                and last["directory"].name == "virality-again" and last["record"]["title"] == "Valuable Virality: Last"
+                and folders == ["virality-again", "virality-first"] and named["existing"] and failing == [None, "the disk is full"])
+
+    @check("store_held", "a reader of the whole store waits for the save that writes there, a writer waits for a program that has a "
+                         "file open, and a lock says that it waits only when that takes longer than a second")
+    def _():
+        store, seen, begun = temporary / "held", [], threading.Event()
+        store.mkdir()
+
+        def read() -> None:
+            begun.set()
+            seen.append(len(index_store(store)))
+        with store_held(store, write=True):
+            with store_held(store):   # the thread that holds it goes on
+                reader = threading.Thread(target=read)
+                reader.start()
+                begun.wait(10)
+                reader.join(0.3)
+                seen.append("written")
+        reader.join(10)
+        tries, naps = [PermissionError(), PermissionError(), None], []
+
+        def step(name: str) -> None:
+            said = tries.pop(0)
+            if said:
+                raise said
+            naps.append(name)
+        with mock.patch.object(time, "sleep", side_effect=naps.append):
+            _patiently(step, "done")
+        said = []
+        for seconds in (0.5, 1.5):
+            clock, holder = [0.0], locked(store / "other.lock", "held")
+            holder.__enter__()
+
+            def nap(length: float) -> None:
+                clock[0] += length
+                if clock[0] >= seconds and holder is not None:
+                    ends.pop()() if ends else None
+            ends = [lambda: holder.__exit__(None, None, None)]
+            with mock.patch.object(time, "sleep", side_effect=nap), mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]), \
+                    mock.patch.object(sys, "stderr", io.StringIO()) as stderr:
+                with locked(store / "other.lock", "another one has it"):
+                    said.append(stderr.getvalue().count("another one has it"))
+        return seen == ["written", 0] and naps == [0.1, 0.1, "done"] and said == [0, 1]
 
     @check("s2_supplement", "Semantic Scholar's open access PDF is tried after OpenAlex's copies and before CORE")
     def _():
@@ -3468,8 +6061,41 @@ def run_self_test(work: Path) -> int:
         return (record["document"] == "" and record["document_search"]["checked"] == "2026-11-26"
                 and record["document_search"]["tried"] == [{"source": "CORE", "url": "",
                                                             "result": "no record of the DOI with a copy"}]
-                and result["files"] == ["10.1509_jmr.13.0350.study.json", "SUMMARY_10.1509_jmr.13.0350.md"]
+                and result["files"] == ["SUMMARY_10.1509_jmr.13.0350.md", "10.1509_jmr.13.0350.study.json"]
                 and record["references_search"]["result"] == "no reference list was found")
+
+    @check("search_incomplete", "a platform or site that refuses for now is named apart from one without a copy, in the "
+                                "record and in what a run prints; a site's HTTP 403 and a complete search are not")
+    def _():
+        import io
+        root, doi = temporary / "study-unanswered", "10.1509/jmr.13.0350"
+        busy, closed = "https://busy.example/paper", "https://closed.example/paper"
+        limited = Refused("Semantic Scholar is limiting this IP address (HTTP 429); wait before the next request.", 429)
+        pages = {busy: Refused("busy.example request failed (HTTP 503).", 503),
+                 closed: Refused("closed.example request failed (HTTP 403).", 403)}
+
+        def search(s2, links: list) -> tuple:
+            links_file = temporary / "unanswered-links.json"
+            links_file.write_text(json.dumps({doi: links}), encoding="utf-8")
+            errors = io.StringIO()
+            patches = together(network({"doi:" + doi: work_doi}), no_core(),
+                               mock.patch.object(module, "s2_get", side_effect=s2),
+                               mock.patch.object(module, "fetch_page", side_effect=lambda url, **_: (_ for _ in ()).throw(
+                                   pages[url])))
+            with mock.patch.object(sys, "stderr", errors):
+                run(patches, lambda: main(["--links", str(links_file), "--out-dir", str(root)]))
+                run(patches, lambda: main([doi, "--out-dir", str(root)]))
+            path = root / "studies" / "business" / "marketing" / "valuable-virality" / "10.1509_jmr.13.0350.study.json"
+            return json.loads(path.read_text(encoding="utf-8"))["document_search"], errors.getvalue()
+        _, linked = search(limited, [busy, closed])
+        refused, printed = search(limited, [closed])
+        complete, plain = search(lambda url, data=None, **_: b"{}", [closed])
+        return ("no answer this time from Semantic Scholar, busy.example, so a later run" in linked
+                and refused["unanswered"] == ["Semantic Scholar"]
+                and "incomplete: no answer this time from Semantic Scholar" in printed
+                and "no open copy of the study was found" not in printed
+                and "unanswered" not in complete and "no open copy of the study was found; tried:" in plain
+                and "later run" not in plain)
 
     @check("links_after_platforms", "given links are tried only after every platform finds no copy, and the first "
                                     "that is a PDF or an HTML page neither a bot check nor empty is saved")
@@ -3575,7 +6201,7 @@ def run_self_test(work: Path) -> int:
             code = run(together(network({"doi:10.1509/jmr.13.0350": work_doi}), no_core(), web_network({})),
                        lambda: main(["--links", str(links_file), "--out-dir", str(temporary / "study-links-browser")]))
         text = errors.getvalue()
-        return (code == 0 and "1 ResearchGate page to download in a browser" in text
+        return (code == 0 and "1 page to download from in a browser" in text
                 and "  10.1509/jmr.13.0350: " + gate + "\n" in text and science not in text.split("browser")[-1])
 
     @check("downloaded_from", "--downloaded-from adds the address an added file was downloaded from to its source; it "
@@ -3722,7 +6348,7 @@ def run_self_test(work: Path) -> int:
     def _():
         seen = []
 
-        def fake(url, label, accept=None, limit=None, extra=None, timeout=60):
+        def fake(url, label, accept=None, limit=None, extra=None, timeout=60, **_):
             seen.append((url, extra, timeout))
             raise StudyError("CORE request failed (HTTP 500).")
         with mock.patch.dict(os.environ, {"CORE_API_KEY": "core-secret"}), \
@@ -3744,7 +6370,7 @@ def run_self_test(work: Path) -> int:
             reads.append((Path(folder).name, name))
             return "record-core-key" if name == "core" else None
 
-        def fake(url, label, accept=None, limit=None, extra=None, timeout=60):
+        def fake(url, label, accept=None, limit=None, extra=None, timeout=60, **_):
             sent.append((url, extra))
             return b"{}", url, None
         try:
@@ -3772,7 +6398,7 @@ def run_self_test(work: Path) -> int:
     def _():
         project = temporary / "keys-project"
         (project / "support_scripts").mkdir(parents=True)
-        (project / "ROUTER-FIXTURE.md").write_text("# fixture router\n", encoding="utf-8", newline="\n")
+        (project / "ROUTER-FIXTURE.md").write_bytes(("# fixture router\n").encode("utf-8"))
         outside = temporary / "keys-outside" / "skill"
         outside.mkdir(parents=True)
         inside = {"ROUTER_NAMES": ("ROUTER-FIXTURE.md",), "__file__": str(project / "support_scripts" / "api_keys.py")}
@@ -3824,8 +6450,7 @@ def run_self_test(work: Path) -> int:
         return (keyed[1] == [("CORE", "https://core.example/42.pdf"),
                              ("CORE API", "https://api.core.ac.uk/v3/outputs/42/download")]
                 and keyless[1] == [("CORE", "https://core.example/42.pdf")]
-                and fetched == (("pdf", fixture_pdf), "") and accepts[-2] == (CORE_DOWNLOAD.format(output=42),
-                                                                              PDF_ACCEPT))
+                and fetched == (("pdf", fixture_pdf), "") and accepts[1:] == [(CORE_DOWNLOAD.format(output=42), PDF_ACCEPT)])
 
     @check("check_keys", "--check-keys sends one request per platform with a key, reports PASS, FAIL with the reason "
                          "or no key, exits 1 on a failure, and never prints a key")
@@ -3835,7 +6460,7 @@ def run_self_test(work: Path) -> int:
         env = {"OPENALEX_API_KEY": "alex-secret", "CORE_API_KEY": "core-secret", "S2_API_KEY": ""}
         sent = []
 
-        def fake_request(url, label, accept=None, limit=None, extra=None, timeout=60, data=None):
+        def fake_request(url, label, accept=None, limit=None, extra=None, timeout=60, data=None, **_):
             sent.append((label, url, extra))
             if label == "CORE":
                 raise StudyError("CORE request failed (HTTP 401).")
@@ -3870,6 +6495,8 @@ def run_self_test(work: Path) -> int:
     @check("rate_limit_until", "an HTTP 429 names the time the platform gives to retry, and says so without one")
     def _():
         def limited(headers):
+            _stopped.clear()
+
             def fake_open(request, timeout=0):
                 raise urllib.error.HTTPError(request.full_url, 429, "Too Many Requests", headers, None)
             with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open):
@@ -3888,50 +6515,57 @@ def run_self_test(work: Path) -> int:
         net = lambda: network({"doi:10.1509/jmr.13.0350": work_doi})
         first = run(net(), lambda: save_study("10.1509/jmr.13.0350", root))
         path = first["directory"] / "SUMMARY_10.1509_jmr.13.0350.md"
-        path.write_text(path.read_text(encoding="utf-8") + "The study finds X.\n", encoding="utf-8", newline="\n")
+        path.write_bytes((path.read_text(encoding="utf-8") + "The study finds X.\n").encode("utf-8"))
         run(net(), lambda: save_study("10.1509/jmr.13.0350", root))
         text = path.read_text(encoding="utf-8")
         return (text.startswith("---\nsource: \"OpenAlex\"\nid: \"10.1509_jmr.13.0350\"")
                 and text.endswith("---\nThe study finds X.\n") and 'field: "business/marketing"' in text)
 
-    @check("plan_writes_nothing", "--plan reports the folder and files without writing")
+    @check("without_body_listed", "--without-body lists each work whose summary has no body, or no summary, by path and "
+                                  "title, sends no request and refuses a work or a missing store")
+    def _():
+        import contextlib
+        import io
+        root = temporary / "without-body"
+        pages = site_pages("", "/color", "/icons", "/start")
+        saved = {path: save_page(root, pages, path) for path in ("/color", "/icons", "/start")}
+        read = saved["/icons"]["directory"] / "SUMMARY_{0}.md".format(saved["/icons"]["id"])
+        read.write_bytes((read.read_text(encoding="utf-8") + "What it says.\n").encode("utf-8"))
+        (saved["/start"]["directory"] / "SUMMARY_{0}.md".format(saved["/start"]["id"])).unlink()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), mock.patch.object(
+                module, "_request", side_effect=AssertionError("network reached")):
+            code = main(["--without-body", "--out-dir", str(root)])
+            refused = [main(["--without-body"]), main(["--without-body", "--out-dir", str(root / "none")]),
+                       main(["--without-body", "10.1509/jmr.13.0350", "--out-dir", str(root)])]
+        folder = "documentation/computer_science/design/"
+        return (code == 0 and refused == [2, 2, 2] and out.getvalue().splitlines() == [
+            "{0}{1}/SUMMARY_{2}.md\t{3}".format(folder, p.strip("/"), saved[p]["id"], p.strip("/").title())
+            for p in ("/color", "/start")])
+
+    @check("plan_writes_nothing","--plan reports the folder and files without writing")
     def _():
         root = temporary / "plan"
         result = run(network({"doi:10.1509/jmr.13.0350": work_doi}),
                      lambda: save_study("10.1509/jmr.13.0350", root, plan=True))
         return not root.exists() and "SUMMARY_10.1509_jmr.13.0350.md" in result["files"]
 
-    def fresh_arxiv(last: float = 0.0, page: float = 0.0):
-        _last_arxiv[0], _last_arxiv_page[0], _arxiv_refused[0] = last, page, ""
+    def fresh_arxiv(last: float = 0.0):
+        _last_arxiv[0] = last
+        _stopped.clear()
         _arxiv_cache.clear()
 
-    @check("arxiv_interval", "the script waits three seconds between its own arXiv requests")
+    @check("arxiv_interval", "the script waits ARXIV_INTERVAL (six) seconds between its own arXiv requests")
     def _():
         fresh_arxiv(100.0)
         sleeps = []
-        with mock.patch.object(module, "http_get", return_value=b"x"):
+        with mock.patch.object(module, "browser_get", return_value=b"x"):
             arxiv_get("https://export.arxiv.org/x", sleep=sleeps.append, clock=lambda: 101.0)
         fresh_arxiv()
-        return sleeps == [2.0]
+        return sleeps == [ARXIV_INTERVAL - 1.0]
 
-    @check("arxiv_page_interval", "an arxiv.org page or PDF waits 15 seconds after the previous one and three after "
-                                  "an API request; an API request waits three seconds after either")
-    def _():
-        def waited(url: str, last: float, page: float) -> list:
-            fresh_arxiv(last, page)
-            sleeps = []
-            with mock.patch.object(module, "http_get", return_value=b"x"):
-                arxiv_get(url, sleep=sleeps.append, clock=lambda: 101.0)
-            return sleeps
-        result = (waited("https://arxiv.org/html/2609.26532v2", 100.0, 100.0) == [14.0]
-                  and waited("https://arxiv.org/pdf/2609.26532v2", 100.0, 0.0) == [2.0]
-                  and waited("https://export.arxiv.org/api/query?id_list=x", 100.0, 100.0) == [2.0]
-                  and waited("https://arxiv.org/html/2609.26532v2", 0.0, 0.0) == [])
-        fresh_arxiv()
-        return result
-
-    @check("arxiv_refusal_stops", "after arXiv refuses with HTTP 429, 403 or 503 no further arXiv request is sent in "
-                                  "the run; a Retry-After of at most 60 seconds is waited out once, a longer one not")
+    @check("arxiv_refusal_stops", "after arXiv refuses with HTTP 429, 403 or 503 and names no wait, no further arXiv request "
+                                  "is sent in the run")
     def _():
         def attempt(answers: list, calls: int = 2) -> tuple:
             fresh_arxiv()
@@ -3943,7 +6577,7 @@ def run_self_test(work: Path) -> int:
                 if isinstance(answer, Exception):
                     raise answer
                 return answer
-            with mock.patch.object(module, "http_get", side_effect=fake):
+            with mock.patch.object(module, "browser_get", side_effect=fake):
                 for _ in range(calls):
                     try:
                         outcomes.append(arxiv_get("https://export.arxiv.org/api/query?id_list=x",
@@ -3956,6 +6590,8 @@ def run_self_test(work: Path) -> int:
             return Refused("arXiv is limiting this IP address (HTTP 429); wait before the next request.", 429, after)
 
         def answered(code: int, headers: dict):
+            _stopped.clear()
+
             def fake_open(request, timeout=0):
                 raise urllib.error.HTTPError(request.full_url, code, "Refused", headers, None)
             with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open):
@@ -3969,32 +6605,27 @@ def run_self_test(work: Path) -> int:
         sent, _, outcomes = attempt([limited(), b"never sent"])
         stopped = (len(sent) == 1 and "limiting this IP address" in outcomes[0]
                    and "refused an earlier request in this run (HTTP 429)" in outcomes[1])
-        sent, sleeps, outcomes = attempt([limited(5.0), b"ok"], calls=1)
-        retried = len(sent) == 2 and 5.0 in sleeps and outcomes == [b"ok"] and not _arxiv_refused[0]
-        sent, _, outcomes = attempt([limited(120.0), b"never sent"], calls=1)
-        long_wait = len(sent) == 1 and bool(_arxiv_refused[0])
+        sent, _, outcomes = attempt([Refused("arXiv request failed (HTTP 403).", 403, 5.0), b"never sent"])
+        not_retried = len(sent) == 1 and "refused an earlier request" in outcomes[1]
         sent, _, outcomes = attempt([Refused("arXiv request failed (HTTP 403).", 403), b"never sent"])
         denied = len(sent) == 1 and "(HTTP 403)" in outcomes[1]
         fresh_arxiv()
         typed = (answered(503, {"Retry-After": "30"}) == (503, 30.0) and answered(429, {}) == (429, None)
                  and answered(500, {}) == "plain")
-        return stopped and retried and long_wait and denied and typed
+        return stopped and not_retried and denied and typed
 
-    @check("arxiv_addresses_paced", "an arXiv address keeps arXiv's pacing whichever source lists it: arxiv.org, its "
-                                    "subdomains and an arXiv DOI on doi.org, not another site or DOI")
+    @check("arxiv_copies_left_to_browser", "an arXiv full text is never requested whichever source lists it, on "
+                                           "arxiv.org, a subdomain or an arXiv DOI on doi.org; another site or DOI is")
     def _():
-        fresh_arxiv()
-        paced = []
-        with mock.patch.object(module, "arxiv_get", side_effect=lambda url, **_: paced.append(url)), \
-                mock.patch.object(module, "fetch_page", side_effect=StudyError("not an arXiv address")):
-            fetch_document("OpenAlex", "https://arxiv.org/abs/2609.26532", "html")
-            fetch_document("Semantic Scholar", "https://arxiv.org/pdf/2609.26532", "pdf")
-            fetch_document("OpenAlex", "https://www.example.org/paper", "html")
-        return (paced == ["https://arxiv.org/abs/2609.26532", "https://arxiv.org/pdf/2609.26532"]
-                and is_arxiv_address("https://doi.org/10.48550/arXiv.2609.26532")
-                and is_arxiv_address("https://export.arxiv.org/api/query?id_list=x")
-                and not is_arxiv_address("https://doi.org/10.1509/jmr.13.0350")
-                and not is_arxiv_address("https://notarxiv.org/abs/1"))
+        texts = ["https://arxiv.org/abs/2609.26532", "https://arxiv.org/pdf/2609.26532v2", "https://www.arxiv.org/html/x",
+                 "https://doi.org/10.48550/arXiv.2609.26532", "https://export.arxiv.org/pdf/2609.26532", "https://arxiv.org./pdf/2609.26532"]
+        others = ["https://doi.org/10.1509/jmr.13.0350", "https://notarxiv.org/abs/1"]
+        with mock.patch.object(module, "http_get", side_effect=AssertionError("requested")), \
+                mock.patch.object(module, "fetch_page", side_effect=AssertionError("requested")):
+            found, tried = find_document({}, {}, {}, tuple(("link", url) for url in texts))
+        return (found is None and [t["url"] for t in tried] == texts and {t["result"] for t in tried} == {ARXIV_NOTE}
+                and all(is_arxiv_address(url) for url in texts) and not any(is_arxiv_address(url) for url in others)
+                and not any(unrequested(url) for url in others))
 
     @check("arxiv_batch_prefetch", "a links file's arXiv records come in one API request through id_list, and each "
                                    "work reads its record from it without another request")
@@ -4076,9 +6707,8 @@ def run_self_test(work: Path) -> int:
                      lambda: save_study("2609.26532", root, plan=True))
         return (not root.exists() and not any("arxiv.org/html" in u or "arxiv.org/pdf" in u for u in sent)
                 and result["record"]["document"] == ""
-                and [t["url"] for t in result["tried"]][:2] == ["https://arxiv.org/html/2609.26532v2",
-                                                               "https://arxiv.org/pdf/2609.26532v2"]
-                and all(t["result"] == "not fetched in a plan" for t in result["tried"]))
+                and [(t["url"], t["result"]) for t in result["tried"]][:1]
+                == [("https://arxiv.org/pdf/2609.26532v2", ARXIV_NOTE)])
 
     @check("api_key_hidden", "OPENALEX_API_KEY is sent but never appears in an error")
     def _():
@@ -4139,8 +6769,12 @@ def run_self_test(work: Path) -> int:
                     and raises(lambda: save_study("10.1509/jmr.13.0350", temporary / "studies"), "research store"))
 
     results = []
+    no_browser = mock.patch.object(module, "_browser_page", side_effect=AssertionError("the self-test started a browser"))
     try:
+        no_browser.start()
         for code, detail, func in checks:
+            for kept in (_core_cache, _s2_cache, _openaire_cache, _paused, _last_sites):
+                kept.clear()   # no check starts with what another one was told
             try:
                 outcome = func()
             except Exception as exc:  # an exception fails only its own check
@@ -4148,6 +6782,7 @@ def run_self_test(work: Path) -> int:
             use_keys(None)  # no check leaves a keys folder behind for the next
             results.append(("skipped" if outcome is None else "passed" if outcome else "failed", code, detail))
     finally:
+        no_browser.stop()
         if os.path.commonpath((os.path.realpath(work), os.path.realpath(temporary))) == os.path.realpath(work):
             shutil.rmtree(temporary, ignore_errors=True)
     for status, code, detail in results:

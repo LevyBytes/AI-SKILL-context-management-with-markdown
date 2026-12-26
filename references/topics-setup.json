@@ -39,6 +39,18 @@
       "keywords": ["project launcher", "CMD", "LF", "Code.exe", "--preserve-env", "Claude temp folder"]
     },
     {
+      "topic": "Single setup tasks",
+      "file": "references/setup-tasks.md",
+      "summary": "Open when a project needs one part of its setup made or repaired without the full setup or a manifest: its workspace file, terminal, Python venv, launcher, agent temp folders, one more folder, or its missing context documents.",
+      "keywords": ["single setup task", "set_terminal.py", "set_workspace.py", "set_venv.py", "add_folder.py", "set_temp_folders.py", "set_git_blocks.py", "make_launcher.py", "add_context.py", "repair setup", "terminal not set up"]
+    },
+    {
+      "topic": "Git blocks",
+      "file": "references/git-blocks.md",
+      "summary": "Open when an agent must be kept from Git and gh commands that change something, when setup, the validator or a hook says the Git blocks are missing or off, or when an owner wants a project's agents to run those commands.",
+      "keywords": ["git_blocks", "set_git_blocks.py", "claude_git_denials", "--allow-git-changes", "agent committed", "agent pushed", "agent opened a pull request"]
+    },
+    {
       "topic": "Initialization",
       "file": "references/initialization.md",
       "summary": "Open when creating a new project or completing an existing one from a manifest with the setup script, putting a prefix on the project folder, refreshing the project's copies of the context scripts and manuals, or refusing a manifest of the retired feature or issue record system, including the plan, merging and conflicts.",

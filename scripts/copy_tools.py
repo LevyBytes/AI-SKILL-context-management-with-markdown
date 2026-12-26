@@ -2,7 +2,7 @@
 """Copy the skill's project tools and their manuals into a project, so its agents and rules use them by project paths.
 
 Usage:
-  copy_tools.py --project-root <folder with CLAUDE.md or AGENTS.md> [--docs context] [--apply]   plan, or write the copies
+  copy_tools.py --project-root <folder with a router> [--docs context] [--apply]   plan, or write the copies
   copy_tools.py --self-test --work <folder>
 
 A project tool is a script whose TOOL_MAP says "project": True, one that works on the project's own files; this script,
@@ -14,7 +14,7 @@ features-hand-edits.md, which the record manuals link to. A manual's links are r
 copy: a link to a copied script or manual points to the copy, and a link to a skill file that is not copied keeps its
 text without the link. Links inside code are left as written.
 
-The project root is the folder that holds the project's CLAUDE.md or AGENTS.md; a folder with neither is refused. A
+The project root is the folder that holds the project's CLAUDE.md, AGENTS.md or GEMINI.md; a folder with none is refused. A
 missing context folder is made. A missing copy is created, a copy that matches the skill is kept, and a copy that
 differs from the skill is updated to it. The script writes nothing but the copies, and only with --apply; without it,
 it prints the plan. Project setup runs the same plan.
@@ -42,7 +42,7 @@ TOOL_MAP = {
 
 SKILL = Path(__file__).resolve().parent.parent
 SELF = Path(__file__).resolve().relative_to(SKILL / "scripts").as_posix()
-ROUTERS = ("CLAUDE.md", "AGENTS.md")
+ROUTERS = ("CLAUDE.md", "AGENTS.md", "GEMINI.md")
 EXTRA_MANUALS = ("rule-metadata.md", "context_management/codex-compaction-prompt.md",
                  "context_management/tool-call-refusals.md", "context_management/several-sessions.md",
                  "context_management/features-hand-edits.md")
@@ -160,16 +160,21 @@ def plan(root: Path, docs: str) -> tuple[dict[Path, bytes], list[tuple[str, str]
 def apply(writes: dict[Path, bytes]) -> None:
     for path, data in writes.items():
         path.parent.mkdir(parents=True, exist_ok=True)
-        staged = path.with_name(path.name + ".copying")
-        staged.write_bytes(data)
-        os.replace(staged, path)
+        # A new name each time, so that nothing already there, such as a link that leads outside the project, is written to.
+        staged = path.with_name(f"{path.name}.{os.urandom(4).hex()}.copying")
+        try:
+            with open(staged, "xb") as handle:
+                handle.write(data)
+            os.replace(staged, path)
+        except OSError:
+            staged.unlink(missing_ok=True)
+            raise
 
 
 def run(root: Path, docs: str, write: bool, out=print) -> int:
     root = Path(os.path.abspath(root))
     if not any((root / name).is_file() for name in ROUTERS):
-        out(f"REFUSED  {root} holds neither CLAUDE.md nor AGENTS.md; pass the folder that holds the project's "
-            "CLAUDE.md or AGENTS.md")
+        out(f"REFUSED  {root} holds no CLAUDE.md, AGENTS.md or GEMINI.md; pass the folder that holds the project's router")
         return 2
     folder = Path(os.path.abspath(root / docs))
     if not folder.is_relative_to(root) or folder == root:
@@ -254,6 +259,14 @@ def self_test(work: Path) -> int:
                "a second plan keeps every copy and writes nothing")
         script = root / "context" / "scripts" / "features.py"
         script.write_bytes(b"# a different copy\n")
+        # What stands under a temporary name can be a link; a hard link shows it without Windows rights.
+        mine, planted = temporary / "mine.txt", script.with_name(script.name + ".copying")
+        mine.write_bytes(b"mine")
+        try:
+            os.link(mine, planted)
+        except OSError as error:   # a file system without hard links: a plain file waits there instead
+            planted.write_bytes(b"mine")
+            print(f"SKIPPED  copy_never_through_a_link, as a link: {error}")
         lines = []
         status = run(root, "context", False, lines.append)
         planned = script.read_bytes() == b"# a different copy\n"
@@ -261,19 +274,25 @@ def self_test(work: Path) -> int:
         expect("copy_update", status == 0 and status_apply == 0 and planned and script.read_bytes() == made["scripts/features.py"]
                and any(line.startswith("UPDATE") and "scripts/features.py" in line for line in lines),
                "a copy that differs from the skill is planned as an update, left alone by the plan and copied again on --apply")
+        expect("copy_never_through_a_link", mine.read_bytes() == b"mine" and planted.read_bytes() == b"mine",
+               "a file that stands under a temporary name is never written to")
+        planted.unlink()
         written = sorted(path.relative_to(root / "context").as_posix() for path in (root / "context").rglob("*") if path.is_file())
         expect("copy_only_copies", written == sorted(made), f"the script writes the copies and no other file ({len(written)} files)")
         bare = temporary / "NoRouter"
         bare.mkdir()
         lines = []
         refused = run(bare, "context", True, lines.append)
-        codex = temporary / "CodexOnly"
-        codex.mkdir()
-        (codex / "AGENTS.md").write_text("# Router\n", encoding="utf-8", newline="\n")
-        accepted = run(codex, "context", False, [].append)
-        expect("copy_router_folder", refused == 2 and not (bare / "context").exists() and accepted == 0
-               and not (codex / "context").exists(),
-               "a folder without CLAUDE.md or AGENTS.md is refused with nothing written; one with only AGENTS.md is planned")
+        accepted = []
+        routers = ("CLAUDE.md", "AGENTS.md", "GEMINI.md")
+        for name in routers:
+            only = temporary / f"Only-{name[:-3]}"
+            only.mkdir()
+            (only / name).write_text("# Router\n", encoding="utf-8", newline="\n")
+            accepted.append((run(only, "context", False, [].append), (only / "context").exists()))
+        expect("copy_router_folder", refused == 2 and not (bare / "context").exists() and all(name in lines[0] for name in routers)
+               and accepted == [(0, False)] * 3,
+               f"a folder without a router is refused with nothing written; one with only CLAUDE.md, AGENTS.md or GEMINI.md is planned {accepted}")
         outside = run(root, "../elsewhere", True, [].append)
         expect("copy_docs_inside", outside == 2 and not (temporary / "elsewhere").exists(),
                "a context folder outside the project is refused")
@@ -288,7 +307,7 @@ def self_test(work: Path) -> int:
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--project-root", type=Path, help="the project's folder, the one that holds its CLAUDE.md or AGENTS.md")
+    parser.add_argument("--project-root", type=Path, help="the project's folder, the one that holds its CLAUDE.md, AGENTS.md or GEMINI.md")
     parser.add_argument("--docs", default="context", help="the project's context folder, relative to the project root")
     parser.add_argument("--apply", action="store_true", help="write the copies; without it, only print the plan")
     parser.add_argument("--self-test", action="store_true", help="run the self-test on sample projects")
