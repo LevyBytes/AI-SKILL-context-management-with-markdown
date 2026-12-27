@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -66,6 +67,12 @@ def workspace_file(root: Path, given: str | None, may_create: bool = False) -> s
         raise I.SetupError(f"{path} does not exist; name the workspace file with --workspace, or make it with "
                            "set_workspace.py")
     return path.relative_to(root).as_posix()
+
+
+def quoted(path: Any) -> str:
+    """A path as one argument of a printed command that the shell takes as it is, also with a $ or a quote in it: PowerShell on
+    Windows, where a curly single quote counts as a straight one, and sh elsewhere."""
+    return "'" + re.sub("(['\u2018-\u201b])", r"\1\1", str(path)) + "'" if os.name == "nt" else shlex.quote(str(path))
 
 
 class Workspace:

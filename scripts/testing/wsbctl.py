@@ -840,8 +840,9 @@ class Controller:
         path = self.state_path(state["id"])
         # A new name each time, so that nothing already there, such as a link that leads elsewhere, is written to.
         temporary = path.with_name(f"{path.name}.{os.urandom(4).hex()}.tmp")
+        handle = open(temporary, "x", encoding="utf-8", newline="\n")   # before the try: a file that is there already is not this call's to delete
         try:
-            with open(temporary, "x", encoding="utf-8", newline="\n") as handle:
+            with handle:
                 handle.write(json.dumps(state, indent=1) + "\n")
             temporary.replace(path)
         finally:
@@ -1538,6 +1539,17 @@ def self_test(work: Path) -> int:
     keeper.save({"id": "abc"})
     expect("state_never_through_a_link", mine.read_bytes() == b"mine" and keeper.load("abc") == {"id": "abc"}
            and sorted(keeper.state_dir.iterdir()) == sorted([state_file, planted]))
+    theirs, draw = state_file.with_name(state_file.name + ".00000000.tmp"), os.urandom
+    theirs.write_bytes(b"theirs")
+    os.urandom = bytes
+    taken = False
+    try:
+        keeper.save({"id": "abc", "new": 1})
+    except FileExistsError:
+        taken = True
+    finally:
+        os.urandom = draw
+    expect("taken_name_kept", taken and theirs.read_bytes() == b"theirs" and keeper.load("abc") == {"id": "abc"})
     failed_names = [name for name, ok in results if not ok]
     print(f"SUMMARY passed={len(results) - len(failed_names)} failed={len(failed_names)} skipped=0 not-run=0")
     return 1 if failed_names else 0

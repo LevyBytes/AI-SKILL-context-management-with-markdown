@@ -138,8 +138,8 @@ Notes for agents driving this script
     --downloaded-from; study_queue.py keeps the queue of such downloads. With no copy
     the work is still saved, "document" is "", and "document_search" records the date and every candidate with what
     each turned out to be, so a later run can try again. When a platform's lookup failed, or a candidate's site refused
-    for now (HTTP 429 or 503, or any refusal by arXiv), the search is incomplete: "document_search" names those
-    sources in "unanswered" and the run says a later one is worth trying. A record last saved before the script wrote
+    for now (HTTP 429 or 503, or any refusal by arXiv) or did not answer (a timeout, a broken connection, HTTP 500 and
+    above), the search is incomplete: "document_search" names those sources in "unanswered" and the run says a later one is worth trying. A record last saved before the script wrote
     "unanswered" shows such a refusal only in its results. Web pages and --no-document skip this. For an opinion or
     documentation with a scholarly ID, no copy is searched for: a file that --add-file brings becomes its "document" in
     the same way and after the same check.
@@ -201,9 +201,9 @@ Notes for agents driving this script
     --replace, or sets the platform's environment variable.
   Etiquette: every service has a pace of its own, and none slows down another: saves in one store run at the same time, from
   separate commands, the works of --links and scripts that import this one, and a request waits only for the service it goes
-  to. Two pages or PDFs from one site are a random 25 to 50 seconds (SITE_PAUSE) apart, or the owner's interval for the
-  site, counted from the answer, the way a person opens one study after another there; a platform's API keeps the interval
-  below. When a service limits its requests (HTTP 429 or 503) and names the wait, in Retry-After or X-RateLimit-Retry-After,
+  to. Pages and PDFs from one site come one at a time, a random 25 to 50 seconds (SITE_PAUSE) apart, or the owner's interval
+  for the site, counted from the answer, the way a person opens one study after another there; a command that was stopped
+  before the answer holds its site for SITE_HOLD seconds at most. A platform's API keeps the interval below. When a service limits its requests (HTTP 429 or 503) and names the wait, in Retry-After or X-RateLimit-Retry-After,
   nothing on the store asks it sooner, and then the same request is sent again; a search for a copy first tries its other
   sources. When it names no wait, limits the first request after one too, or refuses with HTTP 403 or 503, the script sends it
   nothing more, in that run or a later one on the same store, until the owner allows it. The store's .study_services.json
@@ -244,6 +244,7 @@ import datetime
 import email.utils
 import hashlib
 import html.parser
+import http.client
 import json
 import os
 import queue
@@ -255,6 +256,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -322,6 +324,7 @@ BROWSER_TIMEOUT = 90  # seconds an arXiv API request through the browser gets
 # Seconds between two downloads of a page or a PDF from the same site, chosen at random each time like a person who opens one
 # study after another there; on 2026-12-21 arXiv refused the fifth of a run of saves 18 to 25 s apart. Other sites wait for nothing.
 SITE_PAUSE = (25.0, 50.0)
+SITE_HOLD = 300.0  # the most seconds that a page or a file keeps its site to itself before its answer, as when its command was stopped
 PAUSE_WAIT_MAX = 3600.0  # the longest wait for a service that limits its requests: a longer one ends the request at once, saying when
 STORE_LOCK = ".study_fetch.lock"  # in the store: held while a save reads which works there are and while it writes its files
 # In the store: each service's next free time, the owner's interval for it and its refusals, which every queue and every
@@ -565,6 +568,12 @@ class StudyError(Exception):
     True when the same request is worth sending again later."""
 
     temporary = False
+
+
+class Unreached(StudyError):
+    """A request that got no answer, as after a timeout, or a server's own failure, or one not sent to a service that is stopped."""
+
+    temporary = True
 
 
 class Refused(StudyError):
@@ -931,13 +940,13 @@ _unkept = []  # each (service, HTTP code) refused before that store was there to
 _keepers, _keeper_lock = [0, None], threading.Lock()   # the calls that keep to one store at the same time, and its folder
 _store_lock = threading.Lock()
 _store_turn, _holding = threading.Lock(), threading.local()   # the thread of this process that holds a store, see store_held
-_last_core = [0.0, "api.core.ac.uk"]  # when an API was last asked, and its name in SERVICES_FILE
+_last_core = [0.0, "api.core.ac.uk"]  # an API's name in SERVICES_FILE, and when a clock given to _reserve last had it asked
 _last_s2 = [0.0, "api.semanticscholar.org"]
 _last_crossref = [0.0, "api.crossref.org"]
 _last_openalex = [0.0, "api.openalex.org"]
 _last_openaire = [0.0, "api.openaire.eu"]
 _last_pubmed = [0.0, "eutils.ncbi.nlm.nih.gov"]
-_last_sites = {}  # by service, the same for each site that a page or a PDF came from
+_own_services, _own_lock = {}, threading.Lock()  # what SERVICES_FILE would hold, while this process keeps to no store
 _paused = {}  # each service that limits its requests: when the wait it named ends, in this process's seconds
 _turn_locks = {}  # by service: one thread of this process waits for its turn, the others behind it
 _waiting = threading.local()   # longest: how long this thread waits for a service that limits its requests, see longest_wait
@@ -954,18 +963,18 @@ def _blocked(err: OSError) -> bool:
 
 
 def http_get(url: str, label: str, accept: Optional[str] = None, timeout: float = 60, turn: Optional[Callable] = None,
-             site: Optional[bool] = None) -> Optional[bytes]:
+             site: bool = False) -> Optional[bytes]:
     """GET a URL and return its bytes, None on HTTP 404, or raise StudyError without echoing the URL. turn and site are as for
     _request."""
     answer = _request(url, label, accept, timeout=timeout, turn=turn, site=site)
     return None if answer is None else answer[0]
 
 
-def fetch_page(url: str, timeout: float = 60, site: bool = True) -> tuple:
-    """GET a web article and return (bytes, the address it was served from, the charset its headers declare). site is false
-    when the caller took the site's turn and counts it."""
+def fetch_page(url: str, timeout: float = 60, hold: Optional[str] = None) -> tuple:
+    """GET a web article and return (bytes, the address it was served from, the charset its headers declare). hold is as for
+    _request."""
     label = urllib.parse.urlsplit(url).hostname or "the site"
-    answer = _request(url, label, PAGE_ACCEPT, PAGE_MAX, timeout=timeout, site=site)
+    answer = _request(url, label, PAGE_ACCEPT, PAGE_MAX, timeout=timeout, site=True, hold=hold)
     if answer is None:
         raise StudyError("{0} has no page at that address (HTTP 404).".format(label))
     if len(answer[0]) > PAGE_MAX:
@@ -1028,9 +1037,7 @@ def check_service(url: str, known: bool = False) -> None:
             _stopped[service] = why
     why = _stopped.get(service)
     if why:
-        refusal = StudyError(why + ("." if why.endswith("allows it") else "; wait hours before one new request."))
-        refusal.temporary = True
-        raise refusal
+        raise Unreached(why + ("." if why.endswith("allows it") else "; wait hours before one new request."))
 
 
 @contextlib.contextmanager
@@ -1086,8 +1093,13 @@ def recorded_services(path: Path) -> dict:
 
 
 @contextlib.contextmanager
-def services(root: Path):
-    """The store's SERVICES_FILE as {service: entry}, read and written back under a lock; see service_entry."""
+def services(root: Optional[Path]):
+    """The store's SERVICES_FILE as {service: entry}, read and written back under a lock; see service_entry. Without a store, the
+    same for this process alone, which current_store puts into the store once there is one."""
+    if root is None:
+        with _own_lock:
+            yield _own_services
+        return
     root = opened_store(root)
     path = root / SERVICES_FILE
     with locked(root / (SERVICES_FILE + ".lock"), "{0} is held by another command.".format(path), 30.0):
@@ -1100,10 +1112,10 @@ def services(root: Path):
 
 def service_entry(entries: dict, name: str) -> dict:
     """A service's entry: the owner's interval or None, when it was last asked or answered, as text and in seconds, the time its
-    next request may start, the longest wait that the command that set this time allows, the limit it named (see rate_limited) and
-    its refusals."""
+    next request may start, the longest wait that the command that set this time allows, the page or file that is being asked for
+    (see take_turn), the limit it named (see rate_limited) and its refusals."""
     return entries.setdefault(name, {"interval": None, "last": None, "asked": 0.0, "next_at": 0.0, "longest": 0.0,
-                                     "limited": None, "refused": None, "refusals": []})
+                                     "held": None, "limited": None, "refused": None, "refusals": []})
 
 
 def read_services(root: Path) -> dict:
@@ -1156,19 +1168,17 @@ def rate_limited(url: str, code: int, seconds: Optional[float], sent: float) -> 
     request started, in time.monotonic's seconds: one that was on its way when the wait began says nothing new."""
     if code not in (429, 503) or seconds is None:
         return False
-    name, store, now = service_of(url), current_store(), time.time()
-    if store is None:
-        if sent >= _paused.get(name, float("inf")):
+    name, now = service_of(url), time.time()
+    with services(current_store()) as entries:
+        entry = service_entry(entries, name)
+        limit = entry.get("limited")
+        if limit and sent + now - time.monotonic() >= limit["until"]:
+            entry["limited"] = None   # it ended in a refusal, which the caller keeps
+            _paused.pop(name, None)
             return False
-    else:
-        with services(store) as entries:
-            entry = service_entry(entries, name)
-            limit = entry.get("limited")
-            if limit and sent + now - time.monotonic() >= limit["until"]:
-                return False
-            entry["limited"] = {"when": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)), "code": code,
-                                "until": max(now + seconds, limit["until"] if limit else 0.0),
-                                "seconds": max(seconds, limit["seconds"] if limit else 0.0)}
+        entry["limited"] = {"when": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)), "code": code,
+                            "until": max(now + seconds, limit["until"] if limit else 0.0),
+                            "seconds": max(seconds, limit["seconds"] if limit else 0.0)}
     _paused[name] = max(_paused.get(name, 0.0), time.monotonic() + seconds)
     return True
 
@@ -1179,10 +1189,9 @@ def limit_over(url: str, sent: float) -> None:
     if sent < _paused.get(name, float("inf")):
         return
     _paused.pop(name, None)
-    if current_store() is not None:
-        with services(_store[0]) as entries:
-            if service_entry(entries, name).get("limited") and entries[name]["limited"]["until"] <= time.time():
-                entries[name]["limited"] = None
+    with services(current_store()) as entries:
+        if service_entry(entries, name).get("limited") and entries[name]["limited"]["until"] <= time.time():
+            entries[name]["limited"] = None
 
 
 def longest_wait() -> float:
@@ -1205,18 +1214,22 @@ def interval_of(root: Optional[Path], name: str) -> tuple:
     return tuple((root is not None and read_services(root).get(name) or {}).get("interval") or SITE_PAUSE)
 
 
-def take_turn(root: Path, name: str, shortest: float, longest: Optional[float] = None,
-              told: Optional[Callable] = None) -> None:
+def take_turn(root: Optional[Path], name: str, shortest: float, longest: Optional[float] = None,
+              told: Optional[Callable] = None, hold: Optional[str] = None) -> None:
     """Wait for the next free time of the service that name, a host or a service, belongs to and take it in the store's
-    record; the turn after it starts at random from shortest to longest seconds later. The browser and an API can ask one service
-    at intervals of their own, so a turn also starts no sooner than shortest seconds after the service was last asked. A turn is
-    taken only as it starts: of several commands that waited for one time, one goes and the others wait again. A service that
-    refused a request, before or during a wait, gives no turn: that raises as check_service does. One that limits its requests gives
-    none before the time it named, and raises when that is further away than this thread waits. told is given the seconds
-    before each wait. A clock set back never makes a wait longer than this command, or the one that set the time, allows."""
+    record, or, with None, in this process's own until there is a store; the turn after it starts at random from shortest to
+    longest seconds later. The browser and an API can ask one service at intervals of their own, so a turn also starts no sooner
+    than shortest seconds after the service was last asked. A turn is taken only as it starts: of several commands that waited
+    for one time, one goes and the others wait again. A service that refused a request, before or during a wait, gives no turn:
+    that raises as check_service does. One that limits its requests gives none before the time it named, and raises when that is
+    further away than this thread waits. A page or a file gives hold, an ID of its own: from its turn on no other page or file
+    gets one at the service, until turn_ended is told its answer with that ID, or SITE_HOLD seconds have passed. told is given
+    the seconds before each wait. A clock set back never makes a wait longer than this command, or the one that set the time,
+    allows."""
     longest, address = shortest if longest is None else longest, "https://{0}/".format(name)
     name = service_of(address)
     while True:
+        root = current_store() if root is None else root   # another save can have made it during the wait
         with _turn_locks.setdefault(name, threading.RLock()):
             with services(root) as entries:
                 stop = (entries.get(name) or {}).get("refused")
@@ -1227,6 +1240,11 @@ def take_turn(root: Path, name: str, shortest: float, longest: Optional[float] =
                 entry["next_at"] = min(entry["next_at"], now + max(longest, entry.get("longest") or 0.0))
                 entry["asked"] = min(entry.get("asked") or 0.0, now)
                 wait, limit = max(entry["next_at"], entry["asked"] + shortest) - now, entry.get("limited")
+                held = entry.get("held") if hold else None
+                if held and held["id"] != hold:
+                    held["until"] = min(held["until"], now + SITE_HOLD)
+                    # Its answer can come at any moment, and this one is due no sooner than the shortest interval after that.
+                    wait = max(wait, min(held["until"] - now, max(shortest, 1.0)))
                 if limit:
                     limit["until"] = min(limit["until"], now + limit["seconds"])
                     # Kept for this process also when another one met the limit: the answer after it says whether it has ended.
@@ -1235,6 +1253,8 @@ def take_turn(root: Path, name: str, shortest: float, longest: Optional[float] =
                 if wait <= 0:
                     entry["last"], entry["asked"] = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)), now
                     entry["next_at"], entry["longest"] = now + random.uniform(shortest, longest), longest
+                    if hold:
+                        entry["held"] = {"id": hold, "until": now + SITE_HOLD}
                     return
             if told:
                 told(wait)
@@ -1244,14 +1264,17 @@ def take_turn(root: Path, name: str, shortest: float, longest: Optional[float] =
             time.sleep(wait)   # without the lock, so that a search with other sources is told at once
 
 
-def turn_ended(root: Path, name: str, shortest: float, longest: Optional[float] = None, ended: Optional[float] = None,
-               free: Optional[float] = None) -> None:
-    """Count a service's interval from its answer, so that a slow one never shortens it. ended is when the answer came and free
-    when the next request may start, for a caller that keeps both, so that telling it again after a stop changes nothing."""
+def turn_ended(root: Optional[Path], name: str, shortest: float, longest: Optional[float] = None, ended: Optional[float] = None,
+               free: Optional[float] = None, hold: Optional[str] = None) -> None:
+    """Count a service's interval from its answer, so that a slow one never shortens it, and end the hold that take_turn was given.
+    ended is when the answer came and free when the next request may start, for a caller that keeps both, so that telling it again
+    after a stop changes nothing; both are 0 for a page that was never asked for."""
     ended = time.time() if ended is None else ended
     free = ended + random.uniform(shortest, longest or shortest) if free is None else free
     with services(root) as entries:
         entry = service_entry(entries, service_of("https://{0}/".format(name)))
+        if (entry.get("held") or {}).get("id") == hold:
+            entry["held"] = None
         entry["asked"] = max(entry.get("asked") or 0.0, ended)
         if free > entry["next_at"]:
             entry["next_at"], entry["longest"] = free, longest or shortest
@@ -1266,13 +1289,25 @@ def use_store(root: Optional[Path], make: bool = True, later: Optional[Path] = N
 
 def current_store() -> Optional[Path]:
     """The store whose record of services this process keeps to now, or None: the one that use_store named, also when that was
-    not there yet and this run's first save or another project has made it since. The refusals met until then go into it."""
+    not there yet and this run's first save or another project has made it since. The refusals met until then go into it, and so do
+    the turns that this process took."""
     with _store_lock:
         if _store[0] is None and _store[2] is not None and _store[2].is_dir() and not _is_link(_store[2]):
             while _unkept:
                 keep_refusal(_store[2], _unkept[0][0], "http-{0}".format(_unkept[0][1]), "a request of study_fetch.py")
                 del _unkept[0]
             _store[0], _store[2] = _store[2], None
+        if _store[0] is not None and _own_services:
+            with services(_store[0]) as entries, _own_lock:
+                for name, own in _own_services.items():
+                    entry = service_entry(entries, name)
+                    if own["asked"] > (entry.get("asked") or 0.0):
+                        entry["last"] = own["last"]
+                    for key in ("asked", "next_at", "longest"):
+                        entry[key] = max(entry.get(key) or 0.0, own[key])
+                    for key in ("held", "limited"):   # the one that ends last
+                        entry[key] = max(entry.get(key), own[key], key=lambda one: one["until"] if one else 0.0)
+                _own_services.clear()
         return _store[0]
 
 
@@ -1328,25 +1363,27 @@ def keeping_to(root: Path, plan: bool = False):
 
 def _request(url: str, label: str, accept: Optional[str] = None, limit: Optional[int] = None,
              extra: Optional[dict] = None, timeout: float = 60, data: Optional[bytes] = None,
-             turn: Optional[Callable] = None, site: Optional[bool] = None) -> Optional[tuple]:
+             turn: Optional[Callable] = None, site: bool = False, hold: Optional[str] = None) -> Optional[tuple]:
     """Send one request and return (bytes, the address that answered, its charset), or None on HTTP 404. A service that limits its
     requests and names the wait is asked again after it, once (see rate_limited): turn waits for a platform's next turn, after
-    the caller took the first. site is true for a page or a file, which takes its site's turn here, false for one whose caller
-    took that turn and counts it, and None for a platform's request."""
-    url = ascii_address(url)
-    if site:
-        site_turn(url)
+    the caller took the first. site is true for a page or a file, which takes its site's turn here and keeps the site to itself
+    until the answer; hold is the ID of the turn when the caller took it (see take_turn) and counts the answer itself."""
+    url, counted = ascii_address(url), site and hold is None
+    if counted:
+        hold = os.urandom(4).hex()
+        site_turn(url, hold)
     while True:
-        sites = None if site is None else {service_of(url)}   # those that a page's request asked, each redirect's too
+        trip, again = types.SimpleNamespace(sites=[service_of(url)] if site else None, hold=hold, sent=0.0), False
         try:
-            return _send(url, label, accept, limit, extra, timeout, data, sites)
+            return _send(url, label, accept, limit, extra, timeout, data, trip)
         except Limited as err:
-            if turn is None and site is None:
+            if turn is None and not site:
                 raise err.refusal
+            again = True
         finally:
-            for name in sites if site else ():
-                site_ended(name)
-        turn() if turn is not None else site_turn(url)
+            if site and (counted or again or len(trip.sites) > 1):   # the caller knows only the site it asked
+                site_ended(trip.sites[-1], hold)
+        turn() if turn is not None else site_turn(url, hold)
 
 
 class Limited(Exception):
@@ -1358,23 +1395,24 @@ class Limited(Exception):
 
 
 def _send(url: str, label: str, accept: Optional[str], limit: Optional[int], extra: Optional[dict], timeout: float,
-          data: Optional[bytes], sites: Optional[set]) -> Optional[tuple]:
-    """One attempt of _request."""
+          data: Optional[bytes], trip: types.SimpleNamespace) -> Optional[tuple]:
+    """One attempt of _request. trip goes along over each redirect: sites are the services asked for a page so far, None for a
+    platform's request, hold is as for take_turn, and sent is when the last one was asked, in time.monotonic's seconds."""
     check_service(url)
     request = urllib.request.Request(url, data=data, headers=dict(
         HEADERS, **({"Accept": accept} if accept else {}), **({"Content-Type": "application/json"} if data else {})))
-    request.sites = sites
+    request.trip = trip
     for name, value in (extra or {}).items():
         request.add_unredirected_header(name, value)  # an Authorization header never follows a redirect elsewhere
-    sent = time.monotonic()
+    trip.sent = time.monotonic()
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _opener.open(request, timeout=timeout) as response:
             data = response.read() if limit is None else response.read(limit + 1)
-            limit_over(response.geturl(), sent)
+            limit_over(response.geturl(), trip.sent)
             return data, response.geturl(), response.headers.get_content_charset()
     except urllib.error.HTTPError as err:
         if err.code not in (403, 429, 503):
-            limit_over(err.geturl() or url, sent)
+            limit_over(err.geturl() or url, trip.sent)
         if err.code == 404:
             return None
         headers, at = err.headers or {}, err.geturl() or url  # the address that answered, after any redirect
@@ -1383,19 +1421,16 @@ def _send(url: str, label: str, accept: Optional[str], limit: Optional[int], ext
             refusal = Refused("{0} is limiting this IP address (HTTP 429){1}; wait before the next request.".format(
                 label, " until " + until if until else "") if err.code == 429 else "{0} request failed (HTTP {1}).".format(
                     label, err.code), err.code, retry_seconds(headers), at)
-            if rate_limited(at, err.code, refusal.retry_after, sent):
+            if rate_limited(at, err.code, refusal.retry_after, trip.sent):
                 raise Limited(refusal)
             stop_service(at, err.code)
             raise refusal
-        raise StudyError("{0} request failed (HTTP {1}).".format(label, err.code))
-    except urllib.error.URLError as err:
-        if isinstance(err.reason, OSError) and _blocked(err.reason):
-            raise StudyError("Socket blocked (WinError 10013 / EACCES) for {0}.".format(sys.executable))
-        raise StudyError("Network error reaching {0}: {1}".format(label, err.reason))
-    except OSError as err:
-        if _blocked(err):
-            raise StudyError("Socket blocked (WinError 10013 / EACCES) for {0}.".format(sys.executable))
-        raise StudyError("Network error reaching {0}: {1}".format(label, err))
+        raise (Unreached if err.code >= 500 or err.code == 408 else StudyError)("{0} request failed (HTTP {1}).".format(label, err.code))
+    except (OSError, http.client.HTTPException) as err:   # also an answer that breaks off
+        why = err.reason if isinstance(err, urllib.error.URLError) else err
+        if isinstance(why, OSError) and _blocked(why):
+            raise Unreached("Socket blocked (WinError 10013 / EACCES) for {0}.".format(sys.executable))
+        raise Unreached("Network error reaching {0}: {1}".format(label, why))
 
 
 def retry_seconds(headers) -> Optional[float]:
@@ -1422,57 +1457,43 @@ def _iso_time(value: str) -> datetime.datetime:
 
 
 def _reserve(last: list, interval: float, sleep: Optional[Callable], clock: Optional[Callable],
-             longest: Optional[float] = None) -> None:
+             longest: Optional[float] = None, hold: Optional[str] = None) -> None:
     """Wait for this caller's turn: turns start at least interval seconds apart, or a random time from interval to longest, however
     many threads ask, and however many commands on the store that use_store names. A service that refused a request is not
-    waited for, and one that limits its requests is not asked before the time it named."""
+    waited for, and one that limits its requests is not asked before the time it named. hold is as for take_turn."""
     name = service_of("https://{0}/".format(last[1])) if len(last) > 1 else ""
     if name:
         check_service("https://{0}/".format(last[1]))
-    apart = random.uniform(interval, longest) if longest else interval
-    if name and sleep is None and clock is None and current_store() is not None:
-        if last[0]:  # a request of this process from before the store was there
-            time.sleep(max(limit_left(name), last[0] + apart - time.monotonic()))
-        take_turn(_store[0], last[1], interval, longest, told=lambda wait: wait <= interval and not longest or print(
-            "waiting {0:.0f} s before the next request to {1}".format(wait, last[1]), file=sys.stderr, flush=True))
+    if name and sleep is None and clock is None:
+        take_turn(current_store(), last[1], interval, longest, told=lambda wait: wait <= interval and not longest or print(
+            "waiting {0:.0f} s before the next request to {1}".format(wait, last[1]), file=sys.stderr, flush=True), hold=hold)
         return
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     with _pace_lock:
         now = clock()
-        start = max(now + limit_left(name), last[0] + apart if last[0] else now)
+        start = max(now + limit_left(name), last[0] + interval if last[0] else now)
         last[0] = start
     if start > now:
         sleep(start - now)
 
 
-def last_of(name: str) -> list:
-    """When this process last asked a service, whose platform's API and pages share one record."""
-    if not _last_sites:
-        _last_sites.update({service_of("https://{0}/".format(last[1])): last for last in (
-            _last_core, _last_s2, _last_crossref, _last_openalex, _last_openaire, _last_pubmed)})
-    return _last_sites.setdefault(name, [0.0, name])
-
-
-def site_turn(url: str) -> None:
-    """Wait until the site that url belongs to may send the next page or file: interval_of's seconds after the last one, whatever
-    other sites do meanwhile. doi.org holds no page and only sends a request on, to a site that has its own turn (see
-    UnrequestedRedirects), so its requests are spaced as Crossref's are."""
+def site_turn(url: str, hold: Optional[str] = None) -> None:
+    """Wait until the site that url belongs to may send the next page or file: interval_of's seconds after the last one was
+    answered, whatever other sites do meanwhile. doi.org holds no page and only sends a request on, to a site that has its own
+    turn (see UnrequestedRedirects), so its requests are spaced as Crossref's are. hold is as for take_turn."""
     name = service_of(url)
     if name == "doi.org":
-        _reserve(last_of(name), CROSSREF_INTERVAL, None, None)
+        _reserve([0.0, name], CROSSREF_INTERVAL, None, None)
     else:
         shortest, longest = interval_of(current_store(), name)
-        _reserve(last_of(name), shortest, None, None, longest)
+        _reserve([0.0, name], shortest, None, None, longest, hold)
 
 
-def site_ended(name: str) -> None:
-    """Count a site's seconds from its answer, so that a slow one never shortens them."""
-    if name == "doi.org":
-        return
-    if current_store() is None:
-        last_of(name)[0] = time.monotonic()
-    else:
-        turn_ended(_store[0], name, *interval_of(_store[0], name))
+def site_ended(name: str, hold: Optional[str] = None) -> None:
+    """Count a site's seconds from its answer, so that a slow one never shortens them, and let the next page have the site."""
+    if name != "doi.org":
+        store = current_store()
+        turn_ended(store, name, *interval_of(store, name), hold=hold)
 
 
 def is_arxiv_address(url: str) -> bool:
@@ -1959,26 +1980,35 @@ def tried_entry(label: str, url: str, why: str) -> dict:
 class UnrequestedRedirects(urllib.request.HTTPRedirectHandler):
     """Follow a redirect only to an address the script requests: one to ScienceDirect, ResearchGate or arXiv, or to a
     service that refused an earlier request, is not followed, and the request ends with why. One to another service first waits
-    for that service's turn, a page's as site_turn has it and a DOI's record as Crossref's requests do."""
+    for that service's turn, a page's as site_turn has it and a DOI's record as Crossref's requests do. The one that sent the
+    request on has answered, so its own interval counts from then; when it is asked again within the same page, it has no second
+    turn."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        trip = getattr(req, "trip", None) or types.SimpleNamespace(sites=None, hold=None, sent=time.monotonic())
+        limit_over(req.full_url, trip.sent)
         why = "" if is_arxiv_help(newurl) else unrequested(newurl)
         if why:
             raise UnrequestedRedirect(req.full_url, newurl, why)
         check_service(newurl)
-        name, sites = service_of(newurl), getattr(req, "sites", None)
+        name, before = service_of(newurl), service_of(req.full_url)
         moved = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if moved is not None:
-            moved.sites = sites
-        if name != service_of(req.full_url) and (sites is None or name not in sites):
+        if name != before:
             if fp is not None:
                 fp.close()   # the wait can take long
-            if sites is None:
-                _reserve(last_of(name), CROSSREF_INTERVAL, None, None)
+            if trip.sites is None:
+                _reserve([0.0, name], CROSSREF_INTERVAL, None, None)
             else:
-                site_turn(newurl)
-                sites.add(name)
+                site_ended(before, trip.hold)
+                if name not in trip.sites:
+                    site_turn(newurl, trip.hold)
+                trip.sites.append(name)
+        if moved is not None:
+            moved.trip, trip.sent = trip, time.monotonic()
         return moved
+
+
+_opener = urllib.request.build_opener(UnrequestedRedirects)  # sends every request, also for a program that imports this module
 
 
 def document_sources(ids: dict, arxiv_meta: dict, openalex: dict) -> tuple:
@@ -2336,7 +2366,7 @@ def find_document(ids: dict, arxiv_meta: dict, openalex: dict, links: tuple = ()
 
     def search(stages: list, links: tuple) -> Optional[tuple]:
         declared = []
-        for source, want in stages:
+        for source, want in [*stages, ([], "pdf")]:   # the last one takes the PDFs that a page put off until now declares
             urls = addresses(source, want)
             if want == "pdf":  # the PDFs refused landing pages declared follow the source's own PDFs
                 urls, declared = list(urls) + declared, []
@@ -2592,13 +2622,14 @@ def summaries_without_body(root: Path) -> list:
     """Every stored study, opinion and documentation page whose summary holds front matter only, or is missing, as
     (the summary's path beneath the store, the work's title), in path order: the works still to read."""
     found = []
-    for tree in TREES.values():
-        for folder in work_folders(root / tree):
-            for record_path in record_files(folder):
-                record = json.loads(record_path.read_text(encoding="utf-8"))
-                summary = folder / "SUMMARY_{0}.md".format(record["id"])
-                if not summary.is_file() or not split_summary(summary.read_text(encoding="utf-8")).strip():
-                    found.append((summary.relative_to(root).as_posix(), record.get("title") or ""))
+    with store_held(root):
+        for tree in TREES.values():
+            for folder in work_folders(root / tree):
+                for record_path in record_files(folder):
+                    record = json.loads(record_path.read_text(encoding="utf-8"))
+                    summary = folder / "SUMMARY_{0}.md".format(record["id"])
+                    if not summary.is_file() or not split_summary(summary.read_text(encoding="utf-8")).strip():
+                        found.append((summary.relative_to(root).as_posix(), record.get("title") or ""))
     return sorted(found)
 
 
@@ -2875,7 +2906,8 @@ def gather_web(identifier: dict, page_path: Optional[str], choice: Optional[str]
                page_from: Optional[dict] = None) -> dict:
     """Read a web article from its address or from a page saved earlier; nothing is written here. choice is
     --page-address, as page_url takes it. page_from says what is known about a saved page: "served", the address that
-    answered, "charset", which its headers declared, and "sha256", its digest when it was checked."""
+    answered, "charset", which its headers declared, "sha256", its digest when it was checked, and "check", what the page was
+    compared with, for the record's document_check."""
     fetched = {"arxiv_xml": None, "arxiv": None, "openalex_raw": None, "openalex": None, "csl": None}
     if page_path is not None:
         source = Path(page_path)
@@ -3272,6 +3304,11 @@ def _save_one(value: str, out_dir: Path, answers: dict, field: Optional[str] = N
     # record needs from OpenAlex, arXiv, doi.org or the page is read into it, and those lookups are not kept.
     writes = []
     if web:
+        shown = next((f.get("sha256") for f in record["files"] if f["name"] == record.get("document")), None)
+        if (page_from or {}).get("check"):
+            record["document_check"] = dict(page_from["check"], checked=today)
+        elif shown != sha256_bytes(fetched["page_raw"]):   # the check was of another page than this one
+            record.pop("document_check", None)
         writes.append(("{0}.page.html".format(folder_id), fetched["page_raw"], fetched["page_origin"]))
         record["document"] = "{0}.page.html".format(folder_id)
     record_name = folder_id + RECORD_SUFFIXES[new_kind]
@@ -3610,7 +3647,6 @@ def main(argv=None) -> int:
 
 
 def run_command(argv: Optional[list]) -> int:
-    urllib.request.install_opener(urllib.request.build_opener(UnrequestedRedirects))
     parser = argparse.ArgumentParser(description="Save one study, opinion or documentation page into the research store.")
     parser.add_argument("study", nargs="?",
                         help="arXiv ID, DOI, OpenAlex, PMC or PubMed ID, bare or as a URL, or a web article's address")
@@ -3795,7 +3831,7 @@ def run_self_test(work: Path) -> int:
     """Run the self-test offline, with cases that must pass and cases that must be refused, in an approved folder."""
     import email.message
     import io
-    import types
+    import itertools
     from unittest import mock
 
     real_browser_page = _browser_page  # the browser checks drive the real function against a fake Playwright
@@ -3891,7 +3927,7 @@ def run_self_test(work: Path) -> int:
         _last_pubmed[0] = 0.0
         _stopped.clear()
         _paused.clear()
-        _last_sites.clear()
+        _own_services.clear()
         _arxiv_cache.clear()
         _core_cache.clear()
         _s2_cache.clear()
@@ -4828,7 +4864,7 @@ def run_self_test(work: Path) -> int:
             return ""
         _stopped.clear()
         _last_s2[0] = 0.0
-        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open), \
+        with mock.patch.object(_opener, "open", side_effect=fake_open), \
                 mock.patch.object(module, "platform_key", return_value=""):
             _on_refusal[0] = lambda service, code: told.append((service, code))
             try:
@@ -5068,9 +5104,10 @@ def run_self_test(work: Path) -> int:
             response = mock.MagicMock()
             response.__enter__.return_value = response
             response.read.return_value, response.geturl.return_value = said, getattr(request, "at", request.full_url)
+            response.headers.get_content_charset.return_value = "utf-8"
             return response
         clear()
-        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open), \
+        with mock.patch.object(_opener, "open", side_effect=fake_open), \
                 mock.patch.object(time, "sleep", side_effect=lambda seconds: moved.__setitem__(0, moved[0] + seconds)), \
                 mock.patch.object(time, "time", side_effect=lambda: begun + moved[0]), \
                 mock.patch.object(time, "monotonic", side_effect=lambda: 1000 + moved[0]), \
@@ -5082,7 +5119,7 @@ def run_self_test(work: Path) -> int:
                 clear()
 
     def clear() -> None:
-        for kept in (_stopped, _paused, _last_sites):
+        for kept in (_stopped, _paused, _own_services):
             kept.clear()
         for last in (_last_core, _last_s2, _last_crossref, _last_openalex, _last_openaire, _last_pubmed, _last_arxiv):
             last[0] = 0.0
@@ -5127,9 +5164,7 @@ def run_self_test(work: Path) -> int:
                             and gap("https://doi.org/c.test/1", "https://doi.org/b.test/2") == 10 and backs[-4:] == [0] * 4)
                 before = sent[-1][0]
                 request = urllib.request.Request("https://doi.org/10.5555/x")   # a DOI's record: its agency's own interval
-                last_of("crossref.org")[0] = time.monotonic() if store is None else 0.0
-                if store:
-                    turn_ended(store, "crossref.org", CROSSREF_INTERVAL)
+                turn_ended(store, "crossref.org", CROSSREF_INTERVAL)
                 begun = time.monotonic()
                 UnrequestedRedirects().redirect_request(request, None, 302, "Found", {}, "https://api.crossref.org/x")
                 kept.append(0.2 < time.monotonic() - begun <= CROSSREF_INTERVAL + 0.1)
@@ -5249,17 +5284,210 @@ def run_self_test(work: Path) -> int:
                 and outcomes[3][0] is None and outcomes[3][1] < 130 and len(outcomes[3][2]) == 1
                 and isinstance(outcomes[3][2][0], Unanswered) and not hasattr(_waiting, "longest"))
 
-    @check("limit_of_redirect", "a page whose redirect leads to a site that limits its requests is asked for again after that site's wait")
+    @check("limit_of_redirect", "a page whose redirect leads to a site that limits its requests is asked for again after that site's wait, "
+                                "and a second limit right after the wait stops that site; the one that sent the request on has "
+                                "answered, so its own limit is over")
     def _():
-        limits = [True]
+        limits, asked = [], []
 
         def answer(request, moved):
+            if request.full_url in first:
+                return first.pop(request.full_url)
             UnrequestedRedirects().redirect_request(request, None, 302, "Found", {}, "https://k.test/1")
             request.at = "https://k.test/1"
+            asked.append(moved[0])
             return (429, {"Retry-After": "300"}) if limits and limits.pop() else b"page"
+        results = []
+        for store in (temporary / "redirect-limit", None):
+            for address, count in (("https://doi.org/10.5555/k", 1), ("https://doi.org/10.5555/k", 2), ("https://j.test/1", 1)):
+                first = {"https://j.test/1": (503, {"Retry-After": "40"})}
+                limits[:], asked[:] = [True] * count, []
+                with served_by(answer) as sent, mock.patch.object(random, "uniform", side_effect=min):
+                    if store:
+                        store.mkdir(exist_ok=True)
+                        (store / SERVICES_FILE).unlink(missing_ok=True)
+                        use_store(store)
+                    try:
+                        got = fetch_page(address)[0]
+                    except Refused as err:
+                        got = err.at
+                    with services(current_store()) as entries:
+                        results.append((got, len(sent), [round(moment) for moment in asked], sorted(_stopped), sorted(_paused),
+                                        [name for name, entry in sorted(entries.items()) if entry["limited"] or entry["held"]]))
+        return results == [(b"page", 2, [0, 300], [], [], []), ("https://k.test/1", 2, [0, 300], ["k.test"], [], []),
+                           (b"page", 3, [40, 340], [], [], [])] * 2
+
+    @check("site_held", "a page has its site to itself until its answer, however slow: the next one's pause counts from then, in this "
+                        "process alone too; a request of the site's API does not wait for it, and one that is never told as answered "
+                        "holds the site five minutes at most, also when the clock is set back")
+    def _():
+        results = []
+        for store in (temporary / "held-site", None):
+            if store:
+                store.mkdir()
+            with served_by(lambda *_: b"") as sent:
+                use_store(store)
+                begun, real = time.time(), time.sleep
+                since = lambda: round(time.time() - begun)
+                take_turn(store, "s.test", 10, 10, hold="one")
+                take_turn(store, "api.s.test", 2)   # an API's requests may overlap: after the last turn's 10 seconds
+                api, waits = since(), []
+
+                def meanwhile(seconds: float) -> None:
+                    waits.append(seconds)
+                    real(seconds)
+                    if since() >= 42 and len(told) == 0:
+                        told.append(since())
+                        turn_ended(store, "s.test", 10, hold="another")   # not this page's
+                    elif since() >= 80 and len(told) == 1:
+                        told.append(since())
+                        turn_ended(store, "s.test", 10, hold="one")
+                told = []
+                with mock.patch.object(time, "sleep", side_effect=meanwhile):
+                    take_turn(store, "www.s.test", 10, 10, hold="two")
+                second = since()
+                take_turn(store, "s.test", 0, hold="two")   # the holder itself
+                own = since() - second
+                take_turn(store, "s.test", 0, hold="three")
+                forgotten = since() - second
+                with services(store) as entries:
+                    entries["s.test"]["held"]["until"] += 9e6
+                before = since()
+                take_turn(store, "s.test", 0, hold="four")
+                results.append((api, second - told[1] == 10 and told[1] >= 80, own, forgotten, since() - before))
+        return results == [(10, True, 10, SITE_HOLD + 10, SITE_HOLD)] * 2
+
+    @check("page_holds_its_site", "a page's request has each site to itself while that one answers, over a redirect too, and leaves none held; "
+                                  "a caller that took the first turn counts that site itself")
+    def _():
+        holds, results = [], []
+
+        def held() -> dict:
+            with services(current_store()) as entries:
+                return {name: entry["held"]["id"] for name, entry in entries.items() if entry["held"]}
+
+        def answer(request, moved):
+            holds.append(held())
+            UnrequestedRedirects().redirect_request(request, None, 302, "Found", {}, "https://b.test/1")
+            holds.append(held())
+            request.at = "https://b.test/1"
+            return b"page"
         with served_by(answer) as sent:
-            got = fetch_page("https://doi.org/10.5555/k")
-        return got[0] == b"page" and len(sent) == 2 and sent[0][0] == 0 and sent[1][0] < 60 and not _stopped
+            fetch_page("https://a.test/1")
+            alone = [list(entry) for entry in holds] == [["a.test"], ["b.test"]] and not held()
+            holds.clear()
+            take_turn(None, "c.test", 1, hold="mine")
+            with mock.patch.object(module, "turn_ended", side_effect=turn_ended) as ended:
+                fetch_page("https://c.test/1", hold="mine")
+                results = [call.args[1] for call in ended.call_args_list]
+            called = holds == [{"c.test": "mine"}, {"b.test": "mine"}] and not held()
+            holds.clear()
+            with mock.patch.object(UnrequestedRedirects, "redirect_request"), \
+                    mock.patch.object(module, "turn_ended", side_effect=turn_ended) as ended:   # an answer without a redirect
+                take_turn(None, "d.test", 1, hold="mine")
+                fetch_page("https://d.test/1", hold="mine")
+                kept = held() == {"d.test": "mine"} and not ended.call_args_list
+        return alone and called and kept and results == ["c.test", "b.test"]
+
+    @check("hold_moved_in", "a page that is on its way when the store appears keeps its site there")
+    def _():
+        store = temporary / "hold-moved-in"
+        with served_by(lambda *_: b"") as sent:
+            use_named_store(store, False)
+            take_turn(None, "t.test", 10, 10, hold="one")
+            store.mkdir()
+            current_store()
+            return read_services(store)["t.test"]["held"]["id"] == "one"
+
+    @check("turns_moved_in", "the turns, the page under way and the limit that a process kept before its store was there go into it, and so "
+                             "does one taken while a request waited")
+    def _():
+        store = temporary / "moved-in"
+        with served_by(lambda *_: b"") as sent:
+            use_named_store(store, False)
+            begun, real = time.time(), time.sleep
+            take_turn(None, "t.test", 10, 10, hold="one")
+            rate_limited("https://u.test/", 429, 600.0, time.monotonic())
+            alone = not store.exists()
+
+            def meanwhile(seconds: float) -> None:
+                real(seconds)
+                if not store.exists():
+                    store.mkdir()
+                    keep_refusal(store, "v.test", "captcha", "another queue's")
+                    with services(store) as entries:   # another command took a later turn there
+                        service_entry(entries, "t.test").update(next_at=begun + 400, longest=400.0)
+            with mock.patch.object(time, "sleep", side_effect=meanwhile):
+                take_turn(None, "t.test", 10, 10, hold="two")
+            waited, entries = round(time.time() - begun), read_services(store)
+        return (alone and waited == 400 and entries["t.test"]["held"]["id"] == "two" and entries["t.test"]["last"]
+                and entries["u.test"]["limited"]["code"] == 429 and entries["v.test"]["refused"] and not _own_services)
+
+    @check("no_answer_is_no_result", "a site that does not answer in time, breaks off or fails itself leaves the search incomplete, as "
+                                     "its refusal does; a page that is gone does not")
+    def _():
+        errors = [TimeoutError("timed out"), urllib.error.URLError(TimeoutError("timed out")), http.client.IncompleteRead(b"half"),
+                  ConnectionResetError("reset"), urllib.error.URLError(PermissionError(13, "blocked"))]
+        codes, kinds = [500, 502, 408, 404, 410, 401], []
+
+        def fails(request, timeout=0):
+            if errors:
+                raise errors.pop(0)
+            raise urllib.error.HTTPError(request.full_url, codes.pop(0), "no", {}, None)
+        clear()
+        with mock.patch.object(_opener, "open", side_effect=fails), mock.patch.object(module, "site_turn"), \
+                mock.patch.object(module, "site_ended"):
+            while errors or codes:
+                kinds.append(isinstance(fetch_document("OpenAlex", "https://w.test/a.pdf", "pdf")[1], Unanswered))
+        clear()
+        return kinds == [True] * 8 + [False] * 3
+
+    @check("put_off_page_pdf", "a page that was left for the end because its site limited its requests, and that then names its PDF, leads "
+                               "to that PDF")
+    def _():
+        limits = [True]
+        landing_page = page("<title>Valuable Virality</title><meta name='citation_pdf_url' content='https://y.test/a.pdf'>")
+
+        def answer(request, moved):
+            if request.full_url.endswith(".pdf"):
+                return fixture_pdf
+            return (429, {"Retry-After": "600"}) if limits and limits.pop() else landing_page
+        with served_by(answer) as sent:
+            found, tried = find_document({}, {}, {"locations": [{"is_oa": True, "landing_page_url": "https://x.test/a"}]})
+            limits.append(True)
+            linked, _ = find_document({}, {}, {}, (("Bing link", "https://z.test/a"),))
+        return ([one and one[2] for one in (found, linked)] == ["https://y.test/a.pdf"] * 2 and len(tried) == 1
+                and [address for _, address in sent] == ["https://x.test/a"] * 2 + ["https://y.test/a.pdf"]
+                + ["https://z.test/a"] * 2 + ["https://y.test/a.pdf"])
+
+    @check("redirects_guarded", "every request, also of a program that only imports this module, goes through the redirect rules")
+    def _():
+        return any(isinstance(handler, UnrequestedRedirects) for handler in _opener.handlers)
+
+    @check("summaries_read_whole", "the list of works without a summary is read while no save writes")
+    def _():
+        store, held = temporary / "summary-scan", []
+        store.mkdir()
+        (store / STORE_LOCK).write_bytes(b"")
+        with mock.patch.object(module, "work_folders", side_effect=lambda _: held.append(_holding.store) or []):
+            return summaries_without_body(store) == [] and held == [store] * len(TREES)
+
+    @check("web_check_kept", "a web page's record holds what a caller compared the page with, until another page takes its place")
+    def _():
+        root, saved = temporary / "web-check", temporary / "web-check.html"
+        words = page("<title>Icons that work</title><meta property='og:type' content='article'>")
+        address, checks_ = "https://design.example.test/icons", []
+
+        def save(data: bytes, check: Optional[dict]) -> None:
+            saved.write_bytes(data)
+            record = run(web_network({}), lambda: save_study(address, root, page=str(saved), kind="documentation",
+                                                             field="computer_science/software", page_from={"check": check}))["record"]
+            checks_.append(record.get("document_check"))
+        save(words, {"verdict": "unsure", "why": ["x"], "confirmed": "the owner: yes"})
+        save(words, None)
+        save(words + b"<p>new</p>", None)
+        return (checks_[0] == checks_[1] and checks_[2] is None
+                and {"verdict": "unsure", "confirmed": "the owner: yes"}.items() <= checks_[0].items() and checks_[0]["checked"])
 
     @check("saves_at_once", "saves in one store run at the same time and still give each work one folder and each folder one work, "
                             "and a store that is a link is refused with nothing written through it")
@@ -5534,17 +5762,17 @@ def run_self_test(work: Path) -> int:
     @check("store_made_meanwhile", "a run whose store is not there yet keeps to it as soon as it is: a refusal met before goes into it, and "
                                    "one that another command records there stops this run's next request")
     def _():
-        store, asked, waits, clock = temporary / "made-meanwhile", [], [], [100.0]
+        store, asked, waits, begun = temporary / "made-meanwhile", [], [], time.time()
 
         def fake_open(request, timeout=60):
             asked.append(request.full_url)
             raise urllib.error.HTTPError(request.full_url, 403, "Refused", {}, None)
         _stopped.clear()
         _unkept.clear()
-        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open), mock.patch.object(time, "sleep", side_effect=waits.append), \
-                mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]):
+        with mock.patch.object(_opener, "open", side_effect=fake_open), mock.patch.object(time, "sleep", side_effect=waits.append), \
+                mock.patch.object(time, "time", side_effect=lambda: begun + sum(waits)):
+            _own_services.clear()
             use_named_store(store, False)
-            _last_openaire[0] = 0.0
             _reserve(_last_openaire, OPENAIRE_INTERVAL, None, None)
             first = raises(lambda: _request("https://one.example.test/a", "the site"), "HTTP 403") and not store.exists()
             store.mkdir()   # this run's first save, or another project
@@ -5560,9 +5788,8 @@ def run_self_test(work: Path) -> int:
             end_store()
         planned = planned and "HTTP 403" not in read_services(plan)["example.test"]["refused"]["note"] and _store == [None, True, None]
         _stopped.clear()
-        _last_openaire[0] = 0.0
         return (first and second and asked == ["https://one.example.test/a"] * 2 and len(entries["example.test"]["refusals"]) == 1 and not _unkept
-                and waits[:1] == [OPENAIRE_INTERVAL] and "openaire.eu" in entries and planned)
+                and [round(seconds, 3) for seconds in waits] == [OPENAIRE_INTERVAL] and "openaire.eu" in entries and planned)
 
     @check("own_interval", "a command waits out its own interval after a service was last asked or answered, also when the one that "
                            "asked it takes a shorter one, and so does a plan; an answer told again after a stop moves nothing")
@@ -5598,9 +5825,14 @@ def run_self_test(work: Path) -> int:
             moved[0] += 60
             turn_ended(store, "openaire.eu", 2, 3, ended, ended + 200)
             again = read_services(store) == once
+            with services(store) as entries:   # the owner made it longer since the last page
+                service_entry(entries, "page.test").update(interval=[100, 120], asked=time.time(), next_at=time.time())
+            waits[:] = []
+            site_turn("https://page.test/x")
+            longer = 99 < sum(waits) <= 100
         use_store(None)
         _last_openaire[0] = 0.0
-        return (all(OPENAIRE_INTERVAL - 1 < seconds <= OPENAIRE_INTERVAL for seconds in (after_turn, after_answer)) and not earlier and again)
+        return longer and (all(OPENAIRE_INTERVAL - 1 < seconds <= OPENAIRE_INTERVAL for seconds in (after_turn, after_answer)) and not earlier and again)
 
     @check("imported_calls", "a program that imports this module and never names the store sends nothing to a service that the store "
                              "holds as refused, and what it named before stays named after")
@@ -5616,7 +5848,7 @@ def run_self_test(work: Path) -> int:
             asked.append(request.full_url)
             raise urllib.error.HTTPError(request.full_url, 403, "Refused", {}, None)
         told, stopped = [], []
-        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open), mock.patch.object(module, "browser_get", side_effect=fake_open), \
+        with mock.patch.object(_opener, "open", side_effect=fake_open), mock.patch.object(module, "browser_get", side_effect=fake_open), \
                 mock.patch.object(module, "platform_key", return_value=""), mock.patch.object(time, "sleep"):
             for call in (lambda: save_study("10.5555/new", store), lambda: save_study("10.5555/new", store, plan=True),
                          lambda: save_linked(links, store), lambda: prefetch(["10.5555/new"], store), lambda: prefetch_arxiv(["2609.26532"], store)):
@@ -5674,12 +5906,14 @@ def run_self_test(work: Path) -> int:
 
         def hurried(call: Callable) -> None:
             _waiting.longest = 0.0
-            told.append(raises(call, "asks for none before") and not go.is_set())
+            told.append(raises(call, "asks for none before"))
 
-        def at_once(call: Callable) -> None:   # one that waited too would end only after go
+        def at_once(call: Callable) -> threading.Thread:   # one that waits too ends only after go
             hasty = threading.Thread(target=hurried, args=(call,))
             hasty.start()
             hasty.join(5)
+            told.append(not hasty.is_alive())
+            return hasty
         use_store(store)
         try:
             with mock.patch.object(time, "sleep", side_effect=sleep):
@@ -5688,12 +5922,13 @@ def run_self_test(work: Path) -> int:
                     go.clear()
                     rate_limited("https://{0}/".format(name), 429, 600.0, time.monotonic())
                     waiter = waits(call)
-                    at_once(call)
+                    hasty = at_once(call)
                     go.set()
                     waiter.join(20)
+                    hasty.join(20)
         finally:
             use_store(None)
-        return told == [True, True]
+        return told == [True] * 4
 
     @check("calls_at_once", "of several calls that a program makes from its threads, the last one to end lets the store go, and two "
                             "stores at the same time are refused")
@@ -5745,7 +5980,7 @@ def run_self_test(work: Path) -> int:
         def ask(url: str) -> bool:   # as in a new process
             _stopped.clear()
             return raises(lambda: _request(url, "the site"), "HTTP 403|until the owner allows it")
-        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open):
+        with mock.patch.object(_opener, "open", side_effect=fake_open):
             use_store(store, make=False)
             planned = ask("https://one.example.test/a") and bool(refusal_of(store, "example.test"))
             use_store(store)
@@ -5786,15 +6021,16 @@ def run_self_test(work: Path) -> int:
 
     @check("openalex_interval", "OpenAlex's single records are asked OPENALEX_INTERVAL seconds apart, as its lists are")
     def _():
-        waits = []
-        _last_openalex[0] = 0.0
+        waits, begun = [], time.time()
+        _own_services.clear()
         with mock.patch.object(module, "http_get", return_value=None), mock.patch.object(module, "platform_key", return_value=""), \
-                mock.patch.object(time, "sleep", side_effect=waits.append), mock.patch.object(time, "monotonic", return_value=50.0):
+                mock.patch.object(time, "sleep", side_effect=waits.append), \
+                mock.patch.object(time, "time", side_effect=lambda: begun + sum(waits)):
             openalex_get("W1")
             openalex_works("openalex", ["W2"])
             openalex_get("W3")
-        _last_openalex[0] = 0.0
-        return [round(seconds, 3) for seconds in waits] == [OPENALEX_INTERVAL, 2 * OPENALEX_INTERVAL]
+        _own_services.clear()
+        return [round(seconds, 3) for seconds in waits] == [OPENALEX_INTERVAL] * 2
 
     @check("arxiv_one_command", "a request to arXiv's API keeps every other command on the store waiting from its turn to "
                                 "its answer, and the interval counts from the answer, also in a store that is made for it")
@@ -6377,7 +6613,7 @@ def run_self_test(work: Path) -> int:
             with mock.patch.dict(os.environ, {"CORE_API_KEY": "env-core-key", "OPENALEX_API_KEY": "env-alex-key"}), \
                     mock.patch.object(api_keys, "read_key", side_effect=fake_read), \
                     mock.patch.object(module, "_request", side_effect=fake), \
-                    mock.patch.object(module, "time", **{"monotonic.return_value": 100.0}):
+                    mock.patch.object(module, "time", **{"time.side_effect": itertools.count(1e9, 1000).__next__}):
                 use_keys(temporary / "keys")
                 core_get(CORE_SEARCH.format(query="a"))
                 core_get(CORE_SEARCH.format(query="b"))
@@ -6418,7 +6654,7 @@ def run_self_test(work: Path) -> int:
         def fake_open(request, timeout=0):
             captured.append(request)
             raise urllib.error.HTTPError(request.full_url, 500, "x", {}, None)
-        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open):
+        with mock.patch.object(_opener, "open", side_effect=fake_open):
             try:
                 _request("https://api.core.ac.uk/v3/outputs/1/download", "CORE", extra={"Authorization": "Bearer k"})
             except StudyError:
@@ -6470,7 +6706,7 @@ def run_self_test(work: Path) -> int:
         with mock.patch.dict(os.environ, env), mock.patch.object(module, "_request", side_effect=fake_request), \
                 mock.patch.object(module, "project_keys", return_value=None), \
                 mock.patch.object(module, "time") as fake_time, contextlib.redirect_stdout(out):
-            fake_time.monotonic.return_value = 100.0
+            fake_time.time.side_effect = itertools.count(1e9, 1000).__next__
             use_keys(None)
             code = main(["--check-keys"])
         use_keys(None)
@@ -6499,7 +6735,7 @@ def run_self_test(work: Path) -> int:
 
             def fake_open(request, timeout=0):
                 raise urllib.error.HTTPError(request.full_url, 429, "Too Many Requests", headers, None)
-            with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open):
+            with mock.patch.object(_opener, "open", side_effect=fake_open):
                 try:
                     _request("https://api.core.ac.uk/v3/search/outputs/", "CORE")
                 except StudyError as err:
@@ -6594,7 +6830,7 @@ def run_self_test(work: Path) -> int:
 
             def fake_open(request, timeout=0):
                 raise urllib.error.HTTPError(request.full_url, code, "Refused", headers, None)
-            with mock.patch.object(urllib.request, "urlopen", side_effect=fake_open):
+            with mock.patch.object(_opener, "open", side_effect=fake_open):
                 try:
                     _request("https://export.arxiv.org/api/query?id_list=x", "arXiv")
                 except Refused as err:
@@ -6719,7 +6955,7 @@ def run_self_test(work: Path) -> int:
             raise urllib.error.HTTPError(request.full_url, 500, "x", {}, None)
 
         with mock.patch.dict(os.environ, {"OPENALEX_API_KEY": "secret-key"}), \
-                mock.patch.object(urllib.request, "urlopen", side_effect=fake_open):
+                mock.patch.object(_opener, "open", side_effect=fake_open):
             try:
                 openalex_get("doi:10.1509/jmr.13.0350")
                 return False
@@ -6773,7 +7009,7 @@ def run_self_test(work: Path) -> int:
     try:
         no_browser.start()
         for code, detail, func in checks:
-            for kept in (_core_cache, _s2_cache, _openaire_cache, _paused, _last_sites):
+            for kept in (_core_cache, _s2_cache, _openaire_cache, _paused, _own_services):
                 kept.clear()   # no check starts with what another one was told
             try:
                 outcome = func()

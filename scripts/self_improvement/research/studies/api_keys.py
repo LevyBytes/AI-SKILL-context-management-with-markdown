@@ -471,8 +471,9 @@ def store(folder, name: str, key: str, replace: bool = False) -> Path:
     token = uuid.uuid4().hex
     temporary, backup = keys / ".{0}.{1}.tmp".format(path.name, token), keys / ".{0}.{1}.backup".format(path.name, token)
     done = False
+    # Before the try: a file that is there already is not this call's to delete.
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
     try:
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
         with os.fdopen(descriptor, "wb") as handle:
             handle.write((json.dumps(record, separators=(",", ":")) + "\n").encode("utf-8"))
         _set_private(temporary, directory=False)
@@ -678,6 +679,20 @@ def run_self_test(work: Path) -> int:
         guarded = raises(lambda: store(keys, "core", synthetic, replace=True), "could not decrypt")
         leftovers = [p.name for p in keys.iterdir() if p.name.startswith(".")]
         return refused and rotated and guarded and not leftovers
+
+    @check("taken_name_kept", "a file that already has the name drawn for a write stays as it is")
+    def _():
+        path = store(temporary / "taken-keys", "core", synthetic)
+        theirs, before = path.with_name(".{0}.0.tmp".format(path.name)), path.read_bytes()
+        theirs.write_bytes(b"theirs")
+        draw, uuid.uuid4 = uuid.uuid4, lambda: argparse.Namespace(hex="0")
+        try:
+            store(path.parent, "core", synthetic + "-2", replace=True)
+        except FileExistsError:
+            return theirs.read_bytes() == b"theirs" and path.read_bytes() == before
+        finally:
+            uuid.uuid4 = draw
+        return False
 
     @check("bad_records_refused", "a changed, foreign or malformed record is refused without its contents in the error")
     def _():

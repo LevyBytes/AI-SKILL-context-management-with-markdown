@@ -49,7 +49,7 @@ Setup writes no file for Muse Code, which reads Codex's `AGENTS.md`.
 Agents that share can still differ in part:
 
 - Add a section that only Gemini needs to `GEMINI.md`, under a heading `AGENTS.md` does not have.
-- To let one section differ between all the routers, add its heading to `context.router_parity.harness_sections` and write that section in each router. Setup writes into `GEMINI.md` only the sections that list names; the others come from `AGENTS.md` by the import. Take Current Objectives out of the list when all agents have the same one. Resume State must stay in it, because it links each agent's own checkpoint, and setup refuses a manifest without it before writing anything.
+- To let one section differ between all the routers, add its heading to `context.router_parity.harness_sections` and write that section in each router. Setup writes into `GEMINI.md` only the sections that list names, each as a full router has it; the others come from `AGENTS.md` by the import. A heading that no full router has, such as one of your own, setup cannot write, so validation fails until each router has it. Take Current Objectives out of the list when all agents have the same one. Resume State must stay in it, because it links each agent's own checkpoint, and setup refuses a manifest without it before writing anything.
 
 Keep `@` paths out of comments in `GEMINI.md`: Gemini CLI imports those too, and only skips code.
 

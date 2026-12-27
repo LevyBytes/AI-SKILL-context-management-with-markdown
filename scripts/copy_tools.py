@@ -162,8 +162,9 @@ def apply(writes: dict[Path, bytes]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         # A new name each time, so that nothing already there, such as a link that leads outside the project, is written to.
         staged = path.with_name(f"{path.name}.{os.urandom(4).hex()}.copying")
+        handle = open(staged, "xb")   # before the try: a file that is there already is not this call's to delete
         try:
-            with open(staged, "xb") as handle:
+            with handle:
                 handle.write(data)
             os.replace(staged, path)
         except OSError:
@@ -277,6 +278,17 @@ def self_test(work: Path) -> int:
         expect("copy_never_through_a_link", mine.read_bytes() == b"mine" and planted.read_bytes() == b"mine",
                "a file that stands under a temporary name is never written to")
         planted.unlink()
+        theirs, draw, kept = script.with_name(script.name + ".00000000.copying"), os.urandom, False
+        theirs.write_bytes(b"theirs")
+        os.urandom = bytes
+        try:
+            apply({script: b"new"})
+        except FileExistsError:
+            kept = theirs.read_bytes() == b"theirs" and script.read_bytes() == made["scripts/features.py"]
+        finally:
+            os.urandom = draw
+        expect("copy_taken_name_kept", kept, "a file that already has the name drawn for a copy stays as it is")
+        theirs.unlink()
         written = sorted(path.relative_to(root / "context").as_posix() for path in (root / "context").rglob("*") if path.is_file())
         expect("copy_only_copies", written == sorted(made), f"the script writes the copies and no other file ({len(written)} files)")
         bare = temporary / "NoRouter"

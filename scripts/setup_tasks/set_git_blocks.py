@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -26,10 +27,10 @@ def hook_state(root: Path, harness: str) -> tuple[str, str]:
     """What the harness's hook does to Git commands now, and what is still to be run when it does not refuse them."""
     scripts = root / "context" / "scripts"
     path = root / P.V.HOOK_FILES[harness]
-    copy = f'python scripts/copy_tools.py --project-root "{root}" --apply'
+    copy = f"python scripts/copy_tools.py --project-root {P.quoted(root)} --apply"
     if not any((root / name).is_file() for name in ("CLAUDE.md", "AGENTS.md")):   # copy_tools.py stops without a router
-        copy = f'python scripts/setup_tasks/add_context.py --project-root "{root}" --harness {harness} --apply'
-    install = f'python "{scripts / "check_hooks.py"}" --project-root "{root}" --install {harness}'
+        copy = f"python scripts/setup_tasks/add_context.py --project-root {P.quoted(root)} --harness {harness} --apply"
+    install = f"python {P.quoted(scripts / 'check_hooks.py')} --project-root {P.quoted(root)} --install {harness}"
     data = P.V.strict_json(path.read_bytes(), path.name) if path.is_file() else {}
     state, problem = P.V.HOOK_CHECKER.git_hook(harness, data, root), P.V.HOOK_CHECKER.git_scripts_problem(scripts)
     if state == "on" and problem:
@@ -72,14 +73,18 @@ def self_test(folder: Path, expect: P.Expect) -> None:
         return next((line for line in P.attempt(build, root, parse_args(["--harness", harness]), apply=False)[1]
                      if f"{harness}: " in line), "")
     import add_context   # here only, to run the command that a project without a router is given
-    bare = P.sample_project(folder / "no-router")
+    bare = P.sample_project(folder / "no-router of $Demo's")
     before = said(bare, "codex")
     made, _ = P.attempt(add_context.build, bare, add_context.parse_args(["--harness", "codex"]))
     after = said(bare, "codex")
-    expect("router_first", f'add_context.py --project-root "{bare}" --harness codex --apply, then python' in before
+    expect("router_first", f"add_context.py --project-root {P.quoted(bare)} --harness codex --apply, then python" in before
            and "copy_tools.py" not in before and made == 0 and "--install codex" in after and "add_context.py" not in after
            and "copy_tools.py" not in after,
            f"a project without a router, which copy_tools.py refuses, is told to add its context first, and that is enough ({after})")
+    shown = P.quoted(bare)
+    expect("literal_paths", before.count(shown) == 2 and P.quoted(bare / "context" / "scripts" / "check_hooks.py") in before
+           and shown[0] == shown[-1] == "'" and shown.count("of $Demo''s" if os.name == "nt" else "of $Demo'\"'\"'s") == 1,
+           f"a $ or a quote in a path reaches the command as it is ({shown})")
     (root / "AGENTS.md").write_text("# Router\n", encoding="utf-8", newline="\n")
     scripts, hooks = root / "context" / "scripts", root / P.V.HOOK_FILES["codex"]
 

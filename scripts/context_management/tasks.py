@@ -63,6 +63,7 @@ GIT_RUNS_PROGRAM = ("--open-files-in-pager", "--upload-pack", "--ext-diff", "--t
 GIT_BLOCKS = 3   # the version of the Git blocks: raise it here and in check_hooks.py, context_hooks.py and git_guard.py together, see check_hooks.py
 GREP_PAGER = re.compile(r"-[^-efmABC]*O")   # -O alone or in a group such as -nO; e, f, m, A, B and C end a group
 GREP_VALUE = re.compile(r"-[^-efmABCO]*[ef]")   # -e or -f, alone or ending a group: the next argument is its value
+LOG_VALUES = ("--grep", "--author", "--committer")   # the same for git log: a text to look for
 MARKER = "[context hooks]"
 LIST_FILE = "TASKS.json"
 ARCHIVE_FILE = "TASKS_archive.json"
@@ -285,8 +286,9 @@ def write_atomic(path: Path, text: str) -> None:
     """Write beside the target, under a new name each time so that no link waiting there is written through, and replace
     it; on Windows a reader holding the file open delays the replace."""
     temp = path.with_name(f".{os.urandom(8).hex()}.tmp")   # short, since the target's own name can be as long as one may be
+    handle = open(temp, "x", encoding="utf-8", newline="\n")   # before the try: a file that is there already is not this call's to delete
     try:
-        with open(temp, "x", encoding="utf-8", newline="\n") as handle:
+        with handle:
             handle.write(text)
         for attempt in range(60):
             try:
@@ -486,14 +488,14 @@ def git_change_reason(argv):
         return "it names no subcommand"
     if rest[0] not in READ_ONLY_GIT:
         return f"git {rest[0]} is not a read-only subcommand"
-    value = False   # whether this argument is a pattern or a file name that grep's -e or -f takes
+    value = False   # whether this argument is the value of the option before it, such as a pattern
     for arg in rest[1:]:
         if value:
             value = False
             continue
         if arg == "--":
             break
-        value = rest[0] == "grep" and bool(GREP_VALUE.fullmatch(arg))
+        value = bool(GREP_VALUE.fullmatch(arg)) if rest[0] == "grep" else rest[0] == "log" and arg in LOG_VALUES
         if arg == "--output" or arg.startswith("--output="):
             return f"{arg} writes a file"
         name = arg.split("=", 1)[0]
@@ -1611,6 +1613,16 @@ def self_test(work: Path) -> int:
     results.append({"case": "never_written_through_a_link", "reply": {},
                     "passed": mine.read_bytes() == b"mine" and written.read_bytes() == b"[]\n"
                     and sorted(work.glob(".*.tmp")) == [planted]})
+    theirs, kept = written.with_name("." + "0" * 16 + ".tmp"), False
+    theirs.write_bytes(b"theirs")
+    draw, os.urandom = os.urandom, bytes
+    try:
+        write_atomic(written, "[1]\n")
+    except FileExistsError:
+        kept = theirs.read_bytes() == b"theirs" and written.read_bytes() == b"[]\n"
+    finally:
+        os.urandom = draw
+    results.append({"case": "taken_name_kept", "passed": kept, "reply": {}})
     results.append({"case": "temporary_name_new_and_short", "reply": used,
                     "passed": len(set(used)) == 2 and all(written.name not in name and len(name) < 30 for name in used)})
     failed = [r for r in results if not r["passed"]]

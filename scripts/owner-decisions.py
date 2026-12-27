@@ -1085,8 +1085,9 @@ def run_add(args: argparse.Namespace, tz: tzinfo | None = None) -> int:
         return 1
     # A new name each time, so that nothing already there, such as a link that leads elsewhere, is written to.
     partial = record.with_name(f"{os.urandom(8).hex()}.adding")   # short, since the record's own name can be as long as one may be
+    handle = open(partial, "xb")   # before the try: a file that is there already is not this call's to delete
     try:
-        with open(partial, "xb") as handle:
+        with handle:
             handle.write(updated.encode("utf-8"))
         os.replace(partial, record)
     except OSError:
@@ -1583,6 +1584,18 @@ def run_self_test(work: Path) -> int:
                 os.replace = replace
             # A record whose own name is as long as a file system takes still gets its temporary file.
             assert len(set(used)) == 2 and all(record.name not in name and len(name) < 30 for name in used), used
+            theirs, before = record.with_name("0" * 16 + ".adding"), record.read_bytes()
+            theirs.write_bytes(b"theirs")
+            draw, os.urandom = os.urandom, bytes
+            try:
+                with redirect_stdout(StringIO()):
+                    main(["add", "--subject", "Documents", "--line", "8", "--rule", "Documents have a title.", *common])
+                raise AssertionError("a taken name was used")
+            except FileExistsError:   # a file that already has the name drawn for the write stays as it is
+                assert theirs.read_bytes() == b"theirs" and record.read_bytes() == before
+            finally:
+                os.urandom = draw
+            theirs.unlink()
             with redirect_stdout(StringIO()):
                 again = main(["add", "--subject", "Documents", "--line", "8", "--rule", "Documents use no em dashes.", *common])
                 dash = main(["add", "--subject", "Documents", "--line", "8", "--rule", "Docs \u2014 none.", *common])

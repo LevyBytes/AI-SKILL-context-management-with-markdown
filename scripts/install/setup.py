@@ -200,8 +200,9 @@ class Net:
         target.parent.mkdir(parents=True, exist_ok=True)
         # A new name each time, so that nothing already there, such as a link that leads elsewhere, is written to.
         partial = target.with_name(f"{target.name}.{os.urandom(4).hex()}.part")
+        out = partial.open("xb")   # before the try: a file that is there already is not this call's to delete
         try:
-            with self.open(request, 120) as response, partial.open("xb") as out:
+            with out, self.open(request, 120) as response:
                 total = 0
                 while chunk := response.read(1 << 20):
                     out.write(chunk)
@@ -1261,8 +1262,9 @@ def write_text(path: Path, text: str) -> None:
     """Put a file in its place in one step, through a new file with a new name, so that no link waiting there is written to."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f"{path.name}.{os.urandom(4).hex()}.setup-tmp")
+    handle = temporary.open("xb")   # before the try: a file that is there already is not this call's to delete
     try:
-        with temporary.open("xb") as handle:
+        with handle:
             handle.write(text.encode("utf-8"))
         temporary.replace(path)
     finally:
@@ -2515,7 +2517,7 @@ def self_test(work: Path) -> int:
             os.link(mine, name)
         except OSError as error:   # a file system without hard links: a plain file waits there instead
             name.write_bytes(b"mine")
-            skipped.append(f"never_through_a_link, {name.name} as a link: {error}")
+            skip((f"never_through_a_link, {name.name} as a hard link",), str(error))
     Net(opener=lambda *_, **__: io.BytesIO(b"archive")).download("https://x/got.zip", links / "got.zip")
     write_text(links / "profile", "export X=1\n")
     try:
@@ -2527,6 +2529,21 @@ def self_test(work: Path) -> int:
     expect("never_through_a_link", mine.read_bytes() == b"mine" and (links / "got.zip").read_bytes() == b"archive"
            and (links / "profile").read_bytes() == b"export X=1\n" and "connection broke" in broken
            and left == ["got.zip", "got.zip.part", "mine.txt", "profile", "profile.setup-tmp"], f"{broken} {left}")
+    theirs, refused, draw = [links / "new.zip.00000000.part", links / "new.00000000.setup-tmp"], 0, os.urandom
+    for name in theirs:
+        name.write_bytes(b"theirs")
+    os.urandom = bytes
+    try:
+        for write in (lambda: Net(opener=lambda *_, **__: io.BytesIO(b"archive")).download("https://x/new.zip", links / "new.zip"),
+                      lambda: write_text(links / "new", "x")):
+            try:
+                write()
+            except FileExistsError:
+                refused += 1
+    finally:
+        os.urandom = draw
+    expect("taken_name_kept", refused == 2 and all(name.read_bytes() == b"theirs" for name in theirs)
+           and not (links / "new").exists() and not (links / "new.zip").exists(), str(refused))
 
     # Checks before anything is written: room, network, sudo and target folders.
     @dataclass

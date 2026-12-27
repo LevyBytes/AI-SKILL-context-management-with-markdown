@@ -1081,10 +1081,9 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
             if router_name in checkpoints:
                 values["__CHECKPOINT_PATH__"] = relative_link(router, checkpoints[router_name])
             text = template
-            if source:   # a section the agents share comes with the import
-                for name in (name for name in V.OWN_SECTIONS if name not in own_sections):
-                    text = re.sub(rf"(?ms)^## {re.escape(name)}\n.*?(?=^## |\Z)", "", text)
-                text = text.rstrip("\n") + "\n"
+            if source:   # with the sections of its own, as a full router has them; one the agents share comes with the import
+                text = "\n".join([text] + [section.rstrip("\n") + "\n" for section in re.findall(r"(?ms)^## .*?(?=^## |\Z)", full_template)
+                                          if section[3:].partition("\n")[0] in own_sections])
             text = text.replace("__TREE_ROUTES__", tree_routes)
             text = text.replace("__TASK_ROUTES__\n", task_routes(router, root, docs, form, plan.hook_clients))
             for token, value in values.items():
@@ -1420,8 +1419,9 @@ def write_whole(path: Path, data: bytes) -> None:
     """Put a file in its place in one step. It is written under a new name each time, so nothing already there, such as a link
     that leads outside the project, is written to, and what a stopped run left behind is in nobody's way."""
     staged = path.with_name(f"{os.urandom(8).hex()}.initializing")   # short, since the file's own name can be as long as one may be
+    handle = open(staged, "xb")   # before the try: a file that is there already is not this call's to delete
     try:
-        with open(staged, "xb") as handle:
+        with handle:
             handle.write(data)
         os.replace(staged, path)
     except OSError:
@@ -2580,6 +2580,16 @@ def run_self_test(work: Path) -> int:
         expect("init_never_through_a_link", status == PLACEHOLDERS_LEFT and mine.read_bytes() == b"mine"
                and (root / "CLAUDE.md").is_file() and list(root.rglob("*.initializing")) == [planted],
                f"a file that stands under a temporary name is never written to, and none is left behind (exit {status})")
+        theirs, draw, kept = root / ("0" * 16 + ".initializing"), os.urandom, False
+        theirs.write_bytes(b"theirs")
+        os.urandom = bytes
+        try:
+            write_whole(root / "taken.md", b"new")
+        except FileExistsError:
+            kept = theirs.read_bytes() == b"theirs" and not (root / "taken.md").exists()
+        finally:
+            os.urandom = draw
+        expect("init_taken_name_kept", kept, "a file that already has the name drawn for a write stays as it is")
 
         # Off Windows, TMPDIR is set beside TEMP and TMP. A manifest's own TMPDIR stays unless Codex cannot write to /tmp.
         outcomes, variables = [], V.CODEX_TEMP_VARIABLES
@@ -2804,7 +2814,8 @@ def run_self_test(work: Path) -> int:
         # State or different objectives cannot be, and setup says so before it writes anything.
         same, kept = dict.fromkeys(filled_objectives, "Test the export plan."), []
         for count, (own, given) in enumerate(((["Resume State"], same), (["Resume State"], filled_objectives),
-                                              (["Current Objectives"], filled_objectives), ([], same))):
+                                              (["Current Objectives"], filled_objectives), ([], same),
+                                              (["Resume State", "Context Documents", "Project Brief", "Document Triggers"], same))):
             base = temporary / f"routers-share-{count}"
             manifest, root = fixture_manifest(base, "setup-manifest.template.json")
             data = json.loads(manifest.read_text(encoding="utf-8"))
@@ -2814,13 +2825,19 @@ def run_self_test(work: Path) -> int:
             said: list[str] = []
             status = initialize(manifest, root, apply=True, out=said.append)
             written = (root / "GEMINI.md").is_file()
+            codes = failed_codes(manifest, root) if written else []
             kept.append((status, [name for name, _ in V.router_sections(read_text(root / "GEMINI.md"))] if written else [],
                          [name for name in ("Resume State", "Current Objectives") if f"leaves out {name}" in " ".join(said)]))
+        gemini = read_text(root / "GEMINI.md")
         expect(
             "init_gemini_own_sections",
             kept == [(0, ["Sections for Gemini", "Resume State"], []), (2, [], ["Current Objectives"]), (2, [], ["Resume State"]),
-                     (2, [], ["Resume State"])],
-            f"GEMINI.md has only the sections that harness_sections names, and sections that cannot be shared are refused ({kept})",
+                     (2, [], ["Resume State"]),
+                     (0, ["Sections for Gemini", "Context Documents", "Project Brief", "Document Triggers", "Resume State"], [])]
+            and not codes and not V.unresolved_placeholders(gemini) and "](context/TASKS.json)" in gemini and "\n\n\n" not in gemini
+            and gemini.endswith("only Gemini updates it.\n"),
+            f"GEMINI.md has only the sections that harness_sections names, each as a full router has it, and sections that cannot be "
+            f"shared are refused ({kept}, failed {sorted(codes)})",
         )
 
         # Separate: with no import and no shared sections declared, each agent gets a full router that may differ.

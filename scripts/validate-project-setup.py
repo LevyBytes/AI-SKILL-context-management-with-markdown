@@ -1163,7 +1163,8 @@ def import_line(router: Path, source: Path) -> str:
 
 
 def imported_files(text: str, router: Path) -> list[str]:
-    """The files Gemini CLI would put into a router's text. Like Gemini CLI, this skips code but not comments."""
+    """The files Gemini CLI would put into a router's text. Like Gemini CLI, this skips code but not comments. Its import code
+    knows code by backticks alone, so an import between ~~~ lines counts."""
     plain = re.sub(r"(`+)[\s\S]*?\1", lambda code: "`" * len(code.group()), text)
     return [canonical(router.parent / word) for word in re.findall(r"(?<!\S)@([./A-Za-z]\S*)", plain)]
 
@@ -2216,8 +2217,9 @@ def run_with_report(report_file: Path | None, body: Callable[[], int]) -> int:
               f"finished: {datetime.now().astimezone().isoformat(timespec='seconds')}\nexit: {status}\n\n")
     # A new name each time, so that nothing already there, such as a link that leads elsewhere, is written to.
     partial = target.with_name(f"{os.urandom(8).hex()}.partial")   # short, since the target's own name can be as long as one may be
+    handle = open(partial, "xb")   # before the try: a file that is there already is not this call's to delete
     try:
-        with open(partial, "xb") as handle:
+        with handle:
             handle.write((header + captured).replace("\r\n", "\n").encode("utf-8"))
         os.replace(partial, target)
     except OSError:
@@ -2767,7 +2769,9 @@ def build_fixture(container: Path, mutation: str | None) -> tuple[Path, Path]:
 
 # The fixture's GEMINI.md: the text around its import line, and what comes before its own sections.
 ROUTER_IMPORTS = {
-    "router-import": ("@./AGENTS.md", "## Gemini Notes\n\n- A section only this router has. `@./AGENTS.md` in code imports nothing.\n\n"),
+    "router-import": ("@./AGENTS.md", "## Gemini Notes\n\n- A section only this router has. `@./AGENTS.md` in code imports nothing.\n\n"
+                      "```markdown\n@./AGENTS.md\n```\n\n"),
+    "router-import-tildes-too": ("~~~\n@./AGENTS.md\n~~~\n\n@./AGENTS.md", ""),
     "router-import-missing": ("Read AGENTS.md first.", ""),
     "router-import-code-only": ("`@./AGENTS.md`", ""),
     "router-import-comment-too": ("<!-- This file has @./AGENTS.md in it. -->\n\n@./AGENTS.md", ""),
@@ -3031,6 +3035,18 @@ def run_self_test(work: Path) -> int:
         f"--report saves the output after the command line, interpreter and exit status, with LF, and refuses an existing "
         f"file (exit {first}, then {again}; {saved_bytes[:60]!r})",
     )
+    theirs, draw, kept = report_path.with_name("0" * 16 + ".partial"), os.urandom, False
+    theirs.write_bytes(b"theirs")
+    os.urandom = bytes
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            run_with_report(report_path.with_name("taken.txt"), lambda: 0)
+    except FileExistsError:
+        kept = theirs.read_bytes() == b"theirs" and not report_path.with_name("taken.txt").exists()
+    finally:
+        os.urandom = draw
+    theirs.unlink(missing_ok=True)
+    (summary.pass_ if kept else summary.fail)("report_taken_name", "a file that already has the name drawn for a report stays as it is")
     (summary.pass_ if mine.read_bytes() == b"mine" and list(report_path.parent.glob("*.partial")) == [planted] else summary.fail)(
         "report_never_through_a_link", "a file that stands under a temporary name is never written to, and none of ours is left behind")
     if physical_containment_fixture(temporary):
@@ -3117,6 +3133,7 @@ def run_self_test(work: Path) -> int:
         ("valid-router-import", "router-import", None),
         ("router-import-missing", "router-import-missing", "router_imports"),
         ("router-import-code-only", "router-import-code-only", "router_imports"),
+        ("router-import-tildes-too", "router-import-tildes-too", "router_imports"),
         ("router-import-comment-too", "router-import-comment-too", "router_imports"),
         ("router-import-repeats-shared", "router-import-repeats-shared", "router_imports"),
         ("router-import-none-own", "router-import-none-own", "router_imports"),
@@ -3175,6 +3192,7 @@ def run_self_test(work: Path) -> int:
         "router-missing-harness-section": {"router_parity"},
         "router-import-missing": {"router_imports"},
         "router-import-code-only": {"router_imports"},
+        "router-import-tildes-too": {"router_imports"},
         "router-import-comment-too": {"router_imports"},
         "router-import-repeats-shared": {"router_imports"},
         "router-import-none-own": {"router_imports", "router_parity"},

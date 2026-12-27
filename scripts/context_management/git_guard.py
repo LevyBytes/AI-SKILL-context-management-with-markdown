@@ -56,6 +56,16 @@ GUARDED = {"git", "gh"}
 PREFIXES = {"if", "then", "elif", "else", "while", "until", "do", "!", "{", "}", "coproc", "return"}
 SHELLS = {"bash": "sh", "sh": "sh", "zsh": "sh", "dash": "sh", "ksh": "sh", "ssh": "sh", "wsl": "sh", "trap": "sh",
           "powershell": "ps", "pwsh": "ps", "iex": "ps", "invoke-expression": "ps", "cmd": "ps", "eval": None}   # None: the same
+COMMAND_SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+SHELL_OPTION = re.compile(r"-(?P<letters>[A-Za-z]*)|\+[A-Za-z]+|--[a-z-]*")
+VALUED = re.compile(r"[-+][A-Za-z]*[oO][A-Za-z]*|--(?:rcfile|init-file)")   # such an option of a shell takes the next word
+# In the text of bash -c, what stands for all the words that follow it, and what gives $1 and so on other values or uses them in a way
+# that is not followed: shift, set -- a, a function, a for without in, or ${@/a/b}. The last one finds $1 or $@, which
+# in that text can be the ones of the shell around bash -c.
+GIVEN = re.compile(r"\$(?:([@*])|\{([@*])(:[^{}]*)?\})")
+MOVES = re.compile(r"\bshift\b|\bset\s+(?!(?:[-+]\w*o\s+\w+|[-+][a-np-z]+)\s*(?:[;&|\n]|$))|\(\s*\)|\bfunction\s|"
+                   r"\bfor\s+\w+\s*(?:;|\n|do\b)|\$\{[@*][^:}]")
+OUTER = re.compile(r"\$(?:\{\d|\{?[@*])")
 WRAPPERS = {"sudo", "doas", "env", "time", "timeout", "nohup", "nice", "ionice", "stdbuf", "setsid", "command", "builtin",
             "exec", "xargs", "parallel", "watch", "winpty", "start", "start-process", "saps", "call", "find", "su", "runuser",
             "script", "flock", "strace", "ltrace", "setarch", "taskset", "chrt", "unbuffer", "chronic", "busybox", "chroot",
@@ -86,6 +96,7 @@ TEXT_PROGRAMS = {"grep", "egrep", "fgrep", "rg", "ls", "echo", "printf", "cat", 
 DASHED = re.compile(r"git-[a-z][a-z-]*")   # git-push, which is git push
 PS_SHOWS = re.compile(r"(?:get|test|select|write|out|format|measure)-|.*\s")   # cmdlets that only show their arguments, and a string
 ALIASES = {"alias", "set-alias", "new-alias", "sal", "nal"}
+FEEDS = {"xargs", "parallel"}   # what another program gives them follows the command that they start
 TAKES_INPUT = {"read", "mapfile", "readarray"}   # what another program or <<< gives them becomes a variable
 # What Reader puts into a word for the steps after it; refusal takes these characters out of a line first. JOIN goes between
 # words, BARE and QUOTED before a variable outside and inside double quotes, and BREAK where one word becomes two arguments. A
@@ -95,6 +106,7 @@ CUT = "\6"   # an argument that stands for those that are left out when brackets
 VOID = "\7"   # an empty argument that a value splits into, and before a value that any index of its variable can give
 CHANGED = "\5"   # in a variable's index, before what Bash does to its value, as in ${o,,}, or before ? and the names in one not followed
 MARKS = re.compile("[\1-\7]")
+HIDING = re.compile("[\0-\7]")   # these marks in the line itself, and the NUL, which Bash leaves out
 # A variable on the line, as $a, ${a}, Bash's ${a[0]} and ${a:-b} or PowerShell's @a, and the same in Reader's words, where it has a
 # mark, its name in braces and a Bash list's index.
 NAMED = {"sh": re.compile(r"\$(?:(?P<a>[A-Za-z_]\w*|\d)|\{(?P<b>\w+(?:\[[^\]$`(]*\])?)\}|"
@@ -159,6 +171,8 @@ _steps = [0]   # taken for the line that refusal is judging
 _made = [0]   # the characters that brackets made in this reading of it
 _unread = [False]   # whether forms met a change that it does not follow
 _loose = [False]   # whether the line runs a program, or reads commands, that it does not show, such as "$@" in a function
+HIDDEN = 1000   # the first number of a $1 that stands for a value the line does not show
+_own = [False]   # whether such a program gets words that would make git or gh change something, as in f() { $1 push; }; f git status
 
 
 class Reader:
@@ -573,6 +587,8 @@ def assigned(words, raw, shell):
     and whether += adds them; whether only the program it runs gets them, as in the first and third; and the name and list of a
     loop, as in for a in 1 2 or foreach ($a in 1, 2), or None."""
     words = list(itertools.dropwhile(lambda word: word == "&" or word.lower() in PREFIXES, words))
+    if shell == "sh" and "{" in words[1:3]:   # f() { a=1
+        del words[:words.index("{") + 1]
     if not words:
         return [], False, None
     if shell == "ps" and program(words[0]) not in DECLARES:
@@ -796,11 +812,63 @@ def may_be_git(word, names):
     return "h" in after or "i" in after and "t" in after[after.find("i"):]
 
 
+def works_out_git(word, names):
+    """Whether a word is a substitution that names git or gh itself or in a variable that the line sets: g=git; $(echo $g) push."""
+    if not COMPUTED.fullmatch(word) or COMPUTED_GIT.fullmatch(word):
+        return bool(COMPUTED_GIT.fullmatch(word))
+    known = {name: names[name.lower()] for name in re.findall(r"\$\{?(\w+)", word) if name.lower() in names}
+    return any(COMPUTED_GIT.fullmatch(re.sub(rf"\$(?:{name}\b|\{{{name}\b[^}}]*\}})", lambda _: value, word))
+               for name, values in known.items() for value in values)
+
+
+def own_words(words):
+    """Whether a program that the line hands over, $1 or $@, gets words that could make git or gh change something, and not only the
+    values after its own, as in $1 push or $1 $3, unlike "$1" "$2" and "$@"."""
+    digits = [re.fullmatch(r"\$\{(\d+)\}", word) for word in words]
+    first = int(digits[0][1]) if digits[0] else None
+    if first is None and not re.match(r"\$\{?[@*]", words[0]) or all(UNSET.fullmatch(word) and (first is None or not digit or int(digit[1]) == first + n)
+           for n, (word, digit) in enumerate(zip(words, digits))):
+        return False
+    return bool(git_reason(["git", *words[1:]]) or gh_reason(["gh", *words[1:]]))
+
+
+def feeds(words):
+    """Whether a command is an xargs that starts a shell or a wrapper, which can then run what xargs reads: echo git push | xargs env."""
+    names = iter(map(program, words))
+    return any(name in FEEDS for name in names) and any(name in RUNNERS - GUARDED for name in names)   # those after it
+
+
+def text_at(words):
+    """Where the text that bash -c runs stands in its arguments: first after all the options. 0 when it runs none."""
+    runs, n = False, 1
+    while n < len(words) and (option := SHELL_OPTION.fullmatch(words[n])):
+        runs = runs or "c" in (option["letters"] or "")
+        n += 2 if VALUED.fullmatch(words[n]) else 1
+    return n if runs and n < len(words) else 0
+
+
+def given_reason(text, values, depth, names, ran):
+    """Why the text of bash -c could change something. The words after it are no command: they are the values of $0, $1 and so on in it."""
+    moves, readings = MOVES.search(text), []
+    _own[0] = _own[0] or bool(moves) and "shift" in text and "$0" in text   # $0 stays where it is, and the others move
+    if values:
+        if (moves or CUT in values) and mentioned(values, {}):
+            return UNREADABLE
+        given = {str(n): [value] for n, value in enumerate(values)}
+        given |= {"__all": [BREAK + BREAK.join(values)], "__rest": [BREAK + BREAK.join(values[1:])]}
+        readings.append((GIVEN.sub(lambda part: f"${{__all[{part[2]}]{part[3]}}}" if part[3] else f"${{__rest[{part[1] or part[2]}]}}", text),
+                         {**names, **given}))
+    if not values or moves or OUTER.search(text) or any("{}" in value for value in values):   # with values not shown, as of xargs
+        readings.append((text, names))
+    return next((reason for one, known in readings if (reason := text_reason(one, "sh", depth + 1, known, ran))), None)
+
+
 def argv_reason(words, shell, depth, names, ran):
     """Why the program that a command's arguments run could change something; ran gets its name when it is git or gh."""
     while words and (UNSET.fullmatch(words[0]) or COMPUTED.fullmatch(words[0])):
-        if GIT_NAME.fullmatch(words[0]) or COMPUTED_GIT.fullmatch(words[0]):
+        if GIT_NAME.fullmatch(words[0]) or works_out_git(words[0], names):
             return UNREADABLE
+        _own[0] = _own[0] or own_words(words)
         _loose[0], words = True, words[1:]   # it may be empty or a wrapper, so the next word may be the program
     if not words:
         return None
@@ -826,10 +894,14 @@ def argv_reason(words, shell, depth, names, ran):
         starts = [n for n, word in enumerate(words) if word in ("-exec", "-execdir", "-ok", "-okdir")] + [len(words)]
         return next((reason for n, end in zip(starts, starts[1:])
                      if (reason := argv_reason(words[n + 1:end], shell, depth, names, ran))), None)
+    _loose[0] = _loose[0] or feeds(words)
+    at = text_at(words) if name in COMMAND_SHELLS else 0
+    if at:
+        return given_reason(words[at], words[at + 1:], depth, names, ran)
     inner = SHELLS.get(name) or shell
     if name in SHELLS or name in TEXT_WRAPPERS:
         for word in words[1:]:
-            if name in SHELLS and COMPUTED_GIT.fullmatch(word):
+            if name in SHELLS and works_out_git(word, names):
                 return UNREADABLE
             if re.search(r"[\s$]", word) and (reason := text_reason(word, inner, depth + 1, names, ran)):
                 return reason
@@ -845,7 +917,7 @@ def argv_reason(words, shell, depth, names, ran):
             continue
         if program(word) in TEXT_PROGRAMS and not value:
             break
-        if name in WRAPPERS and (GIT_NAME.fullmatch(word) or COMPUTED_GIT.fullmatch(word)):
+        if name in WRAPPERS and (GIT_NAME.fullmatch(word) or works_out_git(word, names)):
             return UNREADABLE
         again = name in REREADERS and program((word.split() or [""])[0]) in RUNNERS
         if again or program(word) in RUNNERS or DASHED.fullmatch(program(word)):
@@ -909,7 +981,8 @@ def named_reason(commands, shell, depth, names, ran):
     it does not show, as in run() { "$@"; }; run git push, read g <<< git; $g push or echo "$g push" | sh: each is then judged as a
     command."""
     first = [program(next((word for word in words if word not in PREFIXES), "")) for words, *_ in commands]
-    fed = any(name in TAKES_INPUT | SHELLS.keys() or name in (".", "source") for name in first)
+    fed = any(name in TAKES_INPUT | SHELLS.keys() or name in (".", "source") or feeds(words)
+              for (words, *_), name in zip(commands, first))
     gaps = [gap for gap in separators(names, shell) if gap] if shell == "sh" else []
     for (words, _, raw), name in zip(commands, first):
         shows = name in TEXT_PROGRAMS and [name, *words[1:2]] != ["printf", "-v"] or shell == "ps" and PS_SHOWS.match(name)
@@ -925,7 +998,7 @@ def named_reason(commands, shell, depth, names, ran):
                 if mentioned(words, names):
                     return UNFOLLOWED
                 break
-            if reason := parts_reason(argv, name, fed, gaps, shell, depth, names, ran):
+            if reason := parts_reason(argv, name, fed and not feeds(words), gaps, shell, depth, names, ran):
                 return reason
     return None
 
@@ -942,6 +1015,8 @@ def parts_reason(words, name, fed, gaps, shell, depth, names, ran):
             parts.append(re.sub(r"^\w*\[[^\]]*\]\+?=|^\w+\+?=", "", word))
     for n, part in enumerate(parts):
         runs = program(part)
+        if _own[0] and (runs in GUARDED or re.search(r"\s", part) and MENTIONS.search(part)):
+            return UNREADABLE   # the line's other words can be this one's
         if runs in GUARDED:
             reason = UNREADABLE if parts[n + 1:] == [] else (git_reason if runs == "git" else gh_reason)(parts[n:])
         elif runs in TEXT_PROGRAMS and not fed and n:
@@ -968,8 +1043,8 @@ def text_reason(text, shell, depth=0, names=None, ran=None):
     text = ps_codes(text) if shell == "ps" else text
     bare = QUOTING.sub("", re.sub(r"\$'" + ANSI.pattern, lambda part: ansi(part[1]), text, flags=re.S))
     brackets = shell == "sh" and "{" in bare and ("," in bare or ".." in bare)   # g{i,i}t is git too
-    if not names and not brackets and not any(map(MENTIONS.search, (text, bare, LINE_BREAK.sub(" ", text)))) and not GLUED.search(bare):
-        _loose[0] = _loose[0] or "$" in text   # as in bash -c '$0 push' git
+    if not names and not brackets and not any(map(MENTIONS.search, (text, bare, LINE_BREAK.sub(" ", text)))) and not GLUED.search(bare) and not (
+            depth and "$" in text):   # as in bash -c '$0 push' git
         return None
     if depth > MAX_DEPTH:
         return "the line hands text from shell to shell too many times to be read"
@@ -980,6 +1055,9 @@ def text_reason(text, shell, depth=0, names=None, ran=None):
     lasting, commands, loops = None, [], []   # lasting: a variable that every program of the line gets, for example by export
     for words, raw in commands_in(text, shell):
         pairs, own, loop = assigned(words, raw, shell)
+        if shell == "sh" and "read" in words:   # read a b fills them as a call fills $1 and $2, with numbers that no value here has
+            filled = filter(str.isidentifier, words[words.index("read") + 1:])
+            pairs = pairs + [(name, f"{BARE}${{{HIDDEN + n}}}", False) for n, name in enumerate(filled)]
         for name, value, added in pairs:
             values = names.setdefault(name.lower(), [])
             if added and values:
@@ -993,8 +1071,11 @@ def text_reason(text, shell, depth=0, names=None, ran=None):
             names.setdefault(loop[0].lower(), [])   # its values follow, once every other value is known
             loops.append(loop)
     for name, items in loops:
-        made = [value for argv in expanded(items, names, shell) for value in (["$()"] if argv is None else argv or [""])]
+        made = [f"${{{HIDDEN}}}" if value in ("$@", "$*") else value   # any one of them, so that $1 $a is not $1 and the word after it
+                for argv in expanded(items, names, shell) for value in (["$()"] if argv is None else argv or [""])]
         names[name.lower()] = list(dict.fromkeys(names[name.lower()] + made))
+    _own[0] = _own[0] or shell == "sh" and any(any(value.startswith(VOID) for value in values) and any(map(OUTER.search, values))
+                                               for values in names.values())   # a=("$@"); a[1]=push
     for name, values in names.items():   # a Bash list gets the words of $a, and the items of "${a[@]}", as items of its own
         if shell == "sh" and any(BARE in value or QUOTED in value for value in values if value.startswith(BREAK)):
             names[name] = list(dict.fromkeys(value if argv is None else BREAK + BREAK.join(argv) for value in values for argv in (
@@ -1029,7 +1110,9 @@ def refusal(command, shells):
 
 
 def judged(command, shells):
-    command, _steps[0], _made[0] = MARKS.sub("", command), 0, 0
+    if HIDING.search(command):
+        return "it holds a control character, which can hide what the line runs"
+    _steps[0], _made[0] = 0, 0
     if command:
         sets = {shell: {name.lower() for words, raw in commands_in(command, shell) for pairs, _, loop in [assigned(words, raw, shell)]
                         for name in [*(pair[0] for pair in pairs), *(loop or ())[:1]]} for shell in shells} if len(shells) > 1 else {}
@@ -1037,7 +1120,7 @@ def judged(command, shells):
             other = set().union(*sets.values()) - sets.get(shell, set())
             reasons = []
             for value in ("", "${unset}") if other else ("",):
-                _made[0], _loose[0] = 0, False
+                _made[0], _loose[0], _own[0] = 0, False, False
                 reasons.append(text_reason(command, shell, names=dict.fromkeys(other, [value])))
             if all(reasons):
                 return reasons[0]
@@ -1057,7 +1140,7 @@ REFUSED = {
         "git status && git push", "git status; git push", "git status || git push", "git log | git apply",
         "git status\ngit push", "cd a && git commit -m \"git status\"", "GIT push", "git.exe push", "(git push)",
         "echo \"$(git push)\"", "git log 2>&1; git push", "git 2>err.txt push", "sudo git push",
-        "bash -c \"cd a && git push\"", "sh -lc 'git push'", "powershell -NoProfile -Command git push",
+        "bash -c \"cd a && git push\"", "g=x\1git; ${g:2} push", "g\0it push", "a=\7; git status", "sh -lc 'git push'", "powershell -NoProfile -Command git push",
         "pwsh -c \"git add .\"", "cmd /c git push", "cmd /c \"git push\"", "wsl git push", "git $verb",
         "git \"$verb\" now", "timeout 5 git push", "Start-Process git -ArgumentList push",
         "gh pr create --draft", "gh pr edit 4 --body x", "gh pr merge 4", "gh pr checkout 4", "gh pr comment 4 -b x",
@@ -1072,6 +1155,7 @@ REFUSED = {
         "git grep --open-files x", "git ls-remote --upload-pa=x .", "git ls-remote --exec=x .", "git log -p --ext-diff",
         "git show --textconv HEAD:a", "git cat-file --filters --path=a HEAD:a", "git cat-file --filt --path=a HEAD:a",
         "git-push", "git-push.exe origin", "/usr/lib/git-core/git-commit -m x", "sudo git-push", "sudo gsudo git push", "a | xargs git", "su me -c \"git push\"", "flock a git push",
+        "git log --grep x --textconv", "git log --grep=x --ext-diff", "git show --grep --textconv", "git log --since --textconv",
         "git cat-file --filter HEAD:a", "git cat-file --text --path=a HEAD:a", "git grep -e x --textconv", "git grep -f -e --textconv", "git grep -nOe --textconv"],
     "sh": [
         # What a line hands to a shell or a function can name git in the value of a variable.
@@ -1162,7 +1246,21 @@ REFUSED = {
         "read g <<< git; $g push", "read -r g x <<< 'git push'; $g $x", "echo git push | while read -r c; do $c; done", "mapfile -t g <<< git; ${g[0]} push",
         "printf -v g git; $g push", "select g in git; do $g push; done", "declare -n r=g; g=git; $r push", "declare -A m=([a]=git); ${m[a]} push",
         "a=x; git log ${a[1]}--output", "a=(x); git log ${a[1]}--output", "a[1]=x; git log ${a[2]}--output", "a=([1]=git); ${a[1]} push", "a[1]=git; ${a[1]} push", "a[0]=git; a[1]=push; \"${a[@]}\"", "alias g=git; g push", "alias g='git push'; g",
-        "echo git push | sh", "bash <<< 'git push'", ". <(echo git push)", "source /dev/stdin <<< 'git push'", "bash -c '$0 push' git", "export g='git push'; bash -c '$g'",
+        "echo git push | sh", "bash <<< 'git push'", ". <(echo git push)", "source /dev/stdin <<< 'git push'", "bash -c '$0 push' git", "bash -lc 'git push' x", "bash -c git-push x", "sudo bash -xc 'ls; git push' a b",
+        "f() { $1 push; }; f git status", "run() { \"$1\" push \"$2\"; }; run git log", "f() { $1 $3; }; f git status push", "read g h <<< 'git status'; $g push",
+        "f() { a=(\"$@\"); a[1]=push; \"${a[@]}\"; }; f git status", "bash -c 'read -r c <<< \"$0 $1\"; $c' git push", "f() { for a in \"$@\"; do $1 $a; done; }; f git log push", "f() { g=$1; $g push; }; f git status", "f() { g=git; $g push; }; f", "function f { local g=git; $g push; }; f", "echo git status | xargs -n1 -I{} bash -c '$0 push' {}",
+        "echo git log push | xargs bash -c 'shift; $0 $1'", "echo git status | xargs bash -c '$0 push'", "echo 'git log -1' | xargs bash -ec '$0 $2'",
+        "echo git push | xargs bash -c '\"$0\" \"$@\"'", "echo 'git push' | xargs -I{} sh -c '{}'", "echo git push | xargs env", "z=push; echo git $z | sudo xargs -n2 nice",
+        "bash -c '$0 push' git status", "bash -c -e 'true; $0 push' git log -1", "bash -eo pipefail -c '$0 push' git status",
+        "bash -c -- '$1 push' _ git status", "bash +e -O extglob -c '$0$1 push' g it", "z=git; t='$0 push'; bash -c \"$t\" $z status",
+        "bash -c 'x=$0; $x $1' 'git log' --output=a", "sh -c 'a=($0 $@); ${a[0]} ${a[1]}' gh pr view 4", "bash -c 'eval \"$*\"' _ git push",
+        "bash -c '\"$1\" \"${@:2}\"' _ git push", "bash -c 'g$1 push' _ h status", "bash -c \"git $1 push\" status",
+        "bash -c \"git $@ push\" _ status", "bash -c 'f() { $1 $2; }; f git push' _ a", "bash -c 'f() { $1 push; }; f $1' _ git status", "bash -c 'set -- $2; $1 push' _ a git status",
+        "bash -c 'shift; $1 push' _ a git status", "bash -c 'for a; do $a push; done' _ git status",
+        "bash -c '${@/status/push}' _ git status", "z=git; $(echo $z) push", "z=git; g=`echo ${z}`; $g push", "bash -c '`echo $0` push' git status", "bash -c 'g=$(echo $1); $g push' _ git status",
+        "z=git; sudo $(echo $z) push", "bash -c '$(echo \"$@\")' _ git push", "bash -c '${!1} push' _ 2 git status", "bash -c 'bash -c \"\\$0 push\" $1' _ git status", "bash -c '$0 push' $(which git) status", "bash -c 'set -e; $1 push' _ git",
+        "bash -c '$0 $2' git log push", "bash -c '$0 ${@:2}' git log push", "bash -c 'shift; \"$@\"' a log git push",
+        "bash -c 'echo $1; $0 push' git a", "bash -c '`echo $0` push' git", "bash --rcfile -c 'a b' git push", "bash -o -c a git push", "bash a -c 'echo b' git push", "export g='git push'; bash -c '$g'",
         "eval \"$c\"; f 'git push'", "IFS=_; f() { $1; }; f git_push", "g=xgit; ${g:1} push", "g='xgit push'; ${g:1:8}", "{fd}>x git push",
         # Variables that name a program for Git or gh to run.
         "GIT_PAGER='git push' git log", "PAGER='sh x' git log", "export GIT_SSH_COMMAND='sh x'; git ls-remote o",
@@ -1214,10 +1312,19 @@ PASSED = {
         "gh api repos/a/b/pulls/4", "gh api repos/a/b/pulls --paginate --jq .[].title",
         "gh api -X GET search/issues -f q=x", "gh api -f q=x --method GET search/issues", "gh api a -q .[] -i -H X:y", "",
         "sudo bash -c \"git status\"", "git ls-remote --heads origin",
+        "git log --grep --textconv --format=%s", "git log --author --ext-diff --committer --output x",
         "git log --text -p", "git grep -e Only x", "git grep -n x", "git diff --exit-code", "git diff --no-ext-diff",
         "git grep -e --ext-diff", "git grep -ne --textconv -- src", "git grep -f --tex", "git cat-file -p HEAD:a",
         "git cat-file --batch-all-objects --batch-check --filter=blob:none", "git rev-list --filter=blob:none HEAD"],
     "sh": [
+        "f() { \"$1\" \"$2\" \"$3\"; }; f git log -1",        "read a b c < x; read a b c < x; read a b c < x; read a b c < x; git log $a $b $c", "f() { $1 status; }; f git log -1", "read -r a b <<< 'git status'; $a $b", "bash -c -e 'ls a' git push",
+        "f() { for a in \"$@\"; do git log -1 -- \"$a\"; done; }; f a b", "f() { for a in \"$@\"; do $a; done; }; f 'git status' 'git log'",
+        "f() { \"$1\" build; }; f /src/git/x; git status",
+        "ls | xargs env echo git push", "echo git push | xargs ls", "echo git status | xargs env", "ls | xargs -n1 sudo rm; git status", "bash -c '\"$0\" \"$@\"' git log -1", "bash -c 'cd \"$1\" && git status' _ /src", "ls | xargs -I {} bash -c 'git log -1 -- \"$1\"' _ {}",
+        "z=a; $(echo $z) push", "z=git; cd \"$(dirname $z)\" && ls", "bash -c '$(git rev-parse --show-toplevel)/x.sh $1' _ git", "z=HEAD; $(git rev-parse $z) push",
+        "bash -c 'shift; git status \"$@\"' _ a b", "bash -c 'git log -1 -- \"$1\"' _ git", "bash -c 'cd \"$1\" && \"$2\" status' _ /src git", "bash -c '$1 status' _ git push", "bash -c 'git $1' _ status",
+        "bash -euo pipefail -c 'set -euo pipefail; \"$1\" log -1' _ git", "bash -c '$0 -1 $1' 'git log' push", "bash -c 'for a in $1 $2; do git $a; done' _ status log",
+        "bash -c 'echo ready' git push", "sudo bash --norc -xec 'ls a' git push", "sh -c 'git status' git push", "bash -c ls git push",
         "x=git; echo \"$x status\" | sh", "x=git; f() { \"$@\"; }; f $x log -1", "x='git push'; f() { \"$@\"; }; f echo $x",
         "sha=$(git rev-parse HEAD); f() { \"$@\"; }; f ls $sha", "f() { \"$@\"; }; f ls \"${x@Q}\"",
         "{a..b.." + "9" * 4301 + "}; git status",   # a step past what Python reads

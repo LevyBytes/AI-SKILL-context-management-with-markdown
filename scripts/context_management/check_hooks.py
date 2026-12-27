@@ -717,8 +717,9 @@ def install(harness: str, root: Path, replace: bool, apply: bool, out=print, *, 
     path.parent.mkdir(parents=True, exist_ok=True)
     # A new name each time, so that nothing already there, such as a link that leads outside the project, is written to.
     pending = path.with_name(f"{path.name}.{os.urandom(4).hex()}.writing")
+    handle = open(pending, "xb")   # before the try: a file that is there already is not this call's to delete
     try:
-        with open(pending, "xb") as handle:
+        with handle:
             handle.write(data)
         os.replace(pending, path)
     except OSError:
@@ -960,6 +961,26 @@ def run_self_test(work: Path) -> int:
         expect("install_never_through_a_link", status == 0 and mine.read_bytes() == b"mine" and codex_file.read_bytes() == written["codex"]
                and list(root.rglob("*.writing")) == [planted], "a file that stands under a temporary name is never written to")
         planted.unlink()
+        # Nor is one deleted that got the very name drawn for this write.
+        theirs, name = codex_file.with_name(codex_file.name + ".00000000.writing"), temporary / ("0" * 16 + ".partial")
+        theirs.write_bytes(b"theirs")
+        name.write_bytes(b"theirs")
+        codex_file.unlink()
+        refused, draw, os.urandom = 0, os.urandom, bytes
+        try:
+            for write in (lambda: install("codex", root, True, True, quiet), lambda: run_with_report(temporary / "taken.txt", lambda: 0)):
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        write()
+                except FileExistsError:
+                    refused += 1
+        finally:
+            os.urandom = draw
+        expect("taken_name_kept", refused == 2 and theirs.read_bytes() == name.read_bytes() == b"theirs" and not codex_file.exists()
+               and not (temporary / "taken.txt").exists(), "a file that already has the name drawn for a write stays as it is")
+        theirs.unlink()
+        name.unlink()
+        install("codex", root, True, True, quiet)
         # A failed step is warned about whether the call ran or a guard denied it.
         (root / "work" / "hooks").mkdir(parents=True, exist_ok=True)
         # Stamped after the install, as check() compares it with the hook file's own time, which is finer than a
@@ -1066,8 +1087,9 @@ def run_with_report(report_file, body) -> int:
               f"finished: {datetime.now().astimezone().isoformat(timespec='seconds')}\nexit: {status}\n\n")
     # A new name each time, so that nothing already there, such as a link that leads elsewhere, is written to.
     partial = target.with_name(f"{os.urandom(8).hex()}.partial")   # short, since the target's own name can be as long as one may be
+    handle = open(partial, "xb")   # before the try: a file that is there already is not this call's to delete
     try:
-        with open(partial, "xb") as handle:
+        with handle:
             handle.write((header + captured).replace("\r\n", "\n").encode("utf-8"))
         os.replace(partial, target)
     except OSError:
