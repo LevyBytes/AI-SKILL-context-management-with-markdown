@@ -10,8 +10,8 @@ Usage:
   python setup.py --self-test --work <folder>
 
 setup.cmd on Windows and setup.sh on Linux start this script with Python 3.12 or newer. On Windows, setup.cmd has
-already set DEVROOT, DEVSKILLS and DEVTOOLS and chosen or made the tools' venv; on Linux this script asks for the
-three variables, writes them to ~/.profile and asks which venv runs the tools: an existing one, saved in
+already set DEVROOT, DEVSKILLS, DEVTOOLS and RESEARCH and chosen or made the tools' venv; on Linux this script asks
+for the four variables, writes them to ~/.profile and asks which venv runs the tools: an existing one, saved in
 $DEVTOOLS/cm-setup/tools-venv.txt, or a new one it makes in $DEVTOOLS/Python/venvs/cm.
 
 In a console the script asks each question there, and Enter takes the suggested answer. An agent's shell takes no
@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
+import io
 import json
 import os
 import platform
@@ -56,7 +58,23 @@ TOOL_MAP = {
 }
 
 SKILL_ROOT = Path(__file__).resolve().parents[2]
-VARIABLES = ("DEVROOT", "DEVSKILLS", "DEVTOOLS")
+
+
+def setup_task(name: str) -> Any:
+    """One of the scripts in scripts/setup_tasks, as a module, so that the full setup and the task alone do the same."""
+    spec = importlib.util.spec_from_file_location(name, SKILL_ROOT / "scripts" / "setup_tasks" / f"{name}.py")
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"{name}.py is missing from the skill's scripts/setup_tasks folder")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+BROWSER = setup_task("set_research_browser")
+VARIABLES = ("DEVROOT", "DEVSKILLS", "DEVTOOLS", "RESEARCH")
+RESEARCH_FOLDER_NAME = "RESEARCH"   # the shared research store's workspace folder in every project
+RESEARCH_OTHER_NAME = "RESEARCH store"   # its name where the project's own folder is called RESEARCH
+DEFAULT_WORKSPACE = "_workspace/project.code-workspace"   # as in the manifest templates
 VENV = ("Python", "venvs", "cm")
 TOOLS_VENV_FILE = ("cm-setup", "tools-venv.txt")   # under DEVTOOLS: an existing venv the owner chose for the tools
 PYTHON_PROBE = "import sys; print(*sys.version_info[:2])"   # prints an interpreter's major and minor version
@@ -194,15 +212,20 @@ class Net:
     def download(self, url: str, target: Path) -> None:
         request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         target.parent.mkdir(parents=True, exist_ok=True)
-        partial = target.with_name(target.name + ".part")
-        with self.open(request, 120) as response, partial.open("wb") as out:
-            total = 0
-            while chunk := response.read(1 << 20):
-                out.write(chunk)
-                total += len(chunk)
-                if total % (32 << 20) < len(chunk):
-                    print(f"    {total >> 20} MB", flush=True)
-        partial.replace(target)
+        # A new name each time, so that nothing already there, such as a link that leads elsewhere, is written to.
+        partial = target.with_name(f"{target.name}.{os.urandom(4).hex()}.part")
+        out = partial.open("xb")   # before the try: a file that is there already is not this call's to delete
+        try:
+            with out, self.open(request, 120) as response:
+                total = 0
+                while chunk := response.read(1 << 20):
+                    out.write(chunk)
+                    total += len(chunk)
+                    if total % (32 << 20) < len(chunk):
+                        print(f"    {total >> 20} MB", flush=True)
+            partial.replace(target)
+        finally:
+            partial.unlink(missing_ok=True)
 
 
 class Runner:
@@ -227,6 +250,7 @@ class Question:
     when: str = ""
     options: tuple[str, ...] = ()
     required: bool = True
+    assumed: bool = False   # an answers file written before the question existed gets the suggestion, and the plan says so
 
 
 @dataclass
@@ -241,6 +265,7 @@ class Session:
                  runner: Runner | None = None, skill_root: Path = SKILL_ROOT, stamp: str | None = None) -> None:
         self.m = machine
         self.answers: dict[str, Any] = dict(answers or {})
+        self.assumed: list[str] = []   # the answers a file left out that setup filled in with their suggestions
         self.net = net or Net()
         self.runner = runner or Runner()
         self.skill_root = skill_root
@@ -560,6 +585,15 @@ def check_answer(s: Session, q: Question, raw: Any) -> Any:
         if text.lower() in NO:
             raise SetupStop(f"{q.id} declined: setup cannot go on without {', '.join(VARIABLES)}")
         return str(absolute(text, q.id))
+    if q.kind == "profile":
+        text = "" if raw is None else str(raw).strip()
+        if text.lower() in NO or not text:
+            return "n"
+        profile = Path(q.suggest(s)) if text.lower() in YES else absolute(text, q.id)
+        wrong = BROWSER.problem(profile)
+        if wrong:
+            raise SetupStop(f"{q.id}: {wrong}")
+        return str(profile)
     if q.kind == "tool":
         if isinstance(raw, dict) and "folder" in raw and s.default_folder(q.id) is None:
             raise SetupStop(f"{q.id} does not support a custom install folder. Use n or an existing installation")
@@ -630,9 +664,10 @@ def check_answer(s: Session, q: Question, raw: Any) -> Any:
 
 # ---------------------------------------------------------------- questions
 
-def ask_variable(name: str, purpose: str, suggest: Callable[[Session], Path]) -> Question:
+def ask_variable(name: str, purpose: str, suggest: Callable[[Session], Path], assumed: bool = False) -> Question:
     return Question(name, lambda s: f"{name}, {purpose}", "folder", lambda s: str(suggest(s)),
-                    lambda s: not s.m.windows and not s.m.env.get(name), when=f"on Linux, while {name} is not set")
+                    lambda s: not s.m.windows and not s.m.env.get(name), when=f"on Linux, while {name} is not set",
+                    assumed=assumed)
 
 
 def tool_text(tool: str) -> Callable[[Session], str]:
@@ -660,6 +695,8 @@ QUESTIONS: list[Question] = [
     ask_variable("DEVROOT", "the folder for projects and development files", lambda s: s.m.home / "dev"),
     ask_variable("DEVSKILLS", "the folder that keeps your skills", lambda s: (s.var("DEVROOT") or s.m.home / "dev") / "SKILLS"),
     ask_variable("DEVTOOLS", "the folder for tools such as Python, VS Code and Codex", lambda s: s.m.home / "tools"),
+    ask_variable("RESEARCH", "the research store every project shares",
+                 lambda s: (s.var("DEVROOT") or s.m.home / "dev") / "RESEARCH", assumed=True),
     # On Windows setup.ps1 asks this one first; setup.py reads the same answer while the choice is not saved yet.
     Question("tools_venv", lambda s: "Which venv should run the context tools? Give an existing venv's folder, the "
              f"one holding pyvenv.cfg, or n to make {s.tools_dir().joinpath(*VENV)}", "venv", lambda s: "n",
@@ -682,6 +719,13 @@ QUESTIONS: list[Question] = [
              f"PATH. Set CLAUDE_CODE_GIT_BASH_PATH to {git_bash(s)} in ~/.claude/settings.json?", "yn", lambda s: "y",
              lambda s: s.m.windows and s.will_have("claude") and git_bash(s) is not None and not git_bash_found(s),
              when="on Windows, when Claude Code will run and Git is outside Program Files"),
+    Question("research_browser", lambda s: "Set up a Chrome profile for finding and downloading studies? Setup opens your "
+             "Chrome on it, at the page of the Playwright Extension, and you add the extension there. Chrome keeps the "
+             "extension inside the profile, so this folder holds both", "profile",
+             lambda s: str(BROWSER.suggested(s.var("DEVROOT") or s.m.home / "dev")),
+             lambda s: BROWSER.find_chrome(s.m.windows, s.m.env) is not None
+             and not BROWSER.installed(BROWSER.suggested(s.var("DEVROOT") or s.m.home / "dev")),
+             when="Google Chrome is found, and the suggested profile does not have the extension yet", required=False),
     Question("skill_copy", lambda s: f"{s.skill_target()} differs from this copy of the skill. Keep it, or replace it "
              "(the old folder moves to DEVTOOLS/cm-setup/replaced)?", "choice", lambda s: "keep",
              lambda s: tree_state(s.skill_root, s.skill_target()) == "different", options=("keep", "replace"),
@@ -708,7 +752,7 @@ QUESTIONS: list[Question] = [
              "choice", lambda s: "full", lambda s: s.value("project") == "y", options=("full", "codex-cli"),
              when="project is y", required=False),
     Question("workspace_file", lambda s: "The VS Code workspace file, relative to the project folder", "line",
-             lambda s: f".vscode/{s.value('project_name') or 'project'}.code-workspace",
+             lambda s: DEFAULT_WORKSPACE,
              lambda s: s.value("project") == "y" and s.value("project_mode") == "full", when="full workspace"),
     Question("project_venv", lambda s: "Do you have an already existing venv you would like to use for this project? "
              "Give its folder, the one holding pyvenv.cfg, or n", "venv", lambda s: "n",
@@ -723,11 +767,24 @@ QUESTIONS: list[Question] = [
              lambda s: "", lambda s: s.value("project") == "y", when="project is y", required=False),
     Question("publication", lambda s: "Where its work is published, if anywhere (Enter leaves a placeholder)", "line",
              lambda s: "", lambda s: s.value("project") == "y", when="project is y", required=False),
+    Question("coderabbit", lambda s: "Does CodeRabbit review this project's pull requests? Then the project gets the rule "
+             "that a pull request has 100 changed files or fewer", "yn", lambda s: "n",
+             lambda s: s.value("project") == "y", when="project is y", required=False),
     Question("objective_claude", lambda s: "Claude Code's first objective, one line (Enter leaves a placeholder)",
              "line", lambda s: "", lambda s: s.value("project") == "y" and s.value("project_mode") == "full",
              when="full workspace", required=False),
     Question("objective_codex", lambda s: "Codex's first objective, one line (Enter leaves a placeholder)", "line",
              lambda s: "", lambda s: s.value("project") == "y", when="project is y", required=False),
+    Question("gemini", lambda s: "Write GEMINI.md and a checkpoint for Google's agents, Antigravity and Gemini CLI?", "yn",
+             lambda s: "y", lambda s: s.value("project") == "y" and s.value("project_mode") == "full",
+             when="full workspace", required=False),
+    Question("objective_gemini", lambda s: "Gemini's first objective, one line (Enter leaves a placeholder)", "line",
+             lambda s: "", lambda s: s.value("project") == "y" and s.value("project_mode") == "full"
+             and s.value("gemini") == "y", when="full workspace and gemini is y", required=False),
+    Question("agent_context", lambda s: "Should the agents share one set of instructions (shared), or should each have "
+             "its own, free to differ (separate)?", "choice", lambda s: "shared",
+             lambda s: s.value("project") == "y" and s.value("project_mode") == "full", options=("shared", "separate"),
+             when="full workspace", required=False),
     Question("project_skills", lambda s: "Skills to link inside the project as well: all, none, or names separated by "
              "commas", "skills", lambda s: "none", lambda s: s.value("project") == "y", when="project is y"),
     Question("hooks", lambda s: ("Install Codex CLI hooks (y or n)?" if s.value("project_mode") == "codex-cli"
@@ -899,6 +956,12 @@ def detect(s: Session) -> dict[str, Any]:
             entry["optional"] = "omit for a full workspace"
         elif q.id == "codex_clients":
             entry["optional"] = "omit for both Codex clients in a full workspace"
+        elif q.id == "gemini":
+            entry["optional"] = "omit to write GEMINI.md"
+        elif q.id == "agent_context":
+            entry["optional"] = "omit to share"
+        elif q.id in ("research_browser", "coderabbit"):
+            entry["optional"] = "omit for n"
         elif not q.required:
             entry["optional"] = "an empty string leaves a placeholder or nothing"
         questions.append(entry)
@@ -940,7 +1003,10 @@ def collect(s: Session, raw: dict[str, Any]) -> None:
         if not q.applies(s):
             continue
         if q.id not in raw:
-            if q.required:
+            if q.assumed:
+                s.answers[q.id] = check_answer(s, q, q.suggest(s))
+                s.assumed.append(q.id)
+            elif q.required:
                 missing.append(q.id)
             continue
         s.answers[q.id] = check_answer(s, q, raw[q.id])
@@ -963,9 +1029,9 @@ def console_ask(s: Session, read: Callable[[str], str] = input) -> None:
                     hint = "[Y/n, p = an existing installation]"
                 if str(suggested).lower() == "n":
                     hint = hint.replace("[Y/n", "[y/N")
-            elif q.kind in ("yn", "folder"):
+            elif q.kind in ("yn", "folder", "profile"):
                 hint = "[Y/n]" if str(suggested).lower() != "n" else "[y/N]"
-                if q.kind == "folder":
+                if q.kind != "yn":
                     hint = f"[Y = {suggested}, n, or another folder]"
             elif q.kind == "venv":
                 hint = "[N, or the venv's folder]"
@@ -1057,8 +1123,9 @@ def build_plan(s: Session) -> list[Step]:
     steps: list[Step] = []
     if not s.m.windows and any(not s.m.env.get(name) for name in VARIABLES):
         values = {name: str(s.var(name)) for name in VARIABLES}
+        assumed = f" ({', '.join(s.assumed)}: not in the answers file, so its usual folder)" if s.assumed else ""
         steps.append(Step(f"Write {', '.join(f'{k}={v}' for k, v in values.items())} to ~/.profile and make the "
-                          "folders", lambda: write_variables(s, values), critical=True))
+                          f"folders{assumed}", lambda: write_variables(s, values), critical=True))
     chosen = s.answers.get("tools_venv")
     if chosen and chosen != "n" and Path(chosen) != s.recorded_venv():
         steps.append(Step(f"Run the context tools with the venv {chosen}, saved in "
@@ -1085,6 +1152,10 @@ def build_plan(s: Session) -> list[Step]:
     if QUESTIONS_BY_ID["claude_git_bash"].applies(s) and s.value("claude_git_bash") == "y":
         steps.append(Step(f"Set CLAUDE_CODE_GIT_BASH_PATH={git_bash(s)} in ~/.claude/settings.json",
                           lambda: claude_git_bash(s)))
+    profile = s.answers.get("research_browser", "n")   # only an answer opens a browser, never the suggestion
+    if profile != "n" and not BROWSER.installed(Path(profile)):
+        steps.append(Step(f"Make the Chrome profile {profile} and open Chrome on it, where you add the Playwright Extension",
+                          lambda: research_browser(s, Path(profile))))
     state = tree_state(s.skill_root, s.skill_target())
     if state == "missing" or (state == "different" and s.value("skill_copy") == "replace") or state == "unknown":
         steps.append(Step(f"Copy this skill into {s.skill_target() or '$DEVSKILLS'}", lambda: copy_skill(s)))
@@ -1227,10 +1298,16 @@ def child_env(s: Session) -> dict[str, str]:
 
 
 def write_text(path: Path, text: str) -> None:
+    """Put a file in its place in one step, through a new file with a new name, so that no link waiting there is written to."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".setup-tmp")
-    temporary.write_bytes(text.encode("utf-8"))
-    temporary.replace(path)
+    temporary = path.with_name(f"{path.name}.{os.urandom(4).hex()}.setup-tmp")
+    handle = temporary.open("xb")   # before the try: a file that is there already is not this call's to delete
+    try:
+        with handle:
+            handle.write(text.encode("utf-8"))
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def profile_block(text: str, name: str, lines: list[str]) -> str:
@@ -1515,6 +1592,13 @@ def claude_git_bash(s: Session) -> str:
     return f"set in {settings}"
 
 
+def research_browser(s: Session, profile: Path) -> str:
+    chrome = BROWSER.find_chrome(s.m.windows, s.m.env)
+    if chrome is None:
+        raise StepFailed("Google Chrome was not found")
+    return BROWSER.make(profile, chrome)
+
+
 def copy_skill(s: Session) -> str:
     target = s.skill_target()
     if target is None:
@@ -1538,7 +1622,7 @@ def skill_script(s: Session, relative: str) -> Path:
     return s.skill_root / relative
 
 
-def check_initializer(script: Path, cli_only: bool = False) -> None:
+def check_initializer(script: Path, cli_only: bool = False, reviews: bool = False) -> None:
     """A retained initializer must read both setup choices before it can plan a project."""
     validator = script.with_name("validate-project-setup.py")
     try:
@@ -1552,6 +1636,12 @@ def check_initializer(script: Path, cli_only: bool = False) -> None:
         missing = "context.hook_clients"
     elif cli_only and ("V.cli_only(" not in source or "def cli_only(" not in validation):
         missing = "context.project_mode"
+    elif not cli_only and ("V.router_imports(" not in source or "\ndef router_imports(" not in validation):
+        missing = "context.router_imports"
+    elif "V.git_blocks(" not in source or "\ndef git_blocks(" not in validation:
+        missing = "git_blocks"   # without it, a kept copy would set up a project whose agents can commit and push
+    elif reviews and ("V.coderabbit_reviews(" not in source or "\ndef coderabbit_reviews(" not in validation):
+        missing = "coderabbit_reviews"   # without it, a kept copy would leave the rule out and say nothing
     else:
         return
     raise StepFailed(f"{script} lacks support for {missing}. Update the skill's DEVSKILLS copy instead of "
@@ -1581,6 +1671,19 @@ def project_venv_default(s: Session) -> Path:
     return (s.var("DEVROOT") or s.m.home / "dev") / "Python" / "venvs" / name
 
 
+def shown_name(s: Session, root: Path) -> str:
+    """The project's name in its window title, launcher and documents: the folder's name without the owner's prefix."""
+    return root.name.removeprefix(str(s.value("name_prefix") or "")) or root.name
+
+
+def without_router(context: dict[str, Any], router: str) -> None:
+    """Take a router and its checkpoint out of the manifest's context."""
+    context["required_documents"].remove(context["checkpoints"][router])
+    context["router_imports"].pop(router, None)
+    for field in ("objectives", "router_targets", "checkpoints"):
+        del context[field][router]
+
+
 def project_manifest(s: Session) -> dict[str, Any]:
     """The setup manifest for the answers, from the skill's own template; it still runs through initialize-project.py."""
     root = s.project_root()
@@ -1591,11 +1694,9 @@ def project_manifest(s: Session) -> dict[str, Any]:
     name = root.name
     workspace = str(s.value("workspace_file")).replace("\\", "/")
     values = {
-        "__PROJECT_IDENTITY__": name, "__PROJECT_ROOT__": str(root), "__CONTEXT_ROOT__": str(root),
+        "__PROJECT_IDENTITY__": shown_name(s, root), "__PROJECT_ROOT__": str(root), "__CONTEXT_ROOT__": str(root),
         "__SOURCE_ROOT__": str(s.value("source_root") or root), "__PROJECT_NAME__": name, "__CONTEXT_NAME__": name,
-        "__SOURCE_NAME__": Path(str(s.value("source_root") or root)).name, "__WINDOW_TITLE__": f"{name}${{separator}}${{appName}}",
-        "__WORKSPACE_RELATIVE_TO_LAUNCHER__": workspace.replace("/", "\\"),
-        "__CLAUDE_TEMP_RELATIVE_TO_LAUNCHER__": ".agent-temp\\claude", "__LAUNCHER_FILE__": f"open_{name}_vscode.cmd",
+        "__SOURCE_NAME__": Path(str(s.value("source_root") or root)).name, "__LAUNCHER_FILE__": f"open_{shown_name(s, root)}_vscode.cmd",
     }
     manifest = fill(json.loads(text), values)
     leftover = re.findall(r"__[A-Z][A-Z0-9_]*__", json.dumps(manifest))
@@ -1603,14 +1704,33 @@ def project_manifest(s: Session) -> dict[str, Any]:
         raise StepFailed(f"the manifest template kept placeholders: {sorted(set(leftover))}")
     manifest["project"]["name_prefix"] = s.value("name_prefix") or ""
     manifest["paths"]["workspace"] = workspace
+    manifest["launcher"]["workspace_relative"] = workspace.replace("/", "\\")
     manifest["context"]["path_variables"] = list(VARIABLES)
     manifest["context"]["hook_clients"] = hook_clients(s)
+    # The shared research store is a folder of every project's workspace and a write root for both agents, not a link.
+    research = s.var("RESEARCH")
+    same = lambda path: os.path.normcase(os.path.realpath(str(path)))   # through links, as validation compares them
+    if research and same(research) not in {same(root), same(s.value("source_root") or root)}:
+        manifest["project"]["auxiliary_roots"].append(str(research))
+        manifest["workspace"]["folder_order"].append(str(research))
+        taken = {str(folder).casefold() for folder in manifest["workspace"]["folder_names"]}
+        manifest["workspace"]["folder_names"].append(
+            RESEARCH_OTHER_NAME if RESEARCH_FOLDER_NAME.casefold() in taken else RESEARCH_FOLDER_NAME)
+        for provider in ("claude", "codex"):
+            manifest["providers"][provider]["access_roots"].append(str(research))
     brief = manifest["context"]["brief"]
     for key in ("purpose", "boundaries", "publication"):
         brief[key] = s.value(key) or None
+    if s.value("coderabbit") == "y":   # left out otherwise, so the manifests of earlier setups still match
+        manifest["coderabbit_reviews"] = True
     objectives = manifest["context"]["objectives"]
     objectives["CLAUDE.md"] = s.value("objective_claude") or None
     objectives["AGENTS.md"] = s.value("objective_codex") or None
+    objectives["GEMINI.md"] = s.value("objective_gemini") or None
+    if s.value("project_mode") == "codex-cli" or s.value("gemini") != "y":
+        without_router(manifest["context"], "GEMINI.md")
+    if s.value("agent_context") == "separate":   # a full router for each agent, which validation lets differ
+        manifest["context"]["router_imports"], manifest["context"]["router_parity"] = {}, None
     existing = str(s.value("project_venv") or "n")
     if existing != "n":
         manifest["workspace"]["python_venv"] = {"path": existing, "create": False}
@@ -1628,11 +1748,9 @@ def project_manifest(s: Session) -> dict[str, Any]:
         context = manifest["context"]
         context["project_mode"] = "codex-cli"
         context["router_parity"] = None
-        for field in ("objectives", "router_targets", "checkpoints"):
-            del context[field]["CLAUDE.md"]
-        context["required_documents"].remove("context/CHECKPOINT_CLAUDE.md")
+        without_router(context, "CLAUDE.md")
         manifest["required_folders"] = [name for name in manifest["required_folders"]
-                                        if name not in (".claude", ".agent-temp/claude")]
+                                        if name not in (".claude", "work/temp")]
         del manifest["providers"]["claude"]
         del manifest["paths"]["claude_settings"], manifest["paths"]["workspace"]
         manifest["workspace"]["terminal"] = None
@@ -1641,12 +1759,23 @@ def project_manifest(s: Session) -> dict[str, Any]:
         for source in manifest["skill_sources"]:
             source["harnesses"] = ["codex"]
     elif s.m.windows:
+        # The template's terminal loads the Visual Studio developer shell, which is left out where none is installed.
+        manifest["workspace"]["terminal"]["developer_shell"] = visual_studio(s.m)
         code = s.paths.get("vscode") or s.found("vscode")
         manifest["launcher"]["code_exe"] = str(code) if code and code.name.lower() == "code.exe" else None
     else:
         manifest["paths"]["launcher"] = None
         manifest["launcher"]["enabled"] = False
+        manifest["workspace"]["terminal"] = None
+        manifest["workspace"]["automatic_python_activation"] = None
     return manifest
+
+
+def visual_studio(machine: Machine) -> bool:
+    """Whether the Visual Studio Installer, whose vswhere the terminal profile runs, is on this machine."""
+    env = {name.upper(): value for name, value in machine.env.items()}
+    folder = env.get("PROGRAMFILES(X86)")
+    return bool(folder) and (Path(folder) / "Microsoft Visual Studio/Installer/vswhere.exe").is_file()
 
 
 def fill(value: Any, values: dict[str, str]) -> Any:
@@ -1669,7 +1798,7 @@ def initialize_command(s: Session, manifest: Path, apply: bool, report: Path | N
     if report:
         args += ["--report", str(report)]
     script = skill_script(s, "scripts/initialize-project.py")
-    check_initializer(script, s.value("project_mode") == "codex-cli")
+    check_initializer(script, s.value("project_mode") == "codex-cli", s.value("coderabbit") == "y")
     return python_command(s, script, *args)
 
 
@@ -1777,10 +1906,10 @@ def closing(s: Session, failed: int) -> str:
         if s.value("project_mode") == "codex-cli":
             opener = f"Open Codex CLI in {root}"
         elif s.m.windows:
-            opener = f"Open the project with {root / f'open_{root.name}_vscode.cmd'}"
+            opener = f"Open the project with {root / f'open_{shown_name(s, root)}_vscode.cmd'}"
         else:
             opener = f"Open the project with: code {root / str(s.value('workspace_file'))}"
-        done = " Setup installed the selected hook files. Skip those installation steps." if s.hooks_installed else ""
+        done = " The selected hook files are installed, so skip any step there that installs them." if s.hooks_installed else ""
         lines.append(f"3. {opener}, then follow the NEXT list that initialize-project.py printed.{done}")
     lines.append("Record lasting decisions with their source. Readiness remains unverified until machine, "
                  "manifest and selected client checks pass.")
@@ -1810,7 +1939,8 @@ def run(args: argparse.Namespace, machine: Machine | None = None, read: Callable
         print(json.dumps(maintenance(m, args.optional), indent=1, ensure_ascii=False))
         return 0
     if m.windows and not args.detect and any(not m.env.get(name) for name in VARIABLES):
-        raise SetupStop("DEVROOT, DEVSKILLS and DEVTOOLS are not all set: start setup with setup.cmd, which sets them")
+        raise SetupStop("DEVROOT, DEVSKILLS, DEVTOOLS and RESEARCH are not all set: start setup with setup.cmd, "
+                        "which sets them")
     if args.detect:
         print(json.dumps(detect(s), indent=1, ensure_ascii=False))
         return 0
@@ -1988,13 +2118,16 @@ def self_test(work: Path) -> int:
     expect("selected_clients", hook_clients(solo) == ["codex-cli"] and closing(solo, 0).endswith("--clients codex-cli")
            and "Claude Code:" not in closing(solo, 0) and "VS Code:" not in closing(solo, 0))
     cli_root = work / "cli" / "Startup"
-    cli = Session(machine("cli", system="windows" if os.name == "nt" else "linux"), {
+    cli_research = work / "cli" / "research-store"   # setup makes RESEARCH before the project, which needs it to exist
+    cli_research.mkdir(parents=True, exist_ok=True)
+    cli = Session(machine("cli", system="windows" if os.name == "nt" else "linux", env={"RESEARCH": str(cli_research)}), {
         "project": "y", "project_mode": "codex-cli", "project_folder": str(cli_root), "name_prefix": "Start", "hooks": "y",
         "project_skills": "none", "purpose": "Record the environment.", "boundaries": "This folder.",
         "publication": "Local only.", "objective_codex": "Check the interpreter.", "project_venv": str(sys.prefix)})
     cli.paths["project"] = cli_root
     expect("cli_questions", all(not QUESTIONS_BY_ID[key].applies(cli)
-                                for key in ("workspace_file", "objective_claude", "codex_clients")))
+                                for key in ("workspace_file", "objective_claude", "gemini", "objective_gemini",
+                                            "agent_context", "codex_clients")))
     expect("cli_opener", "Open Codex CLI" in closing(cli, 0) and "vscode" not in closing(cli, 0).lower())
     check_initializer(SKILL_ROOT / "scripts/initialize-project.py", True)
     cli_data = project_manifest(cli)
@@ -2024,7 +2157,8 @@ def self_test(work: Path) -> int:
     expect("cli_files", all((cli_root / name).is_file() for name in (
         ".codex/config.toml", "AGENTS.md", "context/CHECKPOINT_CODEX.md", "context/scripts/tasks.py"))
         and not any((cli_root / name).exists() for name in (
-            "CLAUDE.md", ".claude", ".agent-temp/claude", "context/CHECKPOINT_CLAUDE.md", ".vscode"))
+            "CLAUDE.md", ".claude", "work/temp", "context/CHECKPOINT_CLAUDE.md", "_workspace", "GEMINI.md",
+            "context/CHECKPOINT_GEMINI.md"))
         and not list(cli_root.glob("*.cmd")))
     router = cli_root / "AGENTS.md"
     expect("cli_router", router.is_file() and "Codex updates Current Objectives and Resume State."
@@ -2255,6 +2389,12 @@ def self_test(work: Path) -> int:
     (old.parent / "validate-project-setup.py").write_text("\ndef python_venv(c):\n    pass\n", encoding="utf-8")
     expect_missing("context.hook_clients", False)
     expect_missing("context.hook_clients", True)
+    old.write_text('venv = V.python_venv(contract)\nclients = manifest["context"].get("hook_clients")\n', encoding="utf-8")
+    expect_missing("context.router_imports", False)
+    old.write_text(old.read_text(encoding="utf-8") + "imports = V.router_imports(context)\n", encoding="utf-8")
+    with (old.parent / "validate-project-setup.py").open("a", encoding="utf-8") as handle:
+        handle.write("\ndef router_imports(c):\n    pass\n")
+    expect_missing("git_blocks", False)
 
     # Profile blocks and PATH lists change once and keep everything else.
     text = profile_block("export A=1\n", "variables", ["export DEVROOT='/x'"])
@@ -2283,13 +2423,14 @@ def self_test(work: Path) -> int:
         "https://x/codex.tgz": codex_package,
     })
     runner = FakeRunner(m.home)
-    answers = {"DEVROOT": str(devroot), "DEVSKILLS": str(skills), "DEVTOOLS": str(devtools), "vscode": "n",
+    answers = {"DEVROOT": str(devroot), "DEVSKILLS": str(skills), "DEVTOOLS": str(devtools),
+               "RESEARCH": str(devroot / "RESEARCH"), "vscode": "n",
                "git": "n", "claude": "y", "codex": "y", "path": "y", "skills": "all", "skill_harnesses": "both",
                "project": "y", "project_name": "Sample", "project_folder": str(devroot / "PROJECTS" / "Sample"),
-               "name_prefix": "", "layout": "single", "workspace_file": ".vscode/Sample.code-workspace",
+               "name_prefix": "", "layout": "single", "workspace_file": "_workspace/Sample.code-workspace",
                "tools_venv": "n", "project_venv": "n", "project_venv_create": "y", "purpose": "Try the setup.", "boundaries": "Only this folder.", "publication": "None.",
                "objective_claude": "Read the brief.", "objective_codex": "Read the brief.",
-               "project_skills": "none", "hooks": "y"}
+               "objective_gemini": "Read the brief.", "project_skills": "none", "hooks": "y"}
     answers_file = work / "linux_run" / "answers.json"
     answers_file.write_text(json.dumps(answers), encoding="utf-8")
     plan_only = argparse.Namespace(detect=False, answers=answers_file, apply=False)
@@ -2324,7 +2465,8 @@ def self_test(work: Path) -> int:
             manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
             expect("linux_run_manifest", manifest["launcher"]["enabled"] is False and manifest["paths"]["launcher"] is None
                    and manifest["context"]["brief"]["purpose"] == "Try the setup."
-                   and manifest["context"]["path_variables"] == list(VARIABLES))
+                   and manifest["context"]["path_variables"] == list(VARIABLES)
+                   and manifest["project"]["auxiliary_roots"] == [str(devroot / "RESEARCH")])
         router = (project / "CLAUDE.md").read_text(encoding="utf-8") if (project / "CLAUDE.md").is_file() else ""
         expect("linux_run_router_commands", "$DEVTOOLS/Python/venvs/cm/bin/python" in router, router[:600])
         expect("linux_run_hooks", (project / ".claude" / "settings.local.json").is_file()
@@ -2335,17 +2477,32 @@ def self_test(work: Path) -> int:
         expect("linux_second_plan_empty", not second_steps and "create=0 update=0" in again.project_dry_run,
                str([step.title for step in second_steps]))
 
+    # An answers file from before RESEARCH was asked still works: the plan names the usual folder and says so.
+    old = Session(machine("old_answers", interactive=False))
+    before = {"DEVROOT": str(work / "old" / "dev"), "DEVSKILLS": str(work / "old" / "skills"), "DEVTOOLS": str(work / "old" / "tools")}
+    left = stop_message(lambda: collect(old, before))
+    old.answers |= {q.id: "n" for q in QUESTIONS if q.id not in old.answers and q.kind in ("tool", "yn", "venv")}
+    title = build_plan(old)[0].title if "RESEARCH" not in left else left
+    expect("answers_before_research", old.answers.get("RESEARCH") == str(Path(before["DEVROOT"]) / "RESEARCH")
+           and "DEVROOT" not in left and f"RESEARCH={Path(before['DEVROOT']) / 'RESEARCH'}" in title
+           and "RESEARCH: not in the answers file" in title, title)
+    without_root = stop_message(lambda: collect(Session(machine("old_answers_2", interactive=False)), {}))
+    expect("other_answers_still_needed", "DEVROOT, DEVSKILLS, DEVTOOLS" in without_root and "RESEARCH" not in without_root,
+           without_root)
+
     # The console: a path variable declined twice stops; Enter, y, a folder and c for another folder are taken.
     m = machine("console", interactive=True)
     replies = iter(["n", "n"])
     message = stop_message(lambda: console_ask(Session(m), lambda prompt: next(replies)))
     expect("console_declined_twice", "declined" in message, message)
     codex_folder = str(work / "console" / "codex")
-    replies = iter(["", "y", str(work / "console" / "tools"), "", "n", "n", "n", "c", codex_folder, "n", "none", "n"])
+    replies = iter(["", "y", str(work / "console" / "tools"), "", "", "n", "n", "n", "c", codex_folder, "n", "none",
+                    "n"])
     s = Session(m)
     console_ask(s, lambda prompt: next(replies))
     expect("console_answers", s.answers.get("DEVROOT") == str(m.home / "dev")
            and s.answers.get("DEVSKILLS") == str(m.home / "dev" / "SKILLS")
+           and s.answers.get("RESEARCH") == str(m.home / "dev" / "RESEARCH")
            and s.answers.get("codex") == {"folder": codex_folder} and s.answers.get("path") == "n"
            and s.answers.get("project") == "n" and s.answers.get("tools_venv") == "n", json.dumps(s.answers))
 
@@ -2364,7 +2521,7 @@ def self_test(work: Path) -> int:
         return read
 
     m = machine("console_p", interactive=True)
-    replies = ["", "", "", "", "p", "", "n", "n", "n", "n", "none", "n"]
+    replies = ["", "", "", "", "", "p", "", "n", "n", "n", "n", "none", "n"]
     prompts: list[str] = []
     back = Session(m)
     stopped = stop_message(lambda: console_ask(back, feed(replies, prompts)))
@@ -2394,6 +2551,50 @@ def self_test(work: Path) -> int:
         message = str(exc)
     expect("digest_mismatch_refused", "does not match" in message and not any(downloads(s).glob("claude-*")), message)
 
+    # A file that waits under a temporary name can be a link; a hard link shows it without Windows rights.
+    class Broken(io.BytesIO):
+        def read(self, size: int = -1) -> bytes:
+            if self.tell():
+                raise OSError("the connection broke")
+            return super().read(4)
+
+    links = work / "links"
+    links.mkdir()
+    mine, planted = links / "mine.txt", [links / "got.zip.part", links / "profile.setup-tmp"]
+    mine.write_bytes(b"mine")
+    for name in planted:
+        try:
+            os.link(mine, name)
+        except OSError as error:   # a file system without hard links: a plain file waits there instead
+            name.write_bytes(b"mine")
+            skip((f"never_through_a_link, {name.name} as a hard link",), str(error))
+    Net(opener=lambda *_, **__: io.BytesIO(b"archive")).download("https://x/got.zip", links / "got.zip")
+    write_text(links / "profile", "export X=1\n")
+    try:
+        Net(opener=lambda *_, **__: Broken(b"archive")).download("https://x/half.zip", links / "half.zip")
+        broken = "no error"
+    except OSError as error:
+        broken = str(error)
+    left = sorted(path.name for path in links.iterdir())
+    expect("never_through_a_link", mine.read_bytes() == b"mine" and (links / "got.zip").read_bytes() == b"archive"
+           and (links / "profile").read_bytes() == b"export X=1\n" and "connection broke" in broken
+           and left == ["got.zip", "got.zip.part", "mine.txt", "profile", "profile.setup-tmp"], f"{broken} {left}")
+    theirs, refused, draw = [links / "new.zip.00000000.part", links / "new.00000000.setup-tmp"], 0, os.urandom
+    for name in theirs:
+        name.write_bytes(b"theirs")
+    os.urandom = bytes
+    try:
+        for write in (lambda: Net(opener=lambda *_, **__: io.BytesIO(b"archive")).download("https://x/new.zip", links / "new.zip"),
+                      lambda: write_text(links / "new", "x")):
+            try:
+                write()
+            except FileExistsError:
+                refused += 1
+    finally:
+        os.urandom = draw
+    expect("taken_name_kept", refused == 2 and all(name.read_bytes() == b"theirs" for name in theirs)
+           and not (links / "new").exists() and not (links / "new.zip").exists(), str(refused))
+
     # Checks before anything is written: room, network, sudo and target folders.
     @dataclass
     class Commands(Machine):
@@ -2409,7 +2610,8 @@ def self_test(work: Path) -> int:
             return subprocess.CompletedProcess(command, 1, "", "sudo: a password is required")
 
     base = machine("preflight", env={"DEVROOT": str(devroot), "DEVSKILLS": str(skills),
-                                     "DEVTOOLS": str(work / "preflight" / "tools")})
+                                     "DEVTOOLS": str(work / "preflight" / "tools"),
+                                     "RESEARCH": str(work / "preflight" / "RESEARCH")})
     roomy = lambda path: (1, 10 ** 6)  # noqa: E731
     s = Session(base, {"vscode": "n", "git": "n", "claude": "y", "codex": "y"}, net=FakeNet({}, down=(TOOL_HOSTS["claude"][0],)))
     s.free = roomy
@@ -2476,13 +2678,14 @@ def self_test(work: Path) -> int:
            and not sudo_problems(Session(with_sudo, runner=FakeRunner(base.home)))
            and "none of" in " ".join(sudo_problems(Session(none, runner=FakeRunner(base.home)))))
     report = detect(Session(base))
-    expect("detect_free_space", set(report["free_space_mb"]) == {"DEVROOT", "DEVSKILLS", "DEVTOOLS", "home"}
+    expect("detect_free_space", set(report["free_space_mb"]) == {*VARIABLES, "home"}
            and isinstance(report["free_space_mb"]["home"]["free"], int), json.dumps(report["free_space_mb"]))
     down_net = FakeNet(dict(net.files), down=(TOOL_HOSTS["codex"][0],))
     blocked_answers = dict(answers, DEVTOOLS=str(work / "blocked" / "tools"), DEVROOT=str(work / "blocked" / "dev"),
-                           DEVSKILLS=str(work / "blocked" / "dev" / "SKILLS"), project="n")
+                           DEVSKILLS=str(work / "blocked" / "dev" / "SKILLS"),
+                           RESEARCH=str(work / "blocked" / "dev" / "RESEARCH"), project="n")
     for key in ("project_name", "project_folder", "name_prefix", "layout", "workspace_file", "purpose", "boundaries",
-                "publication", "objective_claude", "objective_codex", "project_skills", "hooks"):
+                "publication", "objective_claude", "objective_codex", "objective_gemini", "project_skills", "hooks"):
         blocked_answers.pop(key)
     blocked_file = work / "blocked.json"
     blocked_file.write_text(json.dumps(blocked_answers), encoding="utf-8")
@@ -2503,18 +2706,78 @@ def self_test(work: Path) -> int:
 
     # The Windows manifest: launcher on, its paths in CMD form, Code.exe named.
     m = machine("windows_manifest", system="windows", env={"DEVROOT": "D:/dev", "DEVSKILLS": "D:/dev/SKILLS",
-                                                         "DEVTOOLS": "D:/tools"})
+                                                         "DEVTOOLS": "D:/tools", "RESEARCH": "D:/dev/RESEARCH"})
     s = Session(m, {"project": "y", "project_name": "Win", "project_folder": "D:/dev/PROJECTS/Win", "name_prefix": "K_",
-                    "layout": "single", "workspace_file": ".vscode/Win.code-workspace", "project_skills": "all"})
+                    "layout": "single", "project_skills": "all"})
     s.paths["vscode"] = Path("D:/tools/VSCode/Code.exe")
     manifest = project_manifest(s)
+    shipped = json.loads((SKILL_ROOT / "assets/setup-manifest.template.json").read_text(encoding="utf-8"))
+    opened = Session(m, dict(s.answers))
+    opened.paths["project"] = Path("D:/dev/PROJECTS/K_Win")
     expect("windows_manifest", manifest["project"]["name_prefix"] == "K_"
            and manifest["launcher"]["enabled"] is True
-           and manifest["launcher"]["workspace_relative"] == ".vscode\\Win.code-workspace"
-           and manifest["paths"]["launcher"] == "open_K_Win_vscode.cmd"
+           and manifest["paths"]["workspace"] == DEFAULT_WORKSPACE == shipped["paths"]["workspace"]
+           and manifest["launcher"]["workspace_relative"] == "_workspace\\project.code-workspace"
+           and manifest["launcher"]["temp_relative"] == "work/temp"
+           and manifest["paths"]["launcher"] == "open_Win_vscode.cmd" and manifest["project"]["identity"] == "Win"
+           and manifest["workspace"]["window_title"].startswith("Win${separator}")
+           and manifest["workspace"]["folder_names"][0] == "K_Win"
+           and "open_Win_vscode.cmd" in closing(opened, 0)
            and manifest["launcher"]["code_exe"] == str(Path("D:/tools/VSCode/Code.exe"))
            and manifest["skill_sources"] == [{"root": str(Path("D:/dev/SKILLS"))}]
            and manifest["context"]["brief"]["purpose"] is None, json.dumps(manifest["launcher"]))
+    shared = manifest["context"]
+    s.answers["gemini"] = "n"
+    without = project_manifest(s)["context"]
+    s.answers.update({"gemini": "y", "objective_gemini": "Read the brief.", "agent_context": "separate"})
+    separate = project_manifest(s)["context"]
+    expect("gemini_and_separate", shared["router_imports"] == {"GEMINI.md": "AGENTS.md"} and shared["router_parity"]
+           and "GEMINI" not in json.dumps(without) and without["router_imports"] == {} and without["router_parity"]
+           and separate["router_imports"] == {} and separate["router_parity"] is None
+           and separate["objectives"]["GEMINI.md"] == "Read the brief."
+           and separate["checkpoints"]["GEMINI.md"] == "context/CHECKPOINT_GEMINI.md",
+           "GEMINI.md imports AGENTS.md by default, is left out when declined, and stands alone when each agent has its own context")
+    vswhere = m.home / "x86" / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+    vswhere.parent.mkdir(parents=True)
+    vswhere.write_bytes(b"")
+    m.env["ProgramFiles(x86)"] = str(m.home / "x86")
+    with_studio = project_manifest(s)["workspace"]["terminal"]
+    del m.env["ProgramFiles(x86)"]
+    expect("windows_terminal", manifest["workspace"]["terminal"]["profile_name"] == "Developer PowerShell"
+           and manifest["workspace"]["terminal"]["developer_shell"] is False and with_studio["developer_shell"] is True
+           and manifest["workspace"]["automatic_python_activation"] is False,
+           "a Windows project gets a terminal, with the developer shell only where Visual Studio is installed")
+    # The shared research store: an auxiliary root, a workspace folder named RESEARCH and a write root for both agents.
+    research = str(Path("D:/dev/RESEARCH"))
+    expect("research_root", manifest["project"]["auxiliary_roots"] == [research]
+           and manifest["workspace"]["folder_order"][-1] == research
+           and manifest["workspace"]["folder_names"][-1] == RESEARCH_FOLDER_NAME
+           and all(manifest["providers"][p]["access_roots"][-1] == research for p in ("claude", "codex")),
+           json.dumps(manifest["project"]))
+    named = [project_manifest(Session(m, {**s.answers, "project_name": "Research", "name_prefix": "",
+                                          "project_folder": "D:/dev/PROJECTS/Research", **more}))["workspace"]["folder_names"]
+             for more in ({}, {"layout": "split", "project_folder": "D:/dev/PROJECTS/Hub", "source_root": "D:/src/RESEARCH"})]
+    expect("research_name_free", all(len({name.casefold() for name in names}) == len(names) and names[-1] == RESEARCH_OTHER_NAME
+                                     for names in named), f"a project or source folder named RESEARCH keeps its name ({named})")
+    # RESEARCH can lead to the project's or the source's own folder through a link, which adds no folder.
+    linked = work / "research-link"
+    (linked / "Source").mkdir(parents=True)
+    (linked / "Hub").mkdir()
+    alias = linked / "alias"
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(linked / "Source"), str(alias))
+    else:
+        alias.symlink_to(linked / "Source", target_is_directory=True)
+    given = m.env["RESEARCH"]
+    roots = []
+    for store in (alias, linked / "Source", linked):
+        m.env["RESEARCH"] = str(store)
+        for more in ({"project_folder": str(linked / "Source")}, {"layout": "split", "project_folder": str(linked / "Hub"),
+                                                                 "source_root": str(linked / "Source")}):
+            roots.append(project_manifest(Session(m, {**s.answers, "project_name": "x", "name_prefix": "", **more}))["project"]["auxiliary_roots"])
+    m.env["RESEARCH"] = given
+    expect("research_through_a_link", roots == [[]] * 4 + [[str(linked)]] * 2, f"{roots}")
     # The project's venv: the tools' venv shared by default, an existing one when named, or a new one under DEVROOT.
     tools_venv = str(Session(m).venv_python().parent.parent)
     expect("venv_default_shared", manifest["workspace"]["python_venv"] == {"path": tools_venv, "create": False},
@@ -2523,7 +2786,7 @@ def self_test(work: Path) -> int:
     existing.mkdir(parents=True, exist_ok=True)
     (existing / "pyvenv.cfg").write_text("home = fixture\n", encoding="utf-8")
     venv_answers = {"project": "y", "project_name": "Win", "project_folder": "D:/dev/PROJECTS/Win", "layout": "single",
-                    "workspace_file": ".vscode/Win.code-workspace", "project_skills": "none"}
+                    "workspace_file": "_workspace/Win.code-workspace", "project_skills": "none"}
     chosen = project_manifest(Session(m, {**venv_answers, "project_venv": str(existing)}))["workspace"]["python_venv"]
     declined = project_manifest(Session(m, {**venv_answers, "project_venv": "n", "project_venv_create": "n"}))
     created = project_manifest(Session(m, {**venv_answers, "project_venv": "n", "project_venv_create": "y"}))
@@ -2539,7 +2802,7 @@ def self_test(work: Path) -> int:
 
     # The tools' venv: asked on Linux while none exists; an existing one is saved, used, and not asked for again.
     lm = machine("tools_venv", env={"DEVROOT": str(work / "tv" / "dev"), "DEVSKILLS": str(work / "tv" / "skills"),
-                                    "DEVTOOLS": str(work / "tv" / "tools")})
+                                    "DEVTOOLS": str(work / "tv" / "tools"), "RESEARCH": str(work / "tv" / "RESEARCH")})
     tv = FakeRunner(lm.home)   # answers the version probe for the fixture interpreters below
 
     def fixture_venv(name: str, version: str) -> Path:

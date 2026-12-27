@@ -4,10 +4,11 @@ Open when adopting this skill's tools into a project, or when writing a path int
 
 ## Name folders with environment variables
 
-A path written out in full on one machine, from its drive letter down, ties a project's routers, rules and commands to that machine and its folder layout. Name each top folder with an environment variable instead, and write every other path under it, such as `$env:DEVROOT\SKILLS\context-management-with-markdown`. Two variables cover most setups:
+A path written out in full on one machine, from its drive letter down, ties a project's routers, rules and commands to that machine and its folder layout. Name each top folder with an environment variable instead, and write every other path under it, such as `$env:DEVROOT\SKILLS\context-management-with-markdown`. These variables cover most setups:
 
 - `DEVROOT`: the folder that holds the owner's projects, interpreters and tools, such as a `dev` folder at the top of a drive on Windows, or `/home/<user>/dev` on Linux.
 - `DEVSKILLS`: the folder that holds the skills, `$env:DEVROOT\SKILLS\` in PowerShell or `$DEVROOT/SKILLS/` on macOS and Linux.
+- `RESEARCH`: the research store every project shares, `$env:DEVROOT\RESEARCH\` in PowerShell or `$DEVROOT/RESEARCH/` on macOS and Linux, as [Research store](research-store.md) describes.
 
 No variable is set by default, so nothing in a project depends on one the owner has not agreed to. A path inside the project needs none: rules and routers name the copies that setup keeps in `context/manuals/` and `context/scripts/` by their place in the project, such as `context/scripts/features.py`. A path outside the project, such as the skill's setup script or a shared interpreter, is written under a variable as `$NAME` with forward slashes, such as `$DEVSKILLS/context-management-with-markdown/scripts/initialize-project.py`. A command writes the variable the way its shell expects:
 

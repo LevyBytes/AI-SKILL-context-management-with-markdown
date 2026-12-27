@@ -4,7 +4,12 @@ Open when running a codebase's tests with the self-test runner: every test befor
 
 ## What runs
 
-A script with a `--self-test` option is a test. [`scripts/testing/self_tests.py`](../scripts/testing/self_tests.py) runs each one as `<script> --self-test --work <its own empty folder>`, one at a time, hidden, with the Python that runs the runner and at most 15 minutes each. Each test's output stays in `<work>/<number>_<name>/output.txt`.
+[`scripts/testing/self_tests.py`](../scripts/testing/self_tests.py) runs a codebase's tests one at a time, hidden, with the Python that runs the runner and at most 15 minutes each. Each test's output stays in `<work>/<number>_<name>/output.txt`. It counts as a test:
+
+- a script with a `--self-test` option, which it runs as `<script> --self-test --work <its own empty folder>`;
+- a file `test_<name>.py` in a folder named `tests` that runs its tests when Python starts it, through `if __name__ == "__main__"`, with any spacing and either kind of quotes.
+
+The skill's own test files are in `scripts/tests/`, one for each script they test. They write only in the folder that the environment's `TMPDIR`, `TEMP` or `TMP` names, the first that is set, and remove what they wrote. When none is set, or the folder does not exist or is inside a skill, they run nothing, say so in a `WARNING` and exit 2, which the runner reports as a failure. So is a file whose every check was skipped.
 
 It searches the codebase without these folders: each plain folder line of the root's `.gitignore`, such as `work/`; each name `--exclude` gives; and `.git`, `secrets`, `node_modules`, `__pycache__`, `.venv` and `venv`.
 
@@ -27,6 +32,8 @@ python scripts/testing/self_tests.py --self-test --work <new folder>
 ```
 
 `--work` must be a new or empty folder, outside the codebase or in a folder it skips, such as a project's `work/`.
+
+A test names each case that its folder's file system cannot show, such as a hard link on exFAT, in a `SKIPPED` line or, when its report is JSON, under `skipped`, and goes on with the rest.
 
 ## Output and exit codes
 

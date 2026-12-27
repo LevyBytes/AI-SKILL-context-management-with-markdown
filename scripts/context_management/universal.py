@@ -750,7 +750,8 @@ def opening(text: str, words: int = 6) -> str:
 
 def check_default(source: dict[str, Any], by_hand: bool = False) -> dict[str, Any]:
     """A skill default's citation, checked against the defaults file. A saved one (by_hand) holds when an update of the
-    skill moved the default: its words open exactly one line of the file, which it then cites."""
+    skill moved the default, or put a sentence before the cited one: its words open exactly one line of the file, or else are in
+    exactly one, which it then cites."""
     path = Path(source["path"]) if by_hand else expand_text(source["path"], "source.path")
     if not path.is_absolute():
         raise Refusal("invalid_value", "source.path must be an absolute path to the defaults file", "source.path")
@@ -761,6 +762,10 @@ def check_default(source: dict[str, Any], by_hand: bool = False) -> dict[str, An
     line = source["line"]
     if by_hand and (line > len(lines) or opening(lines[line - 1]) != source["words"]):
         moved = [number for number, text in enumerate(lines, 1) if text.strip() and opening(text) == source["words"]]
+        if not moved and (words := source["words"].removeprefix("- ")):
+            moved = [number for number, text in enumerate(lines, 1) if words in text]
+            if len(moved) == 1:
+                return {"path": Path(os.path.realpath(path)).as_posix(), "line": moved[0], "words": source["words"]}
         line = moved[0] if len(moved) == 1 else line
     if line > len(lines) or not lines[line - 1].strip():
         raise Refusal("source_line", f"line {line} of {path.name} holds no default", "source.line",
@@ -1904,6 +1909,19 @@ def self_test(work: Path) -> int:
             with checks.assertRaises(Refusal) as caught:
                 check_source(moved_cite, day, by_hand=True)   # words that open two lines name no one default
             checks.assertEqual(caught.exception.error, "source_words")
+            # So does an update that puts a sentence before the cited one, while a new call cites how the line opens now.
+            grown = "- A sentence added first. Default entry one holds in every project."
+            for rows, found in (([grown], default["line"] + 1), ([grown, grown], None), ([], None)):
+                moved_defaults.write_text("\n".join([*default_lines[:default["line"] - 1], "- A rule added above.", *rows, ""]), encoding="utf-8", newline="\n")
+                if found:
+                    checks.assertEqual(check_source(moved_cite, day, by_hand=True), {**moved_cite, "line": found})
+                else:
+                    with checks.assertRaises(Refusal) as caught:
+                        check_source(moved_cite, day, by_hand=True)
+                    checks.assertEqual(caught.exception.error, "source_words")
+                with checks.assertRaises(Refusal) as caught:
+                    check_source({**moved_cite, "line": found or 3}, day)
+                checks.assertEqual(caught.exception.error, "source_words")
             # A saved path is read as written, a $ in a file name being no variable, also once the live log is gone and
             # only its copy holds the message.
             dollar = base / "run$nosuchvariable.jsonl"

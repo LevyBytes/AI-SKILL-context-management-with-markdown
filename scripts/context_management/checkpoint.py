@@ -511,13 +511,21 @@ def self_test(work: Path) -> int:
     call(True, "other_session_reads", action="show", file=held)
     # A second name for the same file, made after the task started, is the same checkpoint.
     alias = Path(held).with_name("alias_checkpoint.md").as_posix()
-    os.link(root / held, root / alias)
-    call(False, "hard_link_alias_refused", action="add", file=alias, session="B", kind="observation", text="via alias")
-    # Even the holder writes only through the task's own name: a write through the other would replace only that name.
-    through = call(False, "holder_alias_refused", action="add", file=alias, kind="observation", text="via alias")
-    expect("alias_names_the_path_to_use", through.get("error") == "other_name" and held in (through.get("fix") or "")
-           and "via alias" not in (root / held).read_text(encoding="utf-8"), through)
-    (root / alias).unlink()
+
+    def hard_link(name):
+        try:
+            os.link(root / held, root / name)
+            return True
+        except OSError as error:   # a file system without hard links: only the cases that need one are left out
+            print(f"SKIPPED  the cases with {Path(name).name}: {error}", file=sys.stderr)
+            return False
+    if hard_link(alias):
+        call(False, "hard_link_alias_refused", action="add", file=alias, session="B", kind="observation", text="via alias")
+        # Even the holder writes only through the task's own name: a write through the other would replace only that name.
+        through = call(False, "holder_alias_refused", action="add", file=alias, kind="observation", text="via alias")
+        expect("alias_names_the_path_to_use", through.get("error") == "other_name" and held in (through.get("fix") or "")
+               and "via alias" not in (root / held).read_text(encoding="utf-8"), through)
+        (root / alias).unlink()
     call(True, "create_free", action="create", file="work/free/checkpoint.md")
     call(True, "a_checkpoint_no_task_names_stays_open", action="add", file="work/free/checkpoint.md", session="B",
          kind="observation", text="B's own")
@@ -571,13 +579,13 @@ def self_test(work: Path) -> int:
                [took, unblocked])
         # A second name for a checkpoint in progress, such as a hard link, is the same checkpoint.
         taken_alias = Path(held).with_name("alias_of_taken.md").as_posix()
-        os.link(root / held, root / taken_alias)
+        linked = hard_link(taken_alias)
         third = tl.run({"action": "add", "text": "Third task", "target": "docs/c.md", "depends_on": [], "links": [],
                         "check": None, "allowed": ["edit docs/c.md"], "excluded": ["Git"],
                         "origin": {"log": str(log), "line": 1, "words": "do it"}})
         try:
             tl.run({"action": "start", "id": third["id"], "harness": "claude", "session": "E", "next": "n",
-                    "checkpoint": taken_alias, "switch": None})
+                    "checkpoint": taken_alias if linked else held, "switch": None})
             aliased = "accepted"
         except task_list.Refusal as refusal:
             aliased = refusal.code

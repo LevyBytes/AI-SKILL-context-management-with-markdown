@@ -13,7 +13,7 @@ The venv that runs the context scripts is the tools' venv, such as `$DEVTOOLS/Py
 - `{"path": "<new folder>", "create": true}`: setup makes the venv with `python -m venv`, using the Python that runs setup, before it writes anything else. It changes no PATH, writes the project's folder into `.context-management-project` in the venv, and a later run keeps the venv that names this project;
 - `null`: the project uses no Python, and setup writes no interpreter. When the workspace still has `python.defaultInterpreterPath` or the terminal's `PROJECT_PYTHON_VENV` from an earlier venv, setup names each as a `WARNING` and leaves it for the owner to remove.
 
-A path written as `${workspaceFolder:Example}/.venv` stays relative to the workspace. Any other path is absolute, with its drive on Windows: a bare relative path, such as `.venv` or `\venvs\project`, is refused, since setup would read it against whatever folder or drive it runs from.
+A path written as `${workspaceFolder:Example}/.venv` stays relative to the workspace. So does `${workspaceFolder}/.venv` in a workspace with one folder; with more, it is refused, since nothing says which folder it means, and so is a name that two folders have. Any other path is absolute, with its drive on Windows: a bare relative path, such as `.venv` or `\venvs\project`, is refused, since setup would read it against whatever folder or drive it runs from.
 
 ## The two questions
 
@@ -32,6 +32,6 @@ A venv with `create` false that does not exist is a conflict, and so is a folder
 
 ## Checks
 
-The validator's `python_venv` fails while the value is undecided or names a folder with no `pyvenv.cfg`, and `python_path_resolved` fails when the workspace's interpreter is not the venv's.
+The validator's `python_venv` fails while the value is undecided or names a folder with no `pyvenv.cfg`, and `python_path_resolved` fails when the workspace's interpreter is not the venv's. A workspace value that names the venv's folder counts as its interpreter.
 
 The setup script's self-test checks the two questions while the value is undecided, the answers given at a terminal, a terminal answer's plan shown before the yes and nothing written on no, the tools' venv shared on no to both, a new venv made with `python -m venv` and kept by a second run, switching to another venv through its two conflicts, the warnings for values left after a switch to `null`, and refusal of a missing venv, a full folder, a malformed value and the two replaced fields. The validator's self-test checks a missing venv, an interpreter outside it, an undecided value, a replaced field and a project sharing the tools' venv without a warning.

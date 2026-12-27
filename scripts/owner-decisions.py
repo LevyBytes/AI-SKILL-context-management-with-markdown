@@ -51,6 +51,7 @@ IDE_PREFIXES = ("# Files mentioned by the user:", "# Context from my IDE setup:"
 IDE_REQUEST = re.compile(r"^## My request(?: for Codex)?:[ \t]*\r?\n", re.MULTILINE)
 CLAUDE_LINE = re.compile(rb'"type"\s*:\s*"(?:user|queue-operation)"|"queued_command"')
 CODEX_LINE = re.compile(rb'"session_meta"|"user_message"|"role"\s*:\s*"user"')
+AGENT_LINE = re.compile(rb'"role"\s*:\s*"assistant"')
 TOOL_RESULT_KEY = b'"toolUseResult":'
 REASONS = ("question", "information", "one-time task", "one-time exception", "repeats a rule", "replaced by a later rule")
 TAGS = ("design", "implementation", "runtime")
@@ -456,6 +457,21 @@ def codex_messages(path: Path) -> list[Message]:
 
 def messages_in(path: Path) -> list[Message]:
     return codex_messages(path) if path.name.startswith("rollout-") else claude_messages(path)
+
+
+def agent_messages_in(path: Path) -> list[Message]:
+    """What the agent wrote to the owner in a session: no thinking, no tool call and nothing that a subagent wrote."""
+    harness, found = "codex" if path.name.startswith("rollout-") else "claude", []
+    for number, record in json_lines(path, AGENT_LINE):
+        said = record.get("payload" if harness == "codex" else "message")
+        if record.get("type") != ("response_item" if harness == "codex" else "assistant") or record.get("isSidechain") or not isinstance(said, dict):
+            continue
+        parts = said.get("content")
+        parts = [{"type": "text", "text": parts}] if isinstance(parts, str) else parts if isinstance(parts, list) else []
+        text = "\n\n".join(str(part.get("text") or "") for part in parts if isinstance(part, dict) and part.get("type") in ("text", "output_text"))
+        if said.get("role") == "assistant" and text.strip():
+            found.append(Message(harness, path, number, str(record.get("timestamp") or ""), path.stem, str(record.get("cwd") or ""), text))
+    return found
 
 
 def claude_logs(projects: Path) -> list[Path]:
@@ -1083,9 +1099,16 @@ def run_add(args: argparse.Namespace, tz: tzinfo | None = None) -> int:
     if [item.id for item in after_rules].count(identifier) != 1 or len(after) > len(before):
         print("FAILED   add_parse: the record would not parse cleanly with the rule added; nothing was written")
         return 1
-    partial = record.with_name(record.name + ".adding")
-    partial.write_bytes(updated.encode("utf-8"))
-    os.replace(partial, record)
+    # A new name each time, so that nothing already there, such as a link that leads elsewhere, is written to.
+    partial = record.with_name(f"{os.urandom(8).hex()}.adding")   # short, since the record's own name can be as long as one may be
+    handle = open(partial, "xb")   # before the try: a file that is there already is not this call's to delete
+    try:
+        with handle:
+            handle.write(updated.encode("utf-8"))
+        os.replace(partial, record)
+    except OSError:
+        partial.unlink(missing_ok=True)
+        raise
     print(f"ADDED    {identifier} under ## {subject} in {record}")
     return 0
 
@@ -1279,6 +1302,26 @@ def run_self_test(work: Path) -> int:
             found = all_messages(None, logs["codex"])
             assert len(found) == 3 and not any("Subagent" in item.text for item in found)
             return "subagent sessions are skipped"
+
+        def agent_texts() -> str:
+            folder = temporary / "agent"
+            claude_log, codex_log = folder / "44444444-cccc.jsonl", folder / "rollout-2026-11-24T12-00-00-agent.jsonl"
+            said = lambda content, **more: {"type": "assistant", "timestamp": "2026-11-24T06:00:00Z", "message": {"role": "assistant", "content": content}, **more}
+            jsonl(claude_log, [
+                claude_user("Look at \"role\": \"assistant\""),
+                said([{"type": "thinking", "thinking": "Hidden"}, {"type": "text", "text": "Shown"}, {"type": "tool_use", "name": "Bash", "input": {}}]),
+                said([{"type": "text", "text": "Of a subagent"}], isSidechain=True),
+                said("Plain"), said([{"type": "thinking", "thinking": "Hidden"}]),
+            ])
+            item = lambda role, kind, text: {"type": "response_item", "timestamp": "2026-11-24T06:00:00Z", "payload": {
+                "type": "message", "role": role, "content": [{"type": kind, "text": text}]}}
+            quoting = item("developer", "output_text", "No")
+            quoting["payload"]["about"] = {"role": "assistant"}
+            jsonl(codex_log, [quoting, item("assistant", "output_text", "Shown"), {"type": "event_msg", "payload": {
+                "type": "agent_message", "message": "Shown", "role": "assistant"}}])
+            found = [[(one.harness, one.line, one.text) for one in agent_messages_in(log)] for log in (claude_log, codex_log)]
+            assert found == [[("claude", 2, "Shown"), ("claude", 4, "Plain")], [("codex", 2, "Shown")]], found
+            return "what the agent wrote to the owner is read once, without its thinking, its tool calls and its subagents"
 
         def harness_markup() -> str:
             folder = temporary / "markup"
@@ -1556,12 +1599,40 @@ def run_self_test(work: Path) -> int:
             record = temporary / "add" / "OWNER_DECISIONS.md"
             record.parent.mkdir(parents=True, exist_ok=True)
             record.write_bytes(record_text(logs).encode("utf-8"))
+            # A file that waits under a temporary name can be a link; a hard link shows it without Windows rights.
+            mine, planted = temporary / "mine.txt", record.with_name("OWNER_DECISIONS.md.adding")
+            mine.write_bytes(b"mine")
+            try:
+                os.link(mine, planted)
+            except OSError as error:   # a file system without hard links: a plain file waits there instead
+                planted.write_bytes(b"mine")
+                print(f"SKIPPED  that {planted.name} is a link: {error}")
             roots = ["--claude-root", str(logs["claude"]), "--codex-root", str(logs["codex"])]
             common = ["--session", "11111111-aaaa", "--type", "duty", "--tags", "implementation", "--edited", "2026-11-24",
                       *roots, "--record", str(record)]
+            used, replace = [], os.replace
+            os.replace = lambda source, target: (used.append(Path(source).name), replace(source, target))
+            try:
+                with redirect_stdout(StringIO()):
+                    into = main(["add", "--subject", "Build files", "--line", "3", "--rule", "Makefiles keep one target per line.", *common])
+                    new = main(["add", "--subject", "Documents", "--line", "8", "--rule", "Documents use no em dashes.", *common])
+            finally:
+                os.replace = replace
+            # A record whose own name is as long as a file system takes still gets its temporary file.
+            assert len(set(used)) == 2 and all(record.name not in name and len(name) < 30 for name in used), used
+            theirs, before = record.with_name("0" * 16 + ".adding"), record.read_bytes()
+            theirs.write_bytes(b"theirs")
+            draw, os.urandom = os.urandom, bytes
+            try:
+                with redirect_stdout(StringIO()):
+                    main(["add", "--subject", "Documents", "--line", "8", "--rule", "Documents have a title.", *common])
+                raise AssertionError("a taken name was used")
+            except FileExistsError:   # a file that already has the name drawn for the write stays as it is
+                assert theirs.read_bytes() == b"theirs" and record.read_bytes() == before
+            finally:
+                os.urandom = draw
+            theirs.unlink()
             with redirect_stdout(StringIO()):
-                into = main(["add", "--subject", "Build files", "--line", "3", "--rule", "Makefiles keep one target per line.", *common])
-                new = main(["add", "--subject", "Documents", "--line", "8", "--rule", "Documents use no em dashes.", *common])
                 again = main(["add", "--subject", "Documents", "--line", "8", "--rule", "Documents use no em dashes.", *common])
                 dash = main(["add", "--subject", "Documents", "--line", "8", "--rule", "Docs \u2014 none.", *common])
                 not_owner = main(["add", "--subject", "Documents", "--line", "4", "--rule", "A rule from no message.", *common])
@@ -1573,8 +1644,11 @@ def run_self_test(work: Path) -> int:
             assert placed == [("Build files", "Makefiles indent with tabs."), ("Build files", "Makefiles keep one target per line."),
                               ("Scripts", "Scripts use pathlib for paths."), ("Scripts", "Shell scripts start with a shebang line."),
                               ("Documents", "Documents use no em dashes.")], placed
+            left = sorted(path.name for path in record.parent.iterdir())
+            assert mine.read_bytes() == b"mine" and left == [record.name, planted.name], left
             return ("adds a rule with its metadata at the end of its subject's section and a new subject at the end; refuses "
-                    "the same rule twice, an em dash and a line with no owner message")
+                    "the same rule twice, an em dash and a line with no owner message; never writes to a file that stands "
+                    "under a temporary name")
 
         def flow_round_trip() -> str:
             path = temporary / "a, b {c}" / "log.jsonl"
@@ -1670,7 +1744,7 @@ def run_self_test(work: Path) -> int:
             ("folder_name", folder_name), ("claude_index", claude_index), ("claude_queued_earliest", claude_queued),
             ("claude_ide_context", claude_ide), ("claude_subagents_skipped", claude_subagents),
             ("codex_response_items", codex_new_format), ("codex_ide_request", codex_ide), ("codex_user_message_events", codex_old_format),
-            ("codex_subagents_skipped", codex_subagent), ("harness_markup", harness_markup), ("session_folder", session_folder), ("local_dates", local_dates), ("source_round_trip", source_round_trip),
+            ("codex_subagents_skipped", codex_subagent), ("harness_markup", harness_markup), ("agent_texts", agent_texts), ("session_folder", session_folder), ("local_dates", local_dates), ("source_round_trip", source_round_trip),
             ("url_round_trip", url_round_trip), ("valid_record", valid_record), ("wrong_line", wrong_line), ("wrong_words", wrong_words),
             ("edited_before_origin", edited_early), ("missing_log", missing_log), ("copy_fallback", copy_fallback), ("rewritten_fallback", rewritten_fallback),
             ("copies_named_literally", copies_named_literally), ("unreadable_copy_skipped", unreadable_copy_skipped),

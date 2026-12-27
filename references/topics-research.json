@@ -11,8 +11,26 @@
     {
       "topic": "Research store",
       "file": "references/research-store.md",
-      "summary": "Open when keeping fetched studies, opinions, loose documentation and transcripts in the `research/` store, deciding which of those a work is, searching the store's summaries before fetching, saving a study or web page with the study script, gathering a study's own copy, from ResearchGate in a browser when its publisher charges for it, and its REFERENCES.json, fetching related studies from OpenAlex, arXiv or CORE within their limits, or writing a folder's summary.",
-      "keywords": ["research store", "research/studies", "research/opinions", "research/documentation", "study_fetch.py", "related studies", "arXiv", "OpenAlex", "CORE", "Semantic Scholar", "ResearchGate", "paywall", "ScienceDirect", "--downloaded-from", "Crossref", "REFERENCES.json", "SUMMARY_", "rate limits", "DOI", "opinion", "web article", "commentary", "press release", "loose documentation", "fact sheet"]
+      "summary": "Open when keeping fetched studies, opinions, loose documentation and transcripts in the `$RESEARCH/` store, deciding which of those a work is, searching the store's summaries before fetching, saving a study or web page with the study script, gathering a study's own copy, also with a browser, and its REFERENCES.json, fetching related studies from OpenAlex, arXiv or CORE within their limits, or writing a folder's summary.",
+      "keywords": ["research store", "$RESEARCH/studies", "$RESEARCH/opinions", "$RESEARCH/documentation", "study_fetch.py", "related studies", "arXiv", "OpenAlex", "CORE", "Semantic Scholar", "author page", "repository copy", "paywall", "ScienceDirect", "--downloaded-from", "Crossref", "REFERENCES.json", "SUMMARY_", "rate limits", "DOI", "opinion", "web article", "commentary", "press release", "loose documentation", "fact sheet"]
+    },
+    {
+      "topic": "Study queue",
+      "file": "references/study-queue.md",
+      "summary": "Open when finding and downloading studies with a queue and the owner in the loop: keeping the queue of works, recording each request and its outcome, a sign-in page, a refusal, a site that fails or is down, checking that a downloaded file is the study, asking the owner about a doubtful file, or going on after a stop.",
+      "keywords": ["study_queue.py", "study_identity.py", "unusual traffic", "search interval", "outage", "identity check", "document_check", "downforeveryoneorjustme.com", "--confirmed", "--copy-version", "accepted manuscript", "preprint", "no free copy", "not identifiable", "needs owner"]
+    },
+    {
+      "topic": "Study browser",
+      "file": "references/study-browser.md",
+      "summary": "Open when driving the owner's own Chrome to find and download studies: setting it up with Playwright MCP in extension mode, checking that no site can see automation, where to look for a copy and in which order, going through a queue unattended, a PDF that a tab shows or a download that starts, a site that fails, or a human check that waits for the owner.",
+      "keywords": ["study_browser.py", "Playwright MCP", "Playwright Extension", "extension mode", "visible browser", "navigator.webdriver", "Google Scholar", "all versions", "PubMed Central", "CAPTCHA", "human check", "download folder"]
+    },
+    {
+      "topic": "Study audit",
+      "file": "references/study-audit.md",
+      "summary": "Open when checking whether errors or signs of fraud were found in a study, reading what the study script says Audit Science lists about it, showing the user a finding, or asking again about the studies the store holds.",
+      "keywords": ["Audit Science", "audit.science", "study_audit.py", "--audit", "retraction", "retracted study", "correction", "expression of concern", "fraud", "fabricated data", "duplicated image", "errors in a study", "research integrity", "PubPeer"]
     },
     {
       "topic": "Research API keys",
@@ -23,8 +41,8 @@
     {
       "topic": "Research folder names",
       "file": "references/research-folder-names.md",
-      "summary": "Open when naming or finding a folder in the research store: a work's name from its title or by meaning, its main subject and sub topic from OpenAlex's field and subfield or a custom field, or the file ID from its DOI, arXiv ID, OpenAlex ID or web address.",
-      "keywords": ["folder name", "--name", "file ID", "study field", "main subject", "sub topic", "FIELD_SUBJECTS", "SUBFIELD_TOPICS", "planetary_sciences/space", "OpenAlex subfield", "name reduction", "custom field", "main title", "web page ID"]
+      "summary": "Open when naming or finding a folder in the research store: a work's name from its title or by meaning, its main subject and sub topic from OpenAlex's field and subfield or a custom field, or the file ID from its DOI, arXiv ID, OpenAlex ID or web address; or when the study script notes a web page's address or stops because a stored page goes by the same one.",
+      "keywords": ["folder name", "--name", "file ID", "--page-address", "canonical link", "og:url", "study field", "main subject", "sub topic", "FIELD_SUBJECTS", "SUBFIELD_TOPICS", "planetary_sciences/space", "OpenAlex subfield", "name reduction", "custom field", "main title", "web page ID"]
     },
     {
       "topic": "Text from video",

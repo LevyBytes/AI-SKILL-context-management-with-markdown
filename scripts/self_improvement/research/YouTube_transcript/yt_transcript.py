@@ -16,8 +16,8 @@ Usage (run the script by its path, with the interpreter named):
   python yt_transcript.py <video-id-or-URL> --list
   python yt_transcript.py --self-test --work <empty folder>
 
-`--out-dir` is required for a fetch. Point it at the project's `research/YouTube` folder, inside the research store
-that version control ignores; others hold the copyright to transcripts. Each video is grouped beneath a
+`--out-dir` is required for a fetch. Point it at `$RESEARCH/YouTube`, inside the research store every project shares,
+outside every repository; others hold the copyright to transcripts. Each video is grouped beneath a
 readable channel and video directory whose names carry no ID; the files inside name the video:
   <channel-slug>/<name>/<video_id>.manual.json      track the creator uploaded
   <channel-slug>/<name>/<video_id>.generated.json   track made by speech recognition (ASR)
@@ -799,7 +799,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Save the English transcripts YouTube serves for one video.")
     parser.add_argument("video", nargs="?", help="YouTube video ID or full URL")
     parser.add_argument("--list", action="store_true", help="list every caption track in every language and exit")
-    parser.add_argument("--out-dir", type=Path, help="the research store's YouTube folder, such as research/YouTube; outputs go under <channel>/<name>/")
+    parser.add_argument("--out-dir", type=Path, help="the research store's YouTube folder, $RESEARCH/YouTube; outputs go under <channel>/<name>/")
     parser.add_argument("--name", help="the video folder's name, up to 5 words joined by - that name the video by meaning; asked for when the title gives no usable name, and renames a stored video's folder")
     parser.add_argument("--channel-name", help="the channel folder's name, asked for when the channel name has no ASCII letters or digits")
     parser.add_argument("--print", dest="to_stdout", action="store_true", help="also print each transcript JSON")
@@ -816,7 +816,7 @@ def main(argv=None) -> int:
         print("error: a video ID or URL is required", file=sys.stderr)
         return 2
     if not args.list and args.out_dir is None:
-        print("error: --out-dir is required; name the project's research/YouTube folder", file=sys.stderr)
+        print("error: --out-dir is required; name the research store's YouTube folder, $RESEARCH/YouTube", file=sys.stderr)
         return 2
     try:
         if args.list:

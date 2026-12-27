@@ -9,7 +9,7 @@ Choose one layout:
 - Single-root: the context and the source are one repository.
 - Split-root: the context, or the documentation, has its own folder beside one source repository.
 
-Add other folders, called auxiliary roots, only when the owner has put them in the project's scope.
+Add other folders, called auxiliary roots, only when the owner has put them in the project's scope. The master setup adds one to every project: the shared research store that `RESEARCH` names, as a workspace folder named `RESEARCH`, or `RESEARCH store` where the project's own folder has that name, and an access root for both agents, so each project reads and writes the one store without a link, as [Research store](research-store.md) describes.
 
 A hub project is a single-root manifest whose `source_root` is the context root and whose `auxiliary_roots` list the outside repositories or tool installations it works on. Use one hub instead of a workspace for each outside folder. Keep the hub's evidence, temp files and context in its own folder, and read each auxiliary root's own instructions before changing it.
 
@@ -21,7 +21,7 @@ Start from [the single-root template](../assets/single-root.code-workspace.templ
 
 ## Workspace settings
 
-Give the window title the project's name, and start the terminal in the declared working folder.
+Give the window title the project's name without the owner's prefix, followed by the open file, as the templates do, and start the terminal in the declared working folder.
 
 Set `files.eol` to `\n` so project text files use LF, while keeping the reviewed bytes of existing files and any stricter rule a repository sets for the files it generates.
 
@@ -33,7 +33,7 @@ Keep workspace folder paths relative where you can, then check the order and the
 
 ## Windows terminal
 
-On Windows, declare `workspace.terminal` so the VS Code terminal opens as a Developer PowerShell with the project's Python environment, and set `automatic_python_activation` to false so the Python extension does not activate the environment a second time:
+On Windows, `workspace.terminal` makes the VS Code terminal open as a Developer PowerShell with the project's Python environment, and `automatic_python_activation` set to false keeps the Python extension from activating the environment a second time. Both manifest templates declare this, and master setup turns `developer_shell` off where the Visual Studio Installer is missing. For a project that only needs its terminal set up, run [`set_terminal.py`](setup-tasks.md) instead of a full setup:
 
 ```json
 "terminal": {
@@ -60,13 +60,13 @@ The settings alone are not enough. With `blockWritesOutsideWorkingDirectories` o
 
 Start from [the Claude settings template](../assets/claude-settings.template.json) and [Codex config template](../assets/codex-config.template.toml), then read the JSON and TOML they produce with a strict parser.
 
-Before setting `TEMP` and `TMP` inside the project for Codex, state in the manifest whether Codex keeps the inherited system temp folder out of its writable folders, and check that it does; the template turns this on.
+Before setting `TEMP` and `TMP` inside the project for Codex, state in the manifest whether Codex keeps the inherited system temp folder out of its writable folders, and check that it does; the template turns this on with `exclude_tmpdir_env_var` for `$TMPDIR` and `exclude_slash_tmp` for `/tmp`. Outside Windows setup sets `TMPDIR` to the same folder, since most tools there read only that and would otherwise be refused `/tmp`.
 
-A temp folder inside the project is recommended, but each temp folder is a choice in the manifest, not a fixed `work` path. The templates write the temp folders with `/`, which works on every system, and setup writes them into the Claude and Codex settings in the system's own form.
+A temp folder inside the project is recommended, and the templates use `work/temp` for Claude Code and `work/tmp` for Codex; each is a choice in the manifest. The templates write the temp folders with `/`, which works on every system, and setup writes them into the Claude and Codex settings in the system's own form.
 
 Codex reads a project's `.codex/config.toml` and `.codex/hooks.json` only once the owner trusts the project in Codex; until then its writable roots, `TEMP` and `TMP` are not in effect, even though the files are right. The validator reads the trust entry in the user's Codex `config.toml` and reports `codex_project_trust` as not run until it is there. Each hook then needs its own approval in every Codex client, as [the hooks manual](context_management/hooks.md) describes.
 
-The Claude template blocks writes outside the workspace and starts with no Git denials. A project may change either. Network access, compaction, model choice, personality and extra tool folders are also the project's decisions.
+The Claude template blocks writes outside the workspace, and a project may change that. [Git blocks](git-blocks.md) keep agents from committing, pushing and changing pull requests. Network access, compaction, model choice, personality and extra tool folders are also the project's decisions.
 
 Record those decisions in `providers.claude.settings` and `providers.codex.settings` as dotted keys with exact values, such as `"idleCompaction": false` or `"model_auto_compact_token_limit": 420000`. Setup writes them and the validator compares them. These maps cannot name a key that the access lists already set (access roots, temp folders, the block on outside writes, denials, temp inheritance and network access) or a PATH variable.
 

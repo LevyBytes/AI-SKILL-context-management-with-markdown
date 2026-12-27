@@ -8,7 +8,7 @@
     "auxiliary_roots": []
   },
   "paths": {
-    "workspace": ".vscode/project.code-workspace",
+    "workspace": "_workspace/project.code-workspace",
     "claude_settings": ".claude/settings.json",
     "codex_config": ".codex/config.toml",
     "launcher": "__LAUNCHER_FILE__"
@@ -20,21 +20,26 @@
     "folder_names": [
       "__PROJECT_NAME__"
     ],
-    "window_title": "__WINDOW_TITLE__",
+    "window_title": "__PROJECT_IDENTITY__${separator}${dirty}${activeEditorShort}${separator}${appName}",
     "terminal_cwd": "${workspaceFolder:__PROJECT_NAME__}",
     "terminal_cwd_resolved": "__PROJECT_ROOT__",
     "file_eol": "\n",
     "python_venv": "ask",
-    "automatic_python_activation": null,
+    "automatic_python_activation": false,
     "required_search_exclusions": [],
-    "terminal": null
+    "terminal": {
+      "profile_name": "Developer PowerShell",
+      "developer_shell": true,
+      "architecture": "amd64",
+      "environment": {}
+    }
   },
   "providers": {
     "claude": {
       "access_roots": [
         "__PROJECT_ROOT__"
       ],
-      "temp_dir": "__PROJECT_ROOT__/.agent-temp/claude",
+      "temp_dir": "__PROJECT_ROOT__/work/temp",
       "block_writes_outside": true,
       "required_denials": [],
       "settings": {}
@@ -43,17 +48,19 @@
       "access_roots": [
         "__PROJECT_ROOT__"
       ],
-      "temp_dir": "__PROJECT_ROOT__/.agent-temp/codex",
+      "temp_dir": "__PROJECT_ROOT__/work/tmp",
       "exclude_tmpdir_env_var": true,
+      "exclude_slash_tmp": true,
       "network_access": null,
       "settings": {}
     }
   },
+  "git_blocks": true,
   "required_folders": [
     ".claude",
     ".codex",
-    ".agent-temp/claude",
-    ".agent-temp/codex",
+    "work/temp",
+    "work/tmp",
     "context"
   ],
   "skill_links": [],
@@ -61,6 +68,11 @@
   "context": {
     "router_ownership": "hand-maintained",
     "router_source": null,
+    "hook_clients": [
+      "claude",
+      "codex-cli",
+      "codex-vscode"
+    ],
     "work_root": "work",
     "session_log_copies": "work/codex_sessions",
     "tools_root": "support_scripts",
@@ -78,7 +90,8 @@
     },
     "objectives": {
       "AGENTS.md": null,
-      "CLAUDE.md": null
+      "CLAUDE.md": null,
+      "GEMINI.md": null
     },
     "docs_folder": "context",
     "required_documents": [
@@ -92,7 +105,8 @@
       "context/UNIVERSAL.md",
       "context/OWNER_DECISIONS.md",
       "context/CHECKPOINT_CLAUDE.md",
-      "context/CHECKPOINT_CODEX.md"
+      "context/CHECKPOINT_CODEX.md",
+      "context/CHECKPOINT_GEMINI.md"
     ],
     "router_targets": {
       "AGENTS.md": [
@@ -118,7 +132,13 @@
         "context/UNIVERSAL.md",
         "context/OWNER_DECISIONS.md",
         "context/CHECKPOINT_CLAUDE.md"
+      ],
+      "GEMINI.md": [
+        "context/CHECKPOINT_GEMINI.md"
       ]
+    },
+    "router_imports": {
+      "GEMINI.md": "AGENTS.md"
     },
     "router_parity": {
       "routers": [
@@ -132,13 +152,14 @@
     },
     "checkpoints": {
       "AGENTS.md": "context/CHECKPOINT_CODEX.md",
-      "CLAUDE.md": "context/CHECKPOINT_CLAUDE.md"
+      "CLAUDE.md": "context/CHECKPOINT_CLAUDE.md",
+      "GEMINI.md": "context/CHECKPOINT_GEMINI.md"
     }
   },
   "launcher": {
     "enabled": true,
-    "workspace_relative": "__WORKSPACE_RELATIVE_TO_LAUNCHER__",
-    "temp_relative": "__CLAUDE_TEMP_RELATIVE_TO_LAUNCHER__",
+    "workspace_relative": "_workspace/project.code-workspace",
+    "temp_relative": "work/temp",
     "require_bomless": true,
     "line_endings": "lf",
     "resolve_code_from_code_cmd": true,

@@ -22,15 +22,57 @@ tools:
     tags: [design]
     lint: none
     usage: references/research-api-keys.md
+  - name: study_browser
+    path: scripts/self_improvement/research/studies/study_browser.py
+    purpose: "Find and download the studies of a queue in the owner's own Chrome, through a Playwright MCP server in extension mode."
+    commands:
+      serve: "python scripts/self_improvement/research/studies/study_browser.py serve --state <state> --mcp <mcp> [--server <server>]"
+      check: "python scripts/self_improvement/research/studies/study_browser.py check --state <state> --downloads <downloads>"
+      get: "python scripts/self_improvement/research/studies/study_browser.py get --state <state> --queue <queue> [--keys <keys>] --downloads <downloads> [--work <work>]... [--seconds <seconds>]"
+      watch: "python scripts/self_improvement/research/studies/study_browser.py watch --state <state> --queue <queue> [--keys <keys>] --downloads <downloads> [--work <work>]... [--seconds <seconds>]"
+      open: "python scripts/self_improvement/research/studies/study_browser.py open --state <state> --queue <queue> [--keys <keys>] --downloads <downloads> --work <work> [--address <address>] [--query <query>] [--again <again>]"
+      press: "python scripts/self_improvement/research/studies/study_browser.py press --state <state> --queue <queue> [--keys <keys>] --downloads <downloads> --work <work> --control <control>"
+      record: "python scripts/self_improvement/research/studies/study_browser.py record --state <state> --queue <queue> --work <work> --request <request> --result {answered|downloaded|nothing|failed|refused|outage} [--file <file>] [--sign {captcha|sign-in|http-403|http-429|unusual-traffic}] --note <note> [--copy <copy>]... [--versions <versions>]"
+      look: "python scripts/self_improvement/research/studies/study_browser.py look --state <state>"
+      tool: "python scripts/self_improvement/research/studies/study_browser.py tool --state <state> <tool> [<arguments>]"
+      stop: "python scripts/self_improvement/research/studies/study_browser.py stop --state <state>"
+    tags: [design]
+    lint: none
+    usage: references/study-browser.md
   - name: study_fetch
     path: scripts/self_improvement/research/studies/study_fetch.py
     purpose: "Save one study, opinion or documentation page into the research store, with its records and summary."
     commands:
-      run: "python scripts/self_improvement/research/studies/study_fetch.py [<study>] [--out-dir <out-dir>] [--field <field>] [--kind {documentation|opinion|study}] [--name <name>] [--title <title>] [--page <page>] [--add-file <add-file>]... [--add-file-as <name> <path>]... [--downloaded-from <address>] [--no-document] [--links <links>] [--keys <keys>] [--check-keys] [--plan]"
+      run: "python scripts/self_improvement/research/studies/study_fetch.py [<study>] [--out-dir <out-dir>] [--field <field>] [--kind {documentation|opinion|study}] [--name <name>] [--title <title>] [--page <page>] [--page-address {declared|served}] [--add-file <add-file>]... [--add-file-as <name> <path>]... [--downloaded-from <address>] [--confirmed <who-and-why>] [--copy-version {published|accepted manuscript|preprint|unknown}] [--no-document] [--links <links>] [--keys <keys>] [--check-keys] [--without-body] [--audit] [--plan]"
       self_test: "python scripts/self_improvement/research/studies/study_fetch.py --self-test --work <work>"
     tags: [design]
     lint: none
     usage: references/research-store.md
+  - name: study_queue
+    path: scripts/self_improvement/research/studies/study_queue.py
+    purpose: "Keep the queue of studies to find and download through a visible browser, with the owner in the loop."
+    commands:
+      add: "python scripts/self_improvement/research/studies/study_queue.py add --queue <queue> [--out-dir <out-dir>] [--id <id>]... [--links <links>] [--citation <citation>] [--title <title>] [--author <author>]... [--year <year>]"
+      next: "python scripts/self_improvement/research/studies/study_queue.py next --queue <queue>"
+      start: "python scripts/self_improvement/research/studies/study_queue.py start --queue <queue> --work <number> [--id <id>] [--why <why>] [--more] [--keys <keys>]"
+      request: "python scripts/self_improvement/research/studies/study_queue.py request --queue <queue> --work <number> --address <address> [--query <query>] [--again <again>]"
+      outcome: "python scripts/self_improvement/research/studies/study_queue.py outcome --queue <queue> --work <number> --request <request> --result {answered|downloaded|nothing|failed|refused|outage|unopened} [--sign {captcha|sign-in|http-403|http-429|unusual-traffic}] [--at <at>] --note <note> [--copy <copy>]... [--versions <versions>] [--file <file>]"
+      passed: "python scripts/self_improvement/research/studies/study_queue.py passed --queue <queue> --work <number> --request <request>"
+      choose: "python scripts/self_improvement/research/studies/study_queue.py choose --queue <queue> --work <number> --address <address> --why <why>"
+      offer: "python scripts/self_improvement/research/studies/study_queue.py offer --queue <queue> --work <number> --file <file> --from <source> [--copy-version {published|accepted manuscript|preprint|unknown}] [--keys <keys>] [--field <field>] [--name <name>] [--kind {documentation|opinion|study}]"
+      page: "python scripts/self_improvement/research/studies/study_queue.py page --queue <queue> --work <number> [--file <file>] [--field <field>] [--name <name>] [--kind {documentation|opinion|study}] [--page-address {declared|served}]"
+      ask: "python scripts/self_improvement/research/studies/study_queue.py ask --queue <queue> --work <number> --question <question> [--candidate <candidate>]... --recommend <recommend>"
+      decide: "python scripts/self_improvement/research/studies/study_queue.py decide --queue <queue> --work <number> --question <question> --words <words> --then <then>"
+      allow: "python scripts/self_improvement/research/studies/study_queue.py allow --queue <queue> --service <service> --refusal <refusal> [--out-dir <out-dir>] --words <words> [--log <log>]"
+      interval: "python scripts/self_improvement/research/studies/study_queue.py interval --queue <queue> --service <service> --seconds <seconds> <seconds> --words <words> [--log <log>]"
+      note: "python scripts/self_improvement/research/studies/study_queue.py note --queue <queue> --work <number> --by {owner|agent} --note <note>"
+      close: "python scripts/self_improvement/research/studies/study_queue.py close --queue <queue> --work <number> --state <state> --why <why>"
+      status: "python scripts/self_improvement/research/studies/study_queue.py status --queue <queue>"
+      report: "python scripts/self_improvement/research/studies/study_queue.py report --queue <queue>"
+      self_test: "python scripts/self_improvement/research/studies/study_queue.py --self-test --work <work>"
+    tags: [design]
+    lint: none
+    usage: references/study-queue.md
   - name: read_text_from_video
     path: scripts/self_improvement/research/video_text/read_text_from_video.py
     purpose: "Read the text shown in one area of a video, frame by frame, into one log with the time each line was first seen."

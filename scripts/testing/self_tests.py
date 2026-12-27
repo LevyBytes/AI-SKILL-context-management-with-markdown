@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Run the self-tests of a codebase's scripts: all of them, or only those that new and modified files can affect.
 
-A script with a --self-test option is a test; each runs as `<script> --self-test --work <its own empty folder>`, one at
-a time, hidden. Folders named in the root's .gitignore, and .git, secrets, node_modules and __pycache__, are skipped.
+A test is a file test_<name>.py in a folder named tests that runs on its own, or a script with a --self-test option, which
+runs as `<script> --self-test --work <its own empty folder>`. They run one at a time, hidden. Folders named in the root's
+.gitignore, and .git, secrets, node_modules and __pycache__, are skipped.
 --changed asks Git for every new, modified, renamed or deleted file under the root (staged, unstaged and untracked);
 --files names them instead, without Git. A test then runs when it changed or depends on a changed file, directly or
 through other files: a Python import, or a string in the code naming the file, such as "tool_map.py" or
@@ -63,8 +64,27 @@ def files_of(root: Path, skipped: set[str]) -> list[str]:
     return found
 
 
+def is_test_file(path: str) -> bool:
+    return Path(path).name.startswith("test_") and Path(path).parent.name == "tests"
+
+
+def runs_itself(text: str) -> bool:
+    """Whether a file does something of its own when Python starts it: an if outside every function that compares __name__ with
+    "__main__", however it is written. A file that cannot be read as Python counts when it names both, so that its run shows the error."""
+    try:
+        tests = [ast.walk(node.test) for node in ast.parse(text).body if isinstance(node, ast.If)]
+    except (SyntaxError, ValueError):
+        return "__name__" in text and "__main__" in text
+    return any({"__name__", "__main__"} <= {getattr(part, "id", None) or getattr(part, "value", None) for part in parts
+                                            if isinstance(part, (ast.Name, ast.Constant))} for parts in tests)
+
+
 def is_test(root: Path, path: str) -> bool:
-    return path.endswith(".py") and '"--self-test"' in (root / path).read_text(encoding="utf-8", errors="replace")
+    """A test file that runs its tests when started, or a script with a --self-test option."""
+    if not path.endswith(".py"):
+        return False
+    text = (root / path).read_text(encoding="utf-8", errors="replace")
+    return runs_itself(text) if is_test_file(path) else bool(re.search(r"""(["'])--self-test\1""", text))
 
 
 # What each code file depends on: Python imports, and strings in code that name another file.
@@ -201,10 +221,10 @@ def run_tests(root: Path, tests: list[str], work: Path, out=print) -> int:
         folder = work / f"{number:03d}_{Path(test).stem}"
         folder.mkdir(parents=True)
         started = time.monotonic()
+        words = [] if is_test_file(test) else ["--self-test", "--work", str(folder / "work")]
         try:
-            done = subprocess.run([sys.executable, "-X", "utf8", "-I", "-B", str(root / test), "--self-test", "--work",
-                                   str(folder / "work")], capture_output=True, text=True, encoding="utf-8",
-                                  errors="replace", timeout=TIMEOUT, creationflags=HIDDEN, cwd=root)
+            done = subprocess.run([sys.executable, "-X", "utf8", "-I", "-B", str(root / test), *words], capture_output=True,
+                                  text=True, encoding="utf-8", errors="replace", timeout=TIMEOUT, creationflags=HIDDEN, cwd=root)
             code, output = done.returncode, done.stdout + done.stderr
         except subprocess.TimeoutExpired as error:
             code, output = "timeout", f"stopped after {TIMEOUT} seconds\n{error.stdout or ''}"
@@ -267,6 +287,13 @@ def run_self_test(work: Path) -> int:
         "README.md": "# Sample\n",
         "ignored/hidden.py": 'import sys\nsys.exit(0 if "--self-test" in sys.argv else 1)\n',
         "secrets/key.py": 'import sys\nsys.exit(0 if "--self-test" in sys.argv else 1)\n',
+        "tests/test_tool.py": 'import sys\nTOOL = "notes.txt"\nif __name__ == "__main__":\n    sys.exit(len(sys.argv) - 1)\n',
+        "tests/test_words.py": "WORDS = 1\n",
+        "tests/test_tight.py": 'import sys\nif __name__=="__main__":sys.exit(0)\n',
+        "tests/test_turned.py": "import sys\nif ('__main__' == __name__):\n    sys.exit(0)\n",
+        "tests/test_named.py": '"""Run it by hand: if __name__ == is missing."""\nNAME = __name__\nif NAME:\n    MAIN = "__main__"\n',
+        "single.py": "import sys\nsys.exit(0 if '--self-test' in sys.argv else 1)\n",
+        "notes.txt": "x\n",
         ".gitignore": "ignored/\n*.log\n",
     }
     for path, text in sample.items():
@@ -279,12 +306,15 @@ def run_self_test(work: Path) -> int:
 
     files = files_of(base, skipped_folders(base, []))
     tests = [p for p in files if is_test(base, p)]
-    expect("finds_tests", tests == ["fails.py", "loads_tool.py", "reads_data.py", "uses_helpers.py"],
-           f"scripts with --self-test, without ignored/ (from .gitignore) or secrets/: {tests}")
+    expect("finds_tests", tests == ["fails.py", "loads_tool.py", "reads_data.py", "single.py", "uses_helpers.py", "tests/test_tight.py",
+                                    "tests/test_tool.py", "tests/test_turned.py"],
+           "scripts with --self-test and test files that run on their own, however their code is spaced and quoted, "
+           f"without ignored/ (from .gitignore) or secrets/: {tests}")
     cases = [({"lib/helpers.py"}, ["loads_tool.py", "uses_helpers.py"], [], "an imported module runs its importer, "
               "and a script that names the importer"),
              ({"data.json"}, ["reads_data.py"], [], "a data file runs the script whose code names it"),
              ({"README.md"}, [], ["README.md"], "a file named only in a docstring runs nothing"),
+             ({"notes.txt"}, ["tests/test_tool.py"], [], "a file that a test file's code names runs that test file"),
              ({"fails.py", "new/notes.md"}, ["fails.py"], ["new/notes.md"], "a changed test runs itself")]
     for changed, want, uncovered, detail in cases:
         got = select(base, files, changed)
@@ -315,7 +345,8 @@ def run_self_test(work: Path) -> int:
     lines = []
     code = run(base, work / "all", None, [], lines.append)
     expect("full_run", code == 1 and any(l.startswith("FAILED   fails.py: exit 3") for l in lines)
-           and lines[-1] == "SUMMARY  tests=4 passed=3 failed=1", f"every test, one failing: {lines[-1]}")
+           and any(l.startswith("PASSED   tests/test_tool.py") for l in lines)
+           and lines[-1] == "SUMMARY  tests=8 passed=7 failed=1", f"every test, one failing, a test file without arguments: {lines[-1]}")
     lines = []
     code = run(base, work / "none", {"README.md"}, [], lines.append)
     expect("nothing_to_run", code == 0 and lines[-1].startswith("SUMMARY  tests=0"), f"{lines}")

@@ -157,10 +157,15 @@ def sha256_of(path: Path) -> str:
 
 def download(url: str, dest: Path) -> None:
     """Fetch url into dest through a .part file, so a broken download never looks finished."""
-    part = dest.with_name(dest.name + ".part")
-    with urllib.request.urlopen(url, timeout=120) as response, part.open("wb") as out:
-        shutil.copyfileobj(response, out, 1 << 20)
-    part.replace(dest)
+    # A new name each time, so that nothing already there, such as a link that leads elsewhere, is written to.
+    part = dest.with_name(f"{os.urandom(8).hex()}.part")   # short, since the target's own name can be as long as one may be
+    out = part.open("xb")   # before the try: a file that is there already is not this call's to delete
+    try:
+        with out, urllib.request.urlopen(url, timeout=120) as response:
+            shutil.copyfileobj(response, out, 1 << 20)
+        part.replace(dest)
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def tar_of(source: Path) -> bytes:
@@ -240,9 +245,15 @@ class Controller:
     def save(self, state: dict[str, Any]) -> None:
         self.folder.mkdir(parents=True, exist_ok=True)
         path = self.folder / STATE
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(state, indent=1) + "\n", encoding="utf-8", newline="\n")
-        temporary.replace(path)
+        # A new name each time, so that nothing already there, such as a link that leads elsewhere, is written to.
+        temporary = path.with_name(f"{path.name}.{os.urandom(4).hex()}.tmp")
+        handle = open(temporary, "x", encoding="utf-8", newline="\n")   # before the try: a file that is there already is not this call's to delete
+        try:
+            with handle:
+                handle.write(json.dumps(state, indent=1) + "\n")
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def shell(self, name: str, user: str, script: str, args: list[str], stdin: bytes | None = None,
               timeout: float = 600) -> subprocess.CompletedProcess:
@@ -749,6 +760,38 @@ def self_test(work: Path) -> int:
     expect("off_windows_refused", "only on Windows" in stopped_by(Refused, lambda: Wsl(windows=False).run(["--list"])))
     expect("operations_listed", set(OPERATIONS) == {"operations", "create", "adopt", "push", "run", "result", "pull",
                                                     "status", "stop"})
+    # A file that waits under a temporary name can be a link; a hard link shows it without Windows rights.
+    links = work / "links"
+    links.mkdir()
+    keeper, mine, source = Controller(links, fake, fetch), work / "mine.txt", work / "source.bin"
+    planted = [(links / STATE).with_suffix(".tmp"), links / "got.tar.part"]
+    mine.write_bytes(b"mine")
+    source.write_bytes(b"image")
+    for name in planted:
+        try:
+            os.link(mine, name)
+        except OSError as error:   # a file system without hard links: a plain file waits there instead
+            name.write_bytes(b"mine")
+            print(f"SKIPPED  that {name.name} is a link: {error}")
+    keeper.save({"name": "abc"})
+    download(source.as_uri(), links / "got.tar")
+    expect("never_through_a_link", mine.read_bytes() == b"mine" and keeper.load() == {"name": "abc"}
+           and (links / "got.tar").read_bytes() == b"image"
+           and sorted(links.iterdir()) == sorted([links / STATE, links / "got.tar", *planted]))
+    theirs, refused, draw = [links / f"{STATE}.00000000.tmp", links / ("0" * 16 + ".part")], 0, os.urandom
+    for name in theirs:
+        name.write_bytes(b"theirs")
+    os.urandom = bytes
+    try:
+        for write in (lambda: keeper.save({"name": "new"}), lambda: download(source.as_uri(), links / "new.tar")):
+            try:
+                write()
+            except FileExistsError:
+                refused += 1
+    finally:
+        os.urandom = draw
+    expect("taken_name_kept", refused == 2 and all(name.read_bytes() == b"theirs" for name in theirs)
+           and keeper.load() == {"name": "abc"} and not (links / "new.tar").exists())
     failed_names = [name for name, ok in results if not ok]
     print(f"SUMMARY passed={len(results) - len(failed_names)} failed={len(failed_names)} skipped=0 not-run=0")
     return 1 if failed_names else 0
