@@ -150,7 +150,7 @@ class Window(S.Browser):
         else:
             value = {"at": self.open_tabs[self.front], "type": "application/pdf" if "pdf" in page else "text/html", "title": page.get("title", ""),
                      "status": page.get("status", 200), "text": page.get("text", ""), "pdf": page.get("declared", ""),
-                     "captcha": page.get("captcha", False), "driven": self.driven}
+                     "captcha": page.get("captcha", False), "password": page.get("password", False), "driven": self.driven}
         return "### Result\n" + json.dumps(value, indent=2) + "\n### Ran Playwright code\n```js\nawait page.evaluate();\n```", False
 
 
@@ -328,6 +328,23 @@ def _(folder):
             and [page(code)[0] for code in (500, 502, 503, 522)] + [page(0, at=ERROR)[0]] == ["failed"] * 5
             and page(503, "Just a moment...")[0] == "check" and [page(404)[0], page(410)[0]] == ["nothing", "nothing"]
             and page() == page(200, "Are you a robot? How people answer", "Are you a robot is a question. " * 200) == ("page", ""))
+
+
+@check("sign_in_pages", "a page that asks to sign in stops its service, also with HTTP 200, by its title or by its address with a password field; an "
+                        "article is a page, whatever its header offers")
+def _(folder):
+    page = lambda title, at=JOURNAL, password=False, text="Email Password", status=200: S.kind_of(
+        {"at": at, "status": status, "title": title, "text": text, "captcha": False, "password": password})
+    login, stop = "https://id.journal.example/as/authorization.oauth2?x=1", ("refused", "sign-in")
+    site = {JOURNAL: {"title": "Sign in | Journal", "text": "Email Password"}, "https://journal.example/defects": {"pdf": DEFECTS}}
+    room = Room(folder, site, reviews(JOURNAL), defects("https://journal.example/defects"))
+    room.get()
+    return ([page(title) for title in ("Sign in", "Log in to Journal Online", "Journal - Login", "Journal: Please log in", "Sign in or register")] == [stop] * 5
+            and page("Welcome", login, True) == page("Welcome", "https://journal.example/login", True) == stop
+            and [page(*one)[0] for one in (("Reviews That Teach", JOURNAL, True), ("Welcome", login), ("Logging in Tropical Forests",),
+                                           ("Sign in", JOURNAL, True, "The full text. " * 300))] == ["page"] * 4
+            and room.outcomes()[0] == (JOURNAL, "refused") and room.work()["requests"][0]["sign"] == "sign-in"
+            and "https://journal.example/defects" not in room.window.opened)
 
 
 @check("files_taken", "a PDF that the tab shows, one behind the page's own button in another tab, and a download that Chrome keeps elsewhere are all "
@@ -516,6 +533,27 @@ def _(folder):
     return seen == [True, True]
 
 
+@check("failed_search_goes_on", "a search that fails twice or shows no results leaves the other sources in the same run: CORE is asked, its copy is "
+                                "taken, and an address that failed does not hide the next one")
+def _(folder):
+    core, seen = "https://repository.example/reviews.pdf", []
+    for number, search in enumerate((BROKEN, {"title": "Before you continue", "status": 200, "text": "Accept cookies"})):
+        room = Room(folder / str(number), {SCHOLAR: search, core: {"pdf": GOOD}, **status("scholar.google.com", "It's just you.")}, reviews())
+        if number:
+            room.window.site["https://consent.google.com/m"], opened = search, room.window.go
+            room.window.go = lambda address, room=room, opened=opened: opened("https://consent.google.com/m" if address == SCHOLAR else address)
+        with mock.patch.object(fetch, "core_sources", return_value=([], [("CORE", core)])):
+            room.get()
+        seen.append(room.work()["state"] == "saved" and room.window.opened[-1] == core and {result for address, result in room.outcomes()
+                                                                                           if address == SCHOLAR} == {"failed"})
+    room = Room(folder / "later", {JOURNAL: BROKEN, OTHER: BROKEN, SCHOLAR: {"title": "Google Scholar"}}, reviews(JOURNAL, OTHER))
+    with mock.patch.object(fetch, "core_sources", return_value=([], [])):
+        room.get()
+        room.window.site[OTHER] = {"pdf": GOOD}
+        room.later()
+    return seen == [True, True] and room.work()["state"] == "saved"
+
+
 @check("others_meanwhile", "while a second try is not due, the other works go on, and a search that failed is asked again with its words")
 def _(folder):
     room = Room(folder, {JOURNAL: BROKEN, OTHER: {"pdf": DEFECTS}, SCHOLAR: BROKEN, **status("journal.example", UP)}, reviews(JOURNAL), defects(OTHER))
@@ -634,6 +672,15 @@ def _(folder):
             told.append(str(err))
     return ("Ask the owner in chat" in told[0] and told[1] == "" and "none is pressed" in told[2] and not room.window.pressed
             and not S.asks_where("") and not S.asks_where(str(folder / "none")))
+
+
+@check("audit_told", "the line about a saved study is followed by what Audit Science lists about it")
+def _(folder):
+    room = Room(folder, {JOURNAL: {"pdf": GOOD}}, reviews(JOURNAL))
+    with mock.patch.object(fetch.study_audit, "look_up", lambda ids, ask: {"result": "none listed"}):
+        room.get()
+    place = next(n for n, line in enumerate(room.lines) if line.startswith("SAVED: work 1"))
+    return room.lines[place + 1].startswith("  Audit Science: no finding listed on audit.science, checked ")
 
 
 @check("offered_once", "a file that the store cannot take is offered once, and what it lacked is said")

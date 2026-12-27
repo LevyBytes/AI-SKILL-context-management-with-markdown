@@ -101,6 +101,11 @@ SHORT_PAGE = 3000  # a check shows little text: a page with more is one to read
 CHECK_TITLE = re.compile(r"just a moment\b", re.IGNORECASE)
 CHECK_TEXT = re.compile(r"performing security verification|verify you are human", re.IGNORECASE)
 UNUSUAL = re.compile(r"unusual (?:traffic|activity)", re.IGNORECASE)
+# A sign-in page mostly comes with HTTP 200: its title says so in a part of its own, or its address does and it asks for a password.
+SIGN_IN_TITLE = re.compile(r"(?:please )?(?:(?:sign|log)[ -]?(?:in|on)|login|single sign-on)(?: page| required| (?:to|with|via) .{1,60}|"
+                           r" or (?:register|sign up|create .{1,30}))?", re.IGNORECASE)
+SIGN_IN_PATH = re.compile(r"/[\w.-]*(?:log-?in|sign-?in|log-?on|sso|saml|shibboleth|authori[sz]|authenticat)[\w.-]*(?:/|$)", re.IGNORECASE)
+TITLE_PART = re.compile(r"\s+[|\u2013\u2014-]\s+|:\s+")
 # What STATUS_SITE says of a site: "It's just you. ... is up", "we are not detecting any problems with ...", "It's not just you! ... is down".
 STATUS_UP = re.compile(r"\bit.s just you\.|\bnot detecting any problems with\b", re.IGNORECASE)
 STATUS_DOWN = re.compile(r"\bit.s not just you!", re.IGNORECASE)
@@ -118,10 +123,11 @@ FILE_PATH = re.compile(r"\.pdf$|/bitstreams?/|/download(?:/|$)", re.IGNORECASE)
 READ_PAGE = """() => { const e = performance.getEntriesByType('navigation')[0];
  const meta = document.querySelector('meta[name="citation_pdf_url" i]');
  const frames = Array.from(document.querySelectorAll('iframe')).map(f => f.src || '');
+ const secret = Array.from(document.querySelectorAll('input[type="password" i]')).some(i => i.getClientRects().length > 0);
  return {at: location.href, type: document.contentType, title: document.title, status: (e && e.responseStatus) || 0,
   text: (document.body ? document.body.innerText || '' : '').slice(0, 6000), pdf: meta ? meta.content : '',
   captcha: frames.some(s => /captcha-delivery\\.com|\\/recaptcha\\/|hcaptcha\\.com/.test(s) && !/size=invisible/.test(s)),
-  driven: navigator.webdriver === true}; }"""
+  password: secret, driven: navigator.webdriver === true}; }"""
 READ_FILE = """async () => { const r = await fetch(location.href, {cache: 'force-cache'});
  const b = new Uint8Array(await r.arrayBuffer()); let s = '';
  for (let i = 0; i < b.length; i += 32768) s += String.fromCharCode.apply(null, b.subarray(i, i + 32768));
@@ -421,6 +427,16 @@ def not_loaded(page: dict) -> bool:
     return not page["at"] or page["at"].startswith(study_queue.NOT_LOADED)
 
 
+def signs_in(page: dict) -> bool:
+    """Whether a page asks to sign in instead of showing the work. A page with an article's text is one to read, also when its header
+    has a form to sign in."""
+    if len(page["text"]) >= SHORT_PAGE:
+        return False
+    if any(SIGN_IN_TITLE.fullmatch(part.strip()) for part in TITLE_PART.split(page["title"])):
+        return True
+    return bool(page.get("password") and SIGN_IN_PATH.search(urllib.parse.urlsplit(page["at"]).path))
+
+
 def kind_of(page: dict) -> tuple:
     """What a page is: ("page" | "check" | "refused" | "nothing" | "failed", the queue's sign for a refusal)."""
     at, status, text = page["at"], page["status"], page["title"] + "\n" + page["text"]
@@ -434,6 +450,8 @@ def kind_of(page: dict) -> tuple:
         return "refused", {401: "sign-in"}.get(status) or ("unusual-traffic" if UNUSUAL.search(text) else "http-{0}".format(status))
     if short and UNUSUAL.search(text):
         return "refused", "unusual-traffic"
+    if status < 400 and signs_in(page):
+        return "refused", "sign-in"
     return ("nothing" if status in (404, 410) else "failed" if status >= 400 else "page"), ""
 
 
@@ -509,7 +527,8 @@ class Browser:
         page = self.evaluate(READ_PAGE)
         if not isinstance(page, dict):
             tab = next((t for t in self.tabs() if t["current"]), {"address": "", "title": ""})
-            page = {"at": tab["address"], "type": "", "title": tab["title"], "status": 0, "text": "", "pdf": "", "captcha": False}
+            page = {"at": tab["address"], "type": "", "title": tab["title"], "status": 0, "text": "", "pdf": "", "captcha": False,
+                    "password": False}
         if page.get("driven"):
             raise BrowserError("Sites can see that this browser is automated (navigator.webdriver is true), so nothing was opened. "
                                "Drive the owner's own Chrome through the Playwright Extension.")
@@ -933,7 +952,9 @@ class Session:
                 place, question = next((n, q) for n, q in enumerate(work["questions"], 1) if q["answer"] is None)
                 say("THE OWNER DECIDES: work {0}, question {1}: {2}".format(number, place, question["question"]))
             else:
-                say("SAVED: work {0}, {1!r}: {2}".format(number, work["title"], work["folder"]))
+                audit = (work["file"] or {}).get("audit")
+                say("SAVED: work {0}, {1!r}: {2}{3}".format(number, work["title"], work["folder"],
+                                                             "\n  Audit Science: " + audit if audit else ""))
         return 0
 
     def take_over(self, only: tuple = ()) -> tuple:
@@ -1023,10 +1044,12 @@ class Session:
                 other, waiting = queue.open_request()
                 if waiting:
                     raise BrowserError("Work {0}: {1}.".format(other["n"], study_queue.next_step(queue)[1]))
-                ready, waits = study_queue.steps_of(queue, only)
+                answers = {w["n"]: sum(q["answer"] is not None for q in w["questions"]) for w in queue.data["works"]}
+                tried = {(key[0], key[1], key[2]) for key in done if len(key) == 4 and key[3] == answers[key[0]]}
+                ready, waits = study_queue.steps_of(queue, only, tried)
                 # A file is offered again only after another answer of the owner, or when a service did not answer for its record:
                 # nothing else here changes what the store says of it.
-                todo = [(w["n"], s, (w["n"], s["do"], s.get("address", ""), sum(q["answer"] is not None for q in w["questions"])))
+                todo = [(w["n"], s, (w["n"], s["do"], s.get("address", ""), answers[w["n"]]))
                         for w, s in ready if s["do"] not in ("look", "page")]
                 todo = [item for item in todo if item[1]["do"] != "offer" or queue.work(item[0])["events"][-1]["by"] == "owner"
                         or not queue.work(item[0])["offers"] or queue.work(item[0])["offers"][-1].get("again")]

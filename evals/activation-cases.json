@@ -168,6 +168,13 @@
     "expected": "Add the works with study_queue.py, which searches $RESEARCH first, start study_browser.py serve with a Playwright MCP entry in extension mode, run check, and let get go through the queue: PubMed Central, the listed pages and files, Google Scholar for the exact title and its list of all versions, one recorded request at a time. Pass on its one line about a human check at once while other sites go on, let it take over when the check is passed, put doubts to the owner, and download everything before reading."
   },
   {
+    "id": "study-audit",
+    "request": "Before we build on that paper in our research store, has anybody found errors or fraud in it?",
+    "should_activate": true,
+    "reference": "references/study-audit.md",
+    "expected": "Run study_fetch.py --out-dir $RESEARCH --audit with the study's ID, which asks Audit Science again. With a finding, open its page, compare the figure, table or number it names with the stored copy, write into the summary what the site says, what was checked and which results it affects, and tell the owner when the work relies on one. Report no finding listed as only that, never as proof that the study is sound, and a finding as a reported error, never as proof of fraud."
+  },
+  {
     "id": "study-custom-field",
     "request": "Save the paper with DOI 10.1234/example.5678 to our research store; OpenAlex gives it no topic.",
     "should_activate": true,

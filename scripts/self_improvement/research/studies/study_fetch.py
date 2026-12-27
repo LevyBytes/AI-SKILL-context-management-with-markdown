@@ -23,6 +23,7 @@ Usage (run the script by its path, with the interpreter named):
                         [--keys <keys-folder>] [--plan]
   python study_fetch.py --links <links-file> --out-dir <research-store> [--keys <keys-folder>] [--plan]
   python study_fetch.py --without-body --out-dir <research-store>
+  python study_fetch.py --audit [<ID of a stored study>] --out-dir <research-store>
   python study_fetch.py --check-keys [--keys <keys-folder>]
   python study_fetch.py --self-test --work <empty folder>
 
@@ -155,6 +156,14 @@ Notes for agents driving this script
     without a Crossref list, the works OpenAlex records as cited; without those, the list items under the references
     heading of the study's own HTML. With none, or when a platform fails, "references_search" records the date and
     why, and a later save tries again.
+  - Audit Science: each save of a study asks https://audit.science, which rechecks published studies, whether it lists errors or
+    signs of fraud in it, by DOI, else by arXiv, PubMed Central or PubMed ID. The answer goes into the record's "audit" and in
+    one line into the summary's front matter, and is printed; study_audit.py says what each answer means. "No finding listed" is
+    never proof that a study is sound, since the site does not say which studies it screened. A save goes on when the site gives
+    no answer, and an earlier answer stays, with "unanswered" beside it. --audit asks again about the stored study that an ID
+    names or, without one, about every stored study that got no answer today, since the site adds findings daily; it
+    prints each study with a finding and what changed, touches nothing but "audit" and that line, and ends when the site stops
+    answering. A run that was stopped goes on where it was. --plan does not ask.
   - Saving many studies: a caller importing this script calls prefetch(dois, store) first, which asks CORE about 25 DOIs a
     search, Semantic Scholar about 50 a request and OpenAIRE about 10 a request, one request at a time, and keeps the
     answers, then saves the studies. --links asks for as many of its works in one request, once one of them needs the
@@ -231,7 +240,9 @@ Notes for agents driving this script
   checked on 2026-12-21); the script sends no token and starts its requests 120 seconds apart. NCBI's E-utilities
   allow three requests a second per IP address without a key (https://www.ncbi.nlm.nih.gov/books/NBK25497/) and state
   it in X-RateLimit-Limit when checked on 2026-12-03; the script asks PubMed only for a venue, at most once a work,
-  0.7 seconds apart, and sends no contact details.
+  0.7 seconds apart, and sends no contact details. Audit Science states no limit on its pages; its published code
+  (https://github.com/marcusbuffett/science-audit, checked on 2026-12-27) allows two searches a second per IP address and
+  names the wait in Retry-After; the script starts its requests there 1 second apart.
 
 This is an original implementation written from arXiv's, OpenAlex's, CORE's, Semantic Scholar's, OpenAIRE's,
 Crossref's and NCBI's public API documentation.
@@ -270,6 +281,7 @@ from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import api_keys  # noqa: E402  the sibling key store, which reads DPAPI records
+import study_audit  # noqa: E402  the sibling that reads what Audit Science lists about a study
 import study_identity  # noqa: E402  the sibling check that a copy is the study its record names
 
 TOOL_MAP = {
@@ -359,6 +371,7 @@ OPENAIRE_BATCH = 10  # DOIs per OpenAIRE request in prefetch, comma-separated in
 OPENAIRE_PAGE = BATCH_MAX  # products per OpenAIRE request, the pageSize in OPENAIRE_PRODUCTS
 OPENAIRE_INTERVAL = 120.0  # OpenAIRE's Graph API allows 60 requests an hour without a token (llms.txt, 2026-12-21)
 PUBMED_INTERVAL = 0.7  # NCBI's E-utilities allow three requests a second per IP address without a key
+AUDIT_INTERVAL = 1.0  # Audit Science's published code allows two searches a second per IP address
 DOI_QUERY_RE = re.compile(r'^10\.[^\s"\\]+$')
 ATOM = "{http://www.w3.org/2005/Atom}"
 ARXIV_NS = "{http://arxiv.org/schemas/atom}"
@@ -970,6 +983,7 @@ _last_crossref = [0.0, "api.crossref.org"]
 _last_openalex = [0.0, "api.openalex.org"]
 _last_openaire = [0.0, "api.openaire.eu"]
 _last_pubmed = [0.0, "eutils.ncbi.nlm.nih.gov"]
+_last_audit = [0.0, "audit.science"]
 _own_services, _own_lock = {}, threading.Lock()  # what SERVICES_FILE would hold, while this process keeps to no store
 _paused = {}  # each service that limits its requests: when the wait it named ends, in this process's seconds
 _turn_locks = {}  # by service: one thread of this process waits for its turn, the others behind it
@@ -1499,10 +1513,10 @@ def _send(url: str, label: str, accept: Optional[str], limit: Optional[int], ext
             return None
         headers, at = err.headers or {}, err.geturl() or url  # the address that answered, after any redirect
         if err.code in (403, 429, 503):
-            until = (headers.get("x-ratelimit-retry-after") or headers.get("Retry-After") or "").strip()
+            wait, until = named_wait(headers)
             refusal = Refused("{0} is limiting this IP address (HTTP 429){1}; wait before the next request.".format(
                 label, " until " + until if until else "") if err.code == 429 else "{0} request failed (HTTP {1}).".format(
-                    label, err.code), err.code, retry_seconds(headers), at)
+                    label, err.code), err.code, wait, at)
             if rate_limited(at, err.code, refusal.retry_after, trip.sent):
                 raise Limited(refusal)
             if err.code == 503 and refusal.retry_after is None:   # the site itself fails: it turns nobody away
@@ -1519,19 +1533,27 @@ def _send(url: str, label: str, accept: Optional[str], limit: Optional[int], ext
         raise Failed("Network error reaching {0}: {1}".format(label, why), "https://{0}/".format(trip.sites[-1]) if moved else url)
 
 
-def retry_seconds(headers) -> Optional[float]:
-    """The seconds that a Retry-After header, or the X-RateLimit-Retry-After that CORE sends, asks for, given as a number, an HTTP
-    date or an ISO time, or None when neither names them."""
+def named_wait(headers) -> tuple:
+    """(the seconds that a Retry-After header, or the X-RateLimit-Retry-After that CORE sends, asks for, given as a number, an HTTP
+    date or an ISO time, the header's own words), or (None, "") when neither names a wait. When both do, the longer wait counts."""
+    found = []
     for name in ("Retry-After", "X-RateLimit-Retry-After"):
         value = (headers.get(name) or "").strip() if headers else ""
         if re.fullmatch(r"\d+(?:\.\d+)?", value):
-            return float(value)
+            found.append((float(value), value))
+            continue
         for read in (email.utils.parsedate_to_datetime, _iso_time):
             try:
-                return max(0.0, float(read(value).timestamp() - time.time()))
+                found.append((max(0.0, float(read(value).timestamp() - time.time())), value))
+                break
             except (TypeError, ValueError, OverflowError):
                 pass
-    return None
+    return max(found, key=lambda one: one[0], default=(None, ""))
+
+
+def retry_seconds(headers) -> Optional[float]:
+    """The seconds of named_wait, or None when the headers name no wait."""
+    return named_wait(headers)[0]
 
 
 def _iso_time(value: str) -> datetime.datetime:
@@ -1573,6 +1595,22 @@ def site_turn(url: str, hold: Optional[str] = None) -> None:
     else:
         shortest, longest = interval_of(current_store(), name)
         _reserve([0.0, name], shortest, None, None, longest, hold)
+
+
+def hold_again(url: str, hold: Optional[str]) -> None:
+    """Keep a site to a page that a redirect brings back to it, until its answer and without a second wait. When another page has the
+    site by now, this one waits for its turn like any other."""
+    name = service_of(url)
+    if hold is None or name == "doi.org":
+        return
+    with services(current_store()) as entries:
+        entry, now = service_entry(entries, name), time.time()
+        held = entry.get("held")
+        taken = bool(held) and held["id"] != hold and held["until"] > now
+        if not taken:
+            entry["held"], entry["asked"] = {"id": hold, "until": now + SITE_HOLD}, max(entry.get("asked") or 0.0, now)
+    if taken:
+        site_turn(url, hold)
 
 
 def site_ended(name: str, hold: Optional[str] = None) -> None:
@@ -1805,6 +1843,13 @@ def openaire_get(url: str, sleep: Optional[Callable] = None, clock: Optional[Cal
     turn = lambda: _reserve(_last_openaire, OPENAIRE_INTERVAL, sleep, clock)
     turn()
     return http_get(url, "OpenAIRE", JSON_ACCEPT, turn=turn)
+
+
+def audit_get(url: str) -> Optional[bytes]:
+    """GET an answer of Audit Science, its requests starting AUDIT_INTERVAL seconds apart from any thread."""
+    turn = lambda: _reserve(_last_audit, AUDIT_INTERVAL, None, None)
+    turn()
+    return http_get(url, "Audit Science", JSON_ACCEPT, turn=turn)
 
 
 def parse_arxiv_entry(xml: bytes, arxiv_id: str) -> dict:
@@ -2072,8 +2117,8 @@ class UnrequestedRedirects(urllib.request.HTTPRedirectHandler):
     """Follow a redirect only to an address the script requests: one to a site that unrequested names, or to a
     service that refused an earlier request, is not followed, and the request ends with why. One to another service first waits
     for that service's turn, a page's as site_turn has it and a DOI's record as Crossref's requests do. The one that sent the
-    request on has answered, so its own interval counts from then; when it is asked again within the same page, it has no second
-    turn."""
+    request on has answered, so its own interval counts from then; when it is asked again within the same page, it is held
+    again but has no second turn."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         trip = getattr(req, "trip", None) or types.SimpleNamespace(sites=None, hold=None, sent=time.monotonic())
@@ -2091,7 +2136,9 @@ class UnrequestedRedirects(urllib.request.HTTPRedirectHandler):
                 _reserve([0.0, name], CROSSREF_INTERVAL, None, None)
             else:
                 site_ended(before, trip.hold)
-                if name not in trip.sites:
+                if name in trip.sites:
+                    hold_again(newurl, trip.hold)
+                else:
                     site_turn(newurl, trip.hold)
                 trip.sites.append(name)
         if moved is not None:
@@ -2903,6 +2950,75 @@ def build_references(record: dict, openalex: Optional[dict], document: Optional[
             "count": len(entries), "references": entries}
 
 
+def audit_study(ids: dict) -> tuple:
+    """What Audit Science lists about a study, as study_audit.look_up gives it, and whether the site can be asked about another
+    one. That the site gives no answer is an answer too, so it never stops a save."""
+    try:
+        return study_audit.look_up(ids, audit_get), True
+    except study_audit.Unreadable as err:
+        return {"result": "no answer", "why": str(err)}, True
+    except StudyError as err:
+        return {"result": "no answer", "why": str(err)}, not isinstance(err, (Unreached, Refused, Paused))
+
+
+def audit_store(root: Path, value: Optional[str] = None, today: Optional[str] = None, tell: Optional[Callable] = None) -> dict:
+    """Ask Audit Science again about the stored study that value names or, without it, about every stored study without an answer of
+    today, and write each answer into its record and its summary's front matter; nothing else of a study changes. tell gets
+    (the summary's path in the store, the title, the audit entry, what changed) after each. Return how many were stored, asked
+    and left, and why the run ended early, if it did."""
+    root, today = Path(root), today or time.strftime("%Y-%m-%d")
+    check_store(root)
+    tree = root / TREES["study"]
+    with keeping_to(root):
+        if value is None:
+            with store_held(root):
+                folders = work_folders(tree)
+        else:
+            identifier = parse_identifier(value)
+            if identifier["type"] == "web":
+                raise StudyError("--audit takes a study's DOI, arXiv, OpenAlex, PMC or PubMed ID: {0!r}".format(value))
+            folder = find_existing(root, {identifier["type"]: identifier["value"]})
+            if folder is None or tree_of(root, folder) != "study":
+                raise StudyError("{0} is not a study in {1}; save it first.".format(value, root))
+            folders = [folder]
+        done = {"stored": len(folders), "asked": 0, "left": 0, "why": ""}
+        for place, folder in enumerate(folders):
+            with store_held(root):
+                files = record_files(folder) if folder.is_dir() else []
+                record = json.loads(files[0].read_text(encoding="utf-8")) if len(files) == 1 else None
+            if record is None:   # another command moved it meanwhile, or the folder needs a person
+                done["left"] += 1
+                print("not checked: {0} does not hold one record".format(folder), file=sys.stderr)
+                continue
+            earlier = record.get("audit") or {}
+            if value is None and earlier.get("checked") == today and earlier["result"] != "no answer" and "unanswered" not in earlier:
+                continue
+            answer, asks_on = audit_study(record.get("ids") or {})
+            with store_held(root, write=True):
+                files = record_files(folder) if folder.is_dir() else []
+                now = json.loads(files[0].read_text(encoding="utf-8")) if len(files) == 1 else {}
+                if now.get("id") != record["id"]:
+                    done["left"] += 1
+                    print("not checked: another command moved {0} meanwhile".format(folder), file=sys.stderr)
+                    continue
+                earlier = now.get("audit")
+                now["audit"] = audit = study_audit.keep(earlier, answer, today)   # into the record as it is now: another save can have written it while the site was asked
+                summary = folder / "SUMMARY_{0}.md".format(now["id"])
+                held = summary.read_text(encoding="utf-8") if summary.is_file() else ""
+                fetched = re.search(r'(?m)^fetched: "([^"\n]*)"$', held[:len(held) - len(split_summary(held))])
+                shown = render_summary(now, fetched.group(1) if fetched else today, split_summary(held))
+                _publish(root, tree, folder, None, [], [(summary.name, shown.encode("utf-8"), ""),
+                                                        (files[0].name, json_text(now).encode("utf-8"), "")], files[0], [])
+            done["asked"] += 1
+            if tell is not None:
+                tell(summary.relative_to(root).as_posix(), now.get("title") or "", audit, study_audit.changes(earlier, audit))
+            if not asks_on:
+                done["left"] += len(folders) - place - 1
+                done["why"] = (audit.get("unanswered") or audit)["why"]
+                break
+    return done
+
+
 def render_summary(record: dict, fetched: str, body: str) -> str:
     ids = record["ids"]
     labels = (("arxiv", "arXiv"), ("openalex", "OpenAlex"), ("pmid", "PMID"), ("pmcid", "PMCID"))
@@ -2913,6 +3029,7 @@ def render_summary(record: dict, fetched: str, body: str) -> str:
         ("title", record["title"]), ("authors", record.get("authors") or []), ("published", record.get("published") or ""),
         ("venue", record.get("venue") or ""), ("url", record.get("url") or ""), ("fetched", fetched),
         ("license", record.get("license") or "unknown"), ("field", record["field"]), ("kind", record["kind"]),
+        *([("audit", study_audit.statement(record["audit"]))] if record.get("audit") else []),
         ("files", [f["name"] for f in record["files"]]), ("keywords", record.get("keywords") or []),
     ]
     lines = ["---"] + ["{0}: {1}".format(k, json.dumps(v, ensure_ascii=False)) for k, v in values] + ["---"]
@@ -3551,6 +3668,15 @@ def _save_one(value: str, out_dir: Path, answers: dict, field: Optional[str] = N
         else:
             record["references_search"] = {"checked": today, "result": why}
 
+    # Whether Audit Science lists errors or signs of fraud in the study.
+    audit_changes = []
+    if new_kind != "study":
+        record.pop("audit", None)
+    elif not plan:
+        earlier = record.get("audit")
+        record["audit"] = study_audit.keep(earlier, once("audit", lambda: audit_study(record["ids"]))[0], today)
+        audit_changes = study_audit.changes(earlier, record["audit"])
+
     files = {f["name"]: f for f in record.get("files", [])}
     for old, new in renames:
         if old in files:
@@ -3582,7 +3708,7 @@ def _save_one(value: str, out_dir: Path, answers: dict, field: Optional[str] = N
     result = {"directory": study_dir, "existing": existing is not None, "moved_from": moved_from, "id": folder_id,
               "field": record["field"], "kind": new_kind, "files": [name for name, _, _ in outputs],
               "skipped": skipped, "record": record, "tried": tried, "renamed": renames, "title_current": title_current,
-              "address_note": address_note(fetched, old_id) if web else ""}
+              "audit_changes": audit_changes, "address_note": address_note(fetched, old_id) if web else ""}
     if plan:
         return result
 
@@ -3738,6 +3864,15 @@ def _save_linked(entries: dict, root: Path, plan: bool) -> list:
     return list(results.values())
 
 
+def audit_lines(audit: Optional[dict], changed: list) -> list:
+    """What a run says of a study's audit: the answer in one line, what changed, and why the site gave no answer this time."""
+    if not audit:
+        return []
+    why = (audit.get("unanswered") or audit).get("why")
+    return ["Audit Science: " + study_audit.statement(audit), *("  " + line for line in changed),
+            *(["  no answer this time: " + why] if why else [])]
+
+
 def main(argv=None) -> int:
     _unkept.clear()
     try:
@@ -3790,6 +3925,9 @@ def run_command(argv: Optional[list]) -> int:
     parser.add_argument("--without-body", action="store_true",
                         help="list the stored works whose summary has no body yet, each summary's path and title, and "
                              "save nothing")
+    parser.add_argument("--audit", action="store_true",
+                        help="ask Audit Science again whether it lists errors or signs of fraud in the stored study that the ID "
+                             "names or, without one, in every stored study that got no answer today; save nothing else")
     parser.add_argument("--plan", action="store_true", help="print the folder and files without writing them; a store that is there still records "
                         "the turns of its lookups and a service's refusal")
     parser.add_argument("--self-test", action="store_true", help="run the self-test offline under --work and exit")
@@ -3820,6 +3958,35 @@ def run_command(argv: Optional[list]) -> int:
             print("{0}\t{1}".format(path, title))
         print("{0} summaries without a body".format(len(found)), file=sys.stderr)
         return 0
+    if args.audit:
+        others = [flag for flag, used in (("--field", args.field), ("--kind", args.kind), ("--name", args.name), ("--title", args.title),
+                                          ("--page", args.page), ("--page-address", args.page_address), ("--links", args.links),
+                                          ("--add-file", args.add_file or args.add_file_as), ("--downloaded-from", args.downloaded_from),
+                                          ("--confirmed", args.confirmed), ("--copy-version", args.copy_version),
+                                          ("--no-document", args.no_document), ("--plan", args.plan)) if used]
+        if others or args.out_dir is None or not args.out_dir.is_dir():
+            print("error: --audit asks about the studies in the store --out-dir names, which must exist, and takes only a stored "
+                  "study's ID beside it{0}".format("; remove " + ", ".join(others) if others else ""), file=sys.stderr)
+            return 2
+        counts = {"findings": 0, "changed": 0}
+
+        def tell(path: str, title: str, audit: dict, changed: list) -> None:
+            counts["findings"] += audit["result"] == "findings"
+            counts["changed"] += bool(changed)
+            if args.study or changed or audit["result"] == "findings" or audit["result"] == "no answer" or audit.get("unanswered"):
+                print("\n  ".join(["{0}\t{1}".format(path, title), *audit_lines(audit, changed)]), flush=True)
+        try:
+            use_named_store(args.out_dir, False)
+            done = audit_store(args.out_dir, args.study, tell=tell)
+        except StudyError as err:
+            print("error: {0}".format(err), file=sys.stderr)
+            return 1
+        print("Studies: {0}; {1} asked about, {2} with a finding, {3} with a change, {4} left".format(
+            done["stored"], done["asked"], counts["findings"], counts["changed"], done["left"]), file=sys.stderr)
+        if done["why"]:
+            print("error: Audit Science stopped answering: {0} The same command goes on where this one ended.".format(done["why"]),
+                  file=sys.stderr)
+        return 1 if done["why"] or done["left"] else 0
     if args.links is not None:
         others = [flag for flag, used in (("a work's ID", args.study), ("--field", args.field), ("--kind", args.kind),
                                           ("--name", args.name), ("--title", args.title), ("--page", args.page),
@@ -3848,6 +4015,9 @@ def run_command(argv: Optional[list]) -> int:
                 print("{0}: note: the source's title is now {1!r}; the record keeps {2!r}. Read the work and give "
                       "--title with its title as published.".format(value, result["title_current"],
                                                                      result["record"].get("title", "")), file=sys.stderr)
+            if not why and not args.plan and (result["record"].get("audit") or {}).get("result") in ("findings", "no answer"):
+                for line in audit_lines(result["record"]["audit"], result["audit_changes"]):
+                    print("{0}: {1}".format(value, line), file=sys.stderr)
             if why:
                 print("{0}: error: {1}".format(value, why), file=sys.stderr)
             elif result["record"].get("document"):
@@ -3907,6 +4077,8 @@ def run_command(argv: Optional[list]) -> int:
               "title as published.".format(result["title_current"], result["record"].get("title", "")), file=sys.stderr)
     if result["address_note"]:
         print("  note: {0}".format(result["address_note"]), file=sys.stderr)
+    for line in audit_lines(result["record"].get("audit") if not args.plan else None, result["audit_changes"]):
+        print("  " + line, file=sys.stderr)
     if result["record"].get("document"):
         copy = result["record"].get("document_check") or {}
         print("  the study itself: {0}{1}".format(result["record"]["document"], " ({0}, checked against the record{1})".format(
@@ -4024,7 +4196,7 @@ def run_self_test(work: Path) -> int:
 
     def run(patch, func):
         _last_arxiv[0] = _last_core[0] = _last_s2[0] = _last_crossref[0] = _last_openalex[0] = _last_openaire[0] = 0.0
-        _last_pubmed[0] = 0.0
+        _last_pubmed[0] = _last_audit[0] = 0.0
         _stopped.clear()
         _paused.clear()
         _own_services.clear()
@@ -5221,7 +5393,7 @@ def run_self_test(work: Path) -> int:
     def clear() -> None:
         for kept in (_stopped, _paused, _own_services, _down):
             kept.clear()
-        for last in (_last_core, _last_s2, _last_crossref, _last_openalex, _last_openaire, _last_pubmed, _last_arxiv):
+        for last in (_last_core, _last_s2, _last_crossref, _last_openalex, _last_openaire, _last_pubmed, _last_audit, _last_arxiv):
             last[0] = 0.0
 
     @check("site_spacing", "two downloads from one site are a random 25 to 50 seconds apart, counted from the answer, or the "
@@ -6835,8 +7007,11 @@ def run_self_test(work: Path) -> int:
 
     @check("rate_limit_until", "an HTTP 429 names the time the platform gives to retry, and says so without one")
     def _():
-        def limited(headers):
+        def limited(given):
             _stopped.clear()
+            headers = email.message.Message()   # as urllib gives them, whatever case a name has
+            for name, value in given.items():
+                headers[name] = value
 
             def fake_open(request, timeout=0):
                 raise urllib.error.HTTPError(request.full_url, 429, "Too Many Requests", headers, None)

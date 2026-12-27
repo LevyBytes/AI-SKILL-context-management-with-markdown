@@ -332,14 +332,15 @@ def as_found(record: dict) -> dict:
 
 
 def file_of(record: dict) -> dict:
-    """What a stored record says of the file that is the work itself: its name, digest, source and version. The store
-    decides which file that is, and another command can have saved it, so the queue never takes these from an offer."""
+    """What a stored record says of the file that is the work itself: its name, digest, source and version, and what Audit
+    Science lists about the study. The store decides which file that is, and another command can have saved it, so the queue never takes these from an offer."""
     entry = next((f for f in record.get("files", []) if f["name"] == record.get("document")), {})
     source = entry.get("source") or ""
     return {"name": record.get("document") or "", "sha256": entry.get("sha256") or "",
             "from": (fetch.downloaded_addresses(source) or [fetch.source_address(source)])[0],
             "version": (record.get("document_check") or {}).get("version") or (
-                "published" if record.get("source") == "web" else "unknown")}
+                "published" if record.get("source") == "web" else "unknown"),
+            **({"audit": fetch.study_audit.statement(record["audit"])} if record.get("audit") else {})}
 
 
 def settle_from_store(queue: Queue, work: dict) -> bool:
@@ -1102,10 +1103,10 @@ def close(queue: Queue, work: dict, state: str, why: str) -> None:
     queue.save()
 
 
-def step_of(queue: Queue, work: dict) -> dict:
+def step_of(queue: Queue, work: dict, tried: frozenset = frozenset()) -> dict:
     """What an open work needs next, as {do, text} with the address and query of a page to open, or {wait} with why nothing can be
     done for it now. do is offer, start, page, request, search (Google Scholar), more (CORE's copies) or look, which leaves the search
-    to the agent."""
+    to the agent. tried holds (do, address) of the steps that a run has already made for the work: another source comes before them."""
     if work["id"] and "url" not in work["ids"] and "published" not in work:   # its metadata was not read yet
         why = queue.closed(work.get("waits"))
         return {"wait": why} if why else {"do": "start", "text": "start it"}
@@ -1129,26 +1130,33 @@ def step_of(queue: Queue, work: dict) -> dict:
     asked = {(urllib.parse.urlsplit(r["address"]).hostname or "").lower() for r in made if r["outcome"] not in UNTRIED + ("failed",)}
     if work["title"] and not any(host.startswith("scholar.google.") for host in asked):
         address, query = scholar_search(work["title"])
-        fresh.append({"source": "Google Scholar", "address": address, "query": query})
+        failing = any((urllib.parse.urlsplit(r["address"]).hostname or "").startswith("scholar.google.") for r in made
+                      if r["outcome"] in ("failed", "outage"))   # then the other sources come first, as before an address that failed
+        (failed if failing else fresh).append({"source": "Google Scholar", "address": address, "query": query})
     if work["ids"].get("doi") and "CORE" not in work.get("more", ()):
         fresh.append({"source": "CORE", "address": "https://core.ac.uk/", "more": True})
     if "OpenAlex" in work.get("unanswered", ()):   # last: it is only asked again when nothing else had a copy
         fresh.append({"source": "OpenAlex", "address": fetch.OPENALEX_WORK.format(key=""), "again": True})
-    closed = []
+    closed, again = [], None
     for candidate in fresh + failed:
         why = queue.closed(fetch.service_of(candidate["address"]))
         if why:
             closed += [why] if why not in closed else []
             continue
         if candidate.get("again"):
-            return {"do": "start", "text": "start it again, which asks OpenAlex once more for its copies"}
-        if candidate.get("more"):
-            return {"do": "more", "text": "start it again with --more, which asks CORE for its copies too"}
-        step = dict({"query": ""}, **{key: candidate[key] for key in ("source", "address", "query") if key in candidate})
-        if step["query"]:
-            return dict(step, do="search", text="search for it in the browser{0}, first at Google Scholar for its exact title: request "
-                        "{1} with --query {2}".format("" if searched(work) else ", no search answered yet", step["address"], step["query"]))
-        return dict(step, do="request", text="request {0} ({1})".format(step["address"], step["source"]))
+            step = {"do": "start", "text": "start it again, which asks OpenAlex once more for its copies"}
+        elif candidate.get("more"):
+            step = {"do": "more", "text": "start it again with --more, which asks CORE for its copies too"}
+        else:
+            step = dict({"query": ""}, **{key: candidate[key] for key in ("source", "address", "query") if key in candidate})
+            step.update({"do": "search", "text": "search for it in the browser{0}, first at Google Scholar for its exact title: request "
+                         "{1} with --query {2}".format("" if searched(work) else ", no search answered yet", step["address"], step["query"])}
+                        if step["query"] else {"do": "request", "text": "request {0} ({1})".format(step["address"], step["source"])})
+        if (step["do"], step.get("address", "")) not in tried:
+            return step
+        again = again or step
+    if again:
+        return again
     elsewhere = any(r["query"] and r["service"] != "google" for r in made if r["outcome"] not in UNTRIED)
     if closed and elsewhere:
         return {"wait": "; ".join(closed)}
@@ -1160,15 +1168,16 @@ def step_of(queue: Queue, work: dict) -> dict:
 STEP_ORDER = {"offer": 0, "start": 0, "page": 0, "queued": 1, "request": 2, "search": 2, "more": 2, "look": 3}
 
 
-def steps_of(queue: Queue, only: tuple = ()) -> tuple:
-    """([(work, step)] that can be done now, the best first, [(work, why)] that wait), of all works or of those numbered in only.
+def steps_of(queue: Queue, only: tuple = (), tried=()) -> tuple:
+    """([(work, step)] that can be done now, the best first, [(work, why)] that wait), of all works or of those numbered in only. tried
+    holds (the work's number, do, address) of each step that the caller's run has already made, which step_of puts behind the others.
     Every work is started before pages are opened, and of the pages the one whose service is free first comes first, so that one
     service's wait is spent on another."""
     entries, moment, ready, waits = fetch.read_services(queue.store), time.time(), [], []
     for place, work in enumerate(queue.data["works"]):
         if only and work["n"] not in only:
             continue
-        step = (step_of(queue, work) if work["state"] in OPEN else {"do": "queued", "text": "start it"} if work["state"] == "queued"
+        step = (step_of(queue, work, frozenset(key[1:] for key in tried if key[0] == work["n"])) if work["state"] in OPEN else {"do": "queued", "text": "start it"} if work["state"] == "queued"
                 else {"wait": "needs the owner's answer"} if work["state"] == "needs owner" else None)
         if step and "wait" in step:
             waits.append((work, step["wait"]))
@@ -1238,6 +1247,8 @@ def report(queue: Queue) -> str:
                if r["outcome"] == "outage"]
     lines += [""] + limits if limits else []
     lines += ["", "## Failures", ""] + (failures or ["None."])
+    audits = ["- Work {0}: {1}".format(w["n"], w["file"]["audit"]) for w in works if (w["file"] or {}).get("audit")]
+    lines += ["", "## Audit Science", ""] + (audits or ["No saved study was looked up."])
     return "\n".join(lines) + "\n"
 
 

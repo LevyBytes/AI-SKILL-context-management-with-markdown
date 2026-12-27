@@ -51,7 +51,7 @@ This order is for the copy of a study that you know. To find which studies a sub
 6. The copies that CORE lists for the study's DOI, which `start --more` reads.
 7. A web search for the title. This one is the agent's.
 
-`next` names the step, and `get` takes the first six by itself. Of several works, the one whose service is free first comes first, so that one service's wait is spent on another. Use an article's main page or a link that a search shows today, and no address that is unlikely to work. No study is taken from ResearchGate: the scripts leave its addresses out of every list and refuse to open them. A paywalled publisher's page is never requested either; look for the authors' free copy instead.
+`next` names the step, and `get` takes the first six by itself. A search or an address whose site failed comes again only after the other sources. Of several works, the one whose service is free first comes first, so that one service's wait is spent on another. Use an article's main page or a link that a search shows today, and no address that is unlikely to work. No study is taken from ResearchGate: the scripts leave its addresses out of every list and refuse to open them. A paywalled publisher's page is never requested either; look for the authors' free copy instead.
 
 ## Go through the queue
 

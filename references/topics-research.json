@@ -27,6 +27,12 @@
       "keywords": ["study_browser.py", "Playwright MCP", "Playwright Extension", "extension mode", "visible browser", "navigator.webdriver", "Google Scholar", "all versions", "PubMed Central", "CAPTCHA", "human check", "download folder"]
     },
     {
+      "topic": "Study audit",
+      "file": "references/study-audit.md",
+      "summary": "Open when checking whether errors or signs of fraud were found in a study, reading what the study script says Audit Science lists about it, deciding what a finding means for the work, or asking again about the studies the store holds.",
+      "keywords": ["Audit Science", "audit.science", "study_audit.py", "--audit", "retraction", "retracted study", "correction", "expression of concern", "fraud", "fabricated data", "duplicated image", "errors in a study", "research integrity", "PubPeer"]
+    },
+    {
       "topic": "Research API keys",
       "file": "references/research-api-keys.md",
       "summary": "Open when the owner gets a free API key for CORE, OpenAlex or another research platform, storing it encrypted for the current user on Windows or Linux with the key script, letting the study script send it, checking, replacing or removing a key, or choosing where the project keeps its key records.",

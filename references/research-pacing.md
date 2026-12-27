@@ -14,7 +14,7 @@ A platform's API and its pages count as one service, so a request to the API als
 
 ## A limit pauses one service
 
-HTTP 429, or 503, with the time to wait in `Retry-After` or CORE's `X-RateLimit-Retry-After` is a limit. It pauses that service alone:
+HTTP 429, or 503, with the time to wait in `Retry-After` or CORE's `X-RateLimit-Retry-After` is a limit; when both name one, the longer wait counts. It pauses that service alone:
 
 - Nothing on the store asks the service before that time. Then the script sends the same request again by itself.
 - Every other service goes on at its own pace, and so does each work that does not need the paused one. A search for a study's copy tries its other sources first and waits for the paused one only when none of them has a copy.

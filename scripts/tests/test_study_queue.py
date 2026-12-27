@@ -112,6 +112,20 @@ def _(folder):
             and entry["refused"] is None and not any(e["by"] == "owner" for e in desk.work()["events"]) and JOURNAL in desk("report"))
 
 
+@check("failed_search_comes_last", "a search whose site failed is named again after CORE and after the known addresses, not in place of them")
+def _(folder):
+    desk = Desk(folder, REVIEWS)
+    desk("start", "--work", 1)
+    for address in (JOURNAL, LIBRARY, AUTHOR):
+        desk.ask(address, "nothing")
+    search = desk.next()
+    desk.ask("https://scholar.google.com/scholar?q=reviews", "failed", query="reviews", note="HTTP 503")
+    then = desk.next()
+    desk("start", "--work", 1, "--more")
+    last = desk.next()
+    return "Google Scholar" in search and "--more" in then and "Google Scholar" in last
+
+
 @check("metadata_waits", "a work whose metadata a refused platform holds waits without being named again and again, while another one goes on")
 def _(folder):
     desk = Desk(folder, REVIEWS, DEFECTS)
@@ -276,6 +290,26 @@ def _(folder):
     desk("choose", "--work", 1, "--address", JOURNAL, "--why", "the journal's own file")
     told = desk("offer", "--work", 1, "--file", folder / "wrong.pdf", "--from", JOURNAL)
     return "is another work" in told and desk.work()["state"] == "searching" and desk.next().startswith("request " + LIBRARY)
+
+
+@check("audit_shown", "a saved study's answer, the queue's list and its report show what Audit Science lists about it; one it gave no answer about "
+                      "is saved too")
+def _(folder):
+    desk, found = Desk(folder, REVIEWS, DEFECTS), {"result": "findings", "page": "https://audit.science/paper/PMC7000001", "notices": [], "findings": [
+        {"id": 9, "page": "https://audit.science/finding/9", "severity": "critical", "title": "Finding 9"}]}
+    told = []
+    for number, (data, address, answer) in enumerate(((GOOD, JOURNAL, found), (WRONG, "https://journal.example/defects", None)), 1):
+        desk("start", "--work", number)
+        file = folder / "copy-{0}.pdf".format(number)
+        file.write_bytes(data)
+        desk.ask(address, "downloaded", work=number)
+        desk("choose", "--work", number, "--address", address, "--why", "the journal's own file")
+        with mock.patch.object(fetch.study_audit, "look_up", lambda ids, ask: answer) if answer else contextlib.nullcontext():
+            told.append(desk("offer", "--work", number, "--file", file, "--from", address, "--field", "computer_science/software"))
+    report = desk("report").rpartition("## Audit Science")[2]
+    return ([desk.work(n)["state"] for n in (1, 2)] == ["saved", "saved"] and '"audit": "findings: 1 critical; https://audit.science/paper/' in told[0]
+            and '"audit": "not checked: no answer from audit.science' in told[1] and "- Work 1: findings: 1 critical" in report
+            and "- Work 2: not checked" in report and "No saved study was looked up." in Desk(folder / "none", REVIEWS)("report"))
 
 
 if __name__ == "__main__":

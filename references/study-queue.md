@@ -5,7 +5,7 @@ Open when finding and downloading studies with a queue and the owner in the loop
 ## Who does what
 
 - The browser script opens each page in the owner's own Chrome and takes the file that comes, as [Study browser](study-browser.md) describes: its setup, where to look and in which order, and what to do at a human check.
-- [The queue script](../scripts/self_improvement/research/studies/study_queue.py) owns the queue, the checks, the saving and the records. It reads metadata through the platform APIs and saves with the study script that [Research store](research-store.md) describes, so there is one store, one record and one pace.
+- [The queue script](../scripts/self_improvement/research/studies/study_queue.py) owns the queue, the checks, the saving and the records. It reads metadata through the platform APIs and saves with the study script that [Research store](research-store.md) describes, so there is one store, one record and one pace. The answer for a saved study, its line in `report` and the browser script's `SAVED` line show what Audit Science lists about it, as [Study audit](study-audit.md) explains.
 - The agent starts both, tells the owner at once when a human check waits, looks at the pages that the script could not read, and searches the web where the script's own search ends.
 - The owner signs in where they choose to, passes every human check, decides when a work or a file is doubtful, and sets how far apart a service's requests go.
 
@@ -57,7 +57,7 @@ Whether an ID is the cited work is answered with `found` or `another work`; `sea
 
 ## Stop at a refusal
 
-A human check that did not pass by itself, a sign-in page, HTTP 403 or 429, or an "unusual traffic" page is a refusal. It stops the service that refused and nothing else: the work stays open and goes on with its other services.
+A human check that did not pass by itself, a sign-in page (also one with HTTP 200, by its title or address), HTTP 403 or 429, or an "unusual traffic" page is a refusal. It stops the service that refused and nothing else: the work stays open and goes on with its other services.
 
 1. Record it: `outcome --work <n> --request <n> --result refused --sign captcha --at <URL> --note <what the page shows>`. `--at` is the address the window shows now. After a redirect it can belong to another service than the one asked, and that is the service that stops. The other signs are `sign-in`, `http-403`, `http-429` and `unusual-traffic`.
 2. Tell the owner what the page shows, and go on with other services. This one gets no request, at any of its hosts, for any work and from any queue on the same store, until the owner answers. Do not reload the page or try another address of the service to get around it.

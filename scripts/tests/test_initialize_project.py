@@ -19,10 +19,10 @@ LIMIT = "A pull request for CodeRabbit review has 100 changed files or fewer; sp
 
 
 def rules(folder: Path, manifest: dict) -> str:
-    """The UNIVERSAL.md that setup writes for a manifest."""
+    """The UNIVERSAL.md that setup writes for a manifest, without its time stamp and the hash over it, which change by the second."""
     root = folder / "Sample"
     documents = P.seeded_documents("universal", root, root / "context", manifest)
-    return "\n".join(documents.values())
+    return "\n".join(line for text in documents.values() for line in text.splitlines() if not line.startswith(("last_modified: ", "hash: ")))
 
 
 @check("coderabbit_rule", "the limit of 100 files goes into a project whose manifest says that CodeRabbit reviews it, and into no other")
