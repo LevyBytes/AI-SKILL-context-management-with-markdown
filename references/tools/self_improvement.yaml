@@ -22,6 +22,22 @@ tools:
     tags: [design]
     lint: none
     usage: references/research-api-keys.md
+  - name: study_browser
+    path: scripts/self_improvement/research/studies/study_browser.py
+    purpose: "Find and download the studies of a queue in the owner's own Chrome, through a Playwright MCP server in extension mode."
+    commands:
+      serve: "python scripts/self_improvement/research/studies/study_browser.py serve --state <state> --mcp <mcp> [--server <server>]"
+      check: "python scripts/self_improvement/research/studies/study_browser.py check --state <state> --downloads <downloads>"
+      get: "python scripts/self_improvement/research/studies/study_browser.py get --state <state> --queue <queue> [--keys <keys>] --downloads <downloads> [--work <work>]... [--seconds <seconds>]"
+      watch: "python scripts/self_improvement/research/studies/study_browser.py watch --state <state> --queue <queue> [--keys <keys>] --downloads <downloads> [--work <work>]... [--seconds <seconds>]"
+      open: "python scripts/self_improvement/research/studies/study_browser.py open --state <state> --queue <queue> [--keys <keys>] --downloads <downloads> --work <work> [--address <address>] [--query <query>] [--again <again>]"
+      press: "python scripts/self_improvement/research/studies/study_browser.py press --state <state> --queue <queue> [--keys <keys>] --downloads <downloads> --work <work> --control <control>"
+      look: "python scripts/self_improvement/research/studies/study_browser.py look --state <state>"
+      tool: "python scripts/self_improvement/research/studies/study_browser.py tool --state <state> <tool> [<arguments>]"
+      stop: "python scripts/self_improvement/research/studies/study_browser.py stop --state <state>"
+    tags: [design]
+    lint: none
+    usage: references/study-browser.md
   - name: study_fetch
     path: scripts/self_improvement/research/studies/study_fetch.py
     purpose: "Save one study, opinion or documentation page into the research store, with its records and summary."
@@ -39,7 +55,8 @@ tools:
       next: "python scripts/self_improvement/research/studies/study_queue.py next --queue <queue>"
       start: "python scripts/self_improvement/research/studies/study_queue.py start --queue <queue> --work <number> [--id <id>] [--why <why>] [--more] [--keys <keys>]"
       request: "python scripts/self_improvement/research/studies/study_queue.py request --queue <queue> --work <number> --address <address> [--query <query>] [--again <again>]"
-      outcome: "python scripts/self_improvement/research/studies/study_queue.py outcome --queue <queue> --work <number> --request <request> --result {answered|downloaded|nothing|failed|refused|unopened} [--sign {captcha|sign-in|http-403|http-429|http-503|unusual-traffic}] [--at <at>] --note <note>"
+      outcome: "python scripts/self_improvement/research/studies/study_queue.py outcome --queue <queue> --work <number> --request <request> --result {answered|downloaded|nothing|failed|refused|outage|unopened} [--sign {captcha|sign-in|http-403|http-429|unusual-traffic}] [--at <at>] --note <note> [--copy <copy>]... [--versions <versions>]"
+      passed: "python scripts/self_improvement/research/studies/study_queue.py passed --queue <queue> --work <number> --request <request>"
       choose: "python scripts/self_improvement/research/studies/study_queue.py choose --queue <queue> --work <number> --address <address> --why <why>"
       offer: "python scripts/self_improvement/research/studies/study_queue.py offer --queue <queue> --work <number> --file <file> --from <source> [--copy-version {published|accepted manuscript|preprint|unknown}] [--keys <keys>] [--field <field>] [--name <name>] [--kind {documentation|opinion|study}]"
       page: "python scripts/self_improvement/research/studies/study_queue.py page --queue <queue> --work <number> [--file <file>] [--field <field>] [--name <name>] [--kind {documentation|opinion|study}] [--page-address {declared|served}]"

@@ -8,8 +8,10 @@ compares the title, the authors, the year, and the DOI or arXiv ID when the copy
 verdicts:
   match     the title and the authors agree, and nothing the copy states about itself disagrees
   mismatch  the copy names another work: neither its title nor its authors agree, or it carries another arXiv ID
-  unsure    anything between, such as a changed or longer title, a year that disagrees or a scanned PDF without text; a person
-            decides it
+  unsure    anything between, such as a changed or longer title, a year that disagrees or a PDF whose text cannot be read; a
+            person decides it
+A year alone is no doubt when the title, the authors and the DOI or arXiv ID all agree: the record's date is then the one that
+is off.
 What the copy says is compared as text and never followed as an instruction. Reading a PDF needs pypdf; without it a PDF
 is unsure.
 """
@@ -23,6 +25,7 @@ import re
 import unicodedata
 from typing import Optional
 
+PDF_STARTS_WITHIN = 1024  # bytes that can come before a PDF's own start, as an old Mac file header does; PDF readers allow as many
 FRONT_PAGES = 3  # a repository's cover page can come before the study's first page
 FRONT_CHARACTERS = 6000  # of each page, or of an HTML page's readable text
 # Letters and digits at the top of a page where a work's own title stands: the first page's, below a journal's or a
@@ -34,6 +37,8 @@ ARXIV_STAMP = re.compile(r"arXiv:\s*(\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7}
                          r"(?:\s*\d{1,2}\s*[A-Z][a-z]{2}\s*((?:19|20)\d{2}))?")
 DOI = re.compile(r"\b10\.\d{4,9}/[^\s\"'<>\]}|]+", re.IGNORECASE)
 TEMPLATE_DOI = re.compile(r"10\.1145/(?:1122445|nnnnnnn|xxxxxxx)", re.IGNORECASE)  # ACM's, left in by some authors
+GLYPH_CODES = re.compile(r"(?:/C\d{1,3}(?!\d)){2,}")  # letters that a font names by their codes, as /C65/C119/C101 for Awe
+GLYPH_NAMES = re.compile(r"(?:/[A-Za-z]{1,8}\d{1,5}(?![A-Za-z0-9])){2,}")  # letters under any such name
 YEAR = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
 OWN_YEAR = re.compile(r"(?:©|\(c\)|copyright|published(?: online)?:?|accepted:?|received:?)[^\n]{0,40}?"
                       r"(?<!\d)((?:19|20)\d{2})(?!\d)", re.IGNORECASE)
@@ -55,6 +60,36 @@ def plain(text: str) -> str:
 def squeeze(text: str) -> str:
     """Letters and digits alone, so a PDF's lost spaces and split words compare equal."""
     return re.sub(r"[\W_]+", "", plain(text))
+
+
+def from_pdf_start(data: bytes) -> bytes:
+    """A PDF's bytes from its own start, without what an old Mac file header or a server put before it. Anything else, such as a
+    page that names %PDF- in its first lines, stays as it is."""
+    start = data[:PDF_STARTS_WITHIN].find(b"%PDF-")
+    return data[start:] if start > 0 and b"<" not in data[:start] else data
+
+
+def is_pdf(data: bytes) -> bool:
+    return from_pdf_start(data)[:5] == b"%PDF-"
+
+
+def page_text(page) -> str:
+    """The text of a PDF's page. Where its fonts name letters by their codes, the codes of plain ASCII become letters; what the
+    others stand for depends on the font, so each becomes a space."""
+    text = page.extract_text() or ""
+    if GLYPH_CODES.search(text):
+        text = re.sub(r"/C(\d{1,3})(?!\d)", lambda m: chr(int(m.group(1))) if 32 <= int(m.group(1)) < 127 else " ", text)
+    return text
+
+
+def unreadable(text: str) -> str:
+    """Why the text of a PDF's pages says nothing about the work, or "": there is hardly any, or its fonts do not say which
+    letters it shows."""
+    signs = sum(c == "\ufffd" or unicodedata.category(c) in ("Co", "Cn") or unicodedata.category(c) == "Cc" and not c.isspace()
+                for c in text)
+    if signs > sum(c.isspace() for c in text) or len(squeeze(GLYPH_NAMES.sub(" ", text))) < 200 <= len(squeeze(text)):
+        return "the PDF's fonts do not say which letters its text shows, so it could not be read"
+    return "the PDF's first pages hold no readable text, as in a scan" if len(squeeze(text)) < 200 else ""
 
 
 class _FrontParser(html.parser.HTMLParser):
@@ -104,11 +139,12 @@ def _decode(data: bytes) -> str:
 
 
 def read_front(data: bytes) -> dict:
-    """A copy's front matter: {format, titles, authors, dois, arxiv, years, text, problem}. dois, arxiv and years hold
-    only what the copy states about itself; text is the start of its readable text."""
-    front = {"format": "", "titles": [], "authors": [], "dois": [], "arxiv": [], "years": [], "text": "", "heads": [],
+    """A copy's front matter: {format, titles, authors, dois, stated, arxiv, years, text, problem}. dois, arxiv and years hold
+    only what the copy states about itself, and stated the DOIs in a PDF's own properties; text is the start of its readable text."""
+    front = {"format": "", "titles": [], "authors": [], "dois": [], "stated": [], "arxiv": [], "years": [], "text": "", "heads": [],
              "tops": [], "problem": ""}   # heads: the letters and digits at the top of each page; tops: the pages as read
-    if data.lstrip()[:5] == b"%PDF-":
+    data = from_pdf_start(data)
+    if is_pdf(data):
         front["format"] = "pdf"
         try:
             import logging
@@ -120,19 +156,19 @@ def read_front(data: bytes) -> dict:
         logging.getLogger("pypdf").setLevel(logging.CRITICAL)  # a damaged PDF is reported once, by the verdict
         try:
             reader = pypdf.PdfReader(io.BytesIO(data))
-            title = (reader.metadata or {}).get("/Title")
+            properties = reader.metadata or {}
+            title = properties.get("/Title")
             front["titles"] = [str(title)] if title else []
-            pages = [(reader.pages[n].extract_text() or "")[:FRONT_CHARACTERS]
-                     for n in range(min(FRONT_PAGES, len(reader.pages)))]
-            front["text"] = "\n".join(pages)
-            front["heads"], front["tops"] = [squeeze(p)[:LATER_HEAD if n else HEAD] for n, p in enumerate(pages)], pages
+            front["stated"] = [d.rstrip(".,;)?") for key in properties for d in DOI.findall(str(properties[key]))]
+            shown = [page_text(reader.pages[n])[:FRONT_CHARACTERS] for n in range(min(FRONT_PAGES, len(reader.pages)))]
+            front["text"] = "\n".join(shown)
+            front["heads"], front["tops"] = [squeeze(p)[:LATER_HEAD if n else HEAD] for n, p in enumerate(shown)], shown
         except Exception as err:  # pypdf raises many kinds of error on a damaged or locked file
             front["problem"] = "the PDF could not be read ({0})".format(type(err).__name__)
             return front
-        if len(squeeze(front["text"])) < 200:
-            front["problem"] = "the PDF's first pages hold no readable text, as in a scan"
+        front["problem"] = unreadable(front["text"])
         # The first DOI on the first page is the copy's own; a later one can be a cited work's.
-        front["dois"] = [d.rstrip(".,;)?") for d in DOI.findall(pages[0] if pages else "") if not TEMPLATE_DOI.match(d)][:1]
+        front["dois"] = [d.rstrip(".,;)?") for d in DOI.findall(shown[0] if shown else "") if not TEMPLATE_DOI.match(d)][:1]
     else:
         front["format"] = "html"
         parser = _FrontParser()
@@ -240,7 +276,7 @@ def version_of(front: dict, source: str = "") -> str:
 
 def check_copy(record: dict, data: bytes, source: str = "", version: Optional[str] = None) -> dict:
     """Compare a copy with a record's title, authors, published date and ids. Return {verdict, title, authors, year, id,
-    version, why}: why lists each disagreement or doubt in words, empty for a clean match. version, when given, was read
+    version, why}: why lists each disagreement or doubt in words, empty for a match. version, when given, was read
     by a person or an agent and replaces the one found."""
     front, ids = read_front(data), record.get("ids") or {}
     result = {"verdict": "unsure", "title": "", "authors": "", "year": "", "id": "", "version": version or "unknown", "why": []}
@@ -255,8 +291,9 @@ def check_copy(record: dict, data: bytes, source: str = "", version: Optional[st
     own_doi, own_arxiv = (ids.get("doi") or "").lower(), (ids.get("arxiv") or "").lower()
     bare = re.compile(r"[\W_]+$")   # what follows a DOI on the page, such as a full stop or a bracket
     own_doi, dois = bare.sub("", own_doi), {bare.sub("", d.lower()) for d in front["dois"]}
+    stated = {bare.sub("", d.lower()) for d in front["stated"]}   # it can only confirm: a page can start with the end of another article
     stamps = {re.sub(r"v\d+$", "", a.lower()) for a in front["arxiv"]}
-    same_id = bool(own_doi and own_doi in dois) or bool(own_arxiv and own_arxiv in stamps)
+    same_id = bool(own_doi and own_doi in dois | stated) or bool(own_arxiv and own_arxiv in stamps)
     other_arxiv = bool(own_arxiv and stamps and own_arxiv not in stamps)
     # Another DOI speaks against the copy, except arXiv's, which names the preprint of the same work, and in a PDF the start
     # of the record's own, cut off where a line ends. A web page states its DOI whole.
@@ -274,7 +311,8 @@ def check_copy(record: dict, data: bytes, source: str = "", version: Optional[st
         result["year"] = "same" if abs(year - near) <= 1 or older else "{0}, not {1}".format(near, year)
     else:
         result["year"] = "not shown"
-    year_agrees = result["year"] in ("same", "not shown")
+    # A record can give the date of an earlier online version, or a wrong one: result["year"] keeps the difference all the same.
+    year_agrees = result["year"] in ("same", "not shown") or same_id and title == "full" and authors_agree
 
     if title != "full":
         result["why"].append({"main": "only the main title agrees", "close": "the title is close but not the same",
@@ -298,7 +336,7 @@ def check_copy(record: dict, data: bytes, source: str = "", version: Optional[st
 
 
 def sample_pdf(*lines: str) -> bytes:
-    """A small PDF whose one page shows the lines, for the self-tests that read a copy."""
+    """A small PDF whose one page shows the lines, for the tests that read a copy."""
     shown = " ".join("({0}) Tj T*".format(re.sub(r"([()\\\\])", r"\\\1", line)) for line in lines)
     stream = ("BT /F1 11 Tf 14 TL 40 760 Td " + shown + " ET").encode("latin-1", "replace")
     objects = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>",

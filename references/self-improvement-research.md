@@ -10,7 +10,7 @@ Keep the research in the task's evidence folder, never in the router that every 
 
 ## Research store
 
-Fetched studies, opinions, loose documentation and transcripts live in the research store every project shares, the folder `RESEARCH` names outside every repository: studies in `$RESEARCH/studies/`, published reports and articles that fall short of a study in `$RESEARCH/opinions/`, loose documentation in `$RESEARCH/documentation/` and transcripts in `$RESEARCH/YouTube/`. Each work or video has one folder, with one `SUMMARY_<id>.md` covering its files, and the store is searched before anything new is fetched. [Research store](research-store.md) covers the store, how a study is told apart from an opinion or documentation, saving each with the study script, finding related studies on OpenAlex, arXiv and CORE, and each summary's fields.
+Fetched studies, opinions, loose documentation and transcripts live in the research store every project shares, the folder `RESEARCH` names outside every repository: studies in `$RESEARCH/studies/`, published reports and articles that fall short of a study in `$RESEARCH/opinions/`, loose documentation in `$RESEARCH/documentation/` and transcripts in `$RESEARCH/YouTube/`. Each work or video has one folder, with one `SUMMARY_<id>.md` covering its files, and the store is searched before anything new is fetched. [Research store](research-store.md) covers the store, how a study is told apart from an opinion or documentation, saving each with the study script, finding related studies on OpenAlex, arXiv and CORE, and each summary's fields. Studies are found and downloaded in the owner's own Chrome, whose profile and Playwright Extension are [set up once](study-browser.md#set-up-the-browser-once).
 
 ## Fetch a transcript
 

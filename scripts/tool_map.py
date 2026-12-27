@@ -32,7 +32,7 @@ TAGS = ("design", "implementation", "runtime")
 FIELDS = {"tags", "lint", "usage", "skill", "project"}
 PROBE = "--tool-map-probe"
 PLAIN = re.compile(r"^[A-Za-z0-9_./-]+$")
-SKIPPED_FOLDERS = {"__pycache__", ".git"}
+SKIPPED_FOLDERS = {"__pycache__", ".git", "tests"}   # test files are no tools
 LINE_LIMIT = 99
 
 
@@ -469,6 +469,9 @@ def run_self_test(work: Path) -> int:
     expect("map_check_clean", not check(skill, scripts, map_path), "a current map has no problems")
     (scripts / "mover.py").write_bytes(FIXTURE_TOOL.replace('move.add_argument("--apply", action="store_true")', 'move.add_argument("--apply", action="store_true")\n    move.add_argument("--task", required=True)').encode("utf-8"))
     expect("map_check_stale", any("differs from the scripts" in item for item in check(skill, scripts, map_path)), "a changed parser makes the map stale")
+    (scripts / "tests").mkdir()
+    (scripts / "tests" / "test_mover.py").write_bytes(b'"""Tests."""\nif __name__ == "__main__":\n    pass\n')
+    expect("map_without_tests", not any("test_mover" in item for item in check(skill, scripts, map_path)), "a test file in a tests folder is no tool")
     (scripts / "orphan.py").write_bytes(b'"""Orphan."""\nif __name__ == "__main__":\n    pass\n')
     expect("map_missing_declaration", any("orphan.py: has an entry point but no TOOL_MAP" in item for item in check(skill, scripts, map_path)), "a script with an entry point and no TOOL_MAP is reported")
     (scripts / "orphan.py").write_bytes(b'"""Orphan."""\nTOOL_MAP = {"tags": ["runtime", "design"], "lint": "lint_x", "usage": ""}\nif __name__ == "__main__":\n    pass\n')

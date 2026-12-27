@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -57,6 +58,19 @@ TOOL_MAP = {
 }
 
 SKILL_ROOT = Path(__file__).resolve().parents[2]
+
+
+def setup_task(name: str) -> Any:
+    """One of the scripts in scripts/setup_tasks, as a module, so that the full setup and the task alone do the same."""
+    spec = importlib.util.spec_from_file_location(name, SKILL_ROOT / "scripts" / "setup_tasks" / f"{name}.py")
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"{name}.py is missing from the skill's scripts/setup_tasks folder")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+BROWSER = setup_task("set_research_browser")
 VARIABLES = ("DEVROOT", "DEVSKILLS", "DEVTOOLS", "RESEARCH")
 RESEARCH_FOLDER_NAME = "RESEARCH"   # the shared research store's workspace folder in every project
 RESEARCH_OTHER_NAME = "RESEARCH store"   # its name where the project's own folder is called RESEARCH
@@ -571,6 +585,15 @@ def check_answer(s: Session, q: Question, raw: Any) -> Any:
         if text.lower() in NO:
             raise SetupStop(f"{q.id} declined: setup cannot go on without {', '.join(VARIABLES)}")
         return str(absolute(text, q.id))
+    if q.kind == "profile":
+        text = "" if raw is None else str(raw).strip()
+        if text.lower() in NO or not text:
+            return "n"
+        profile = Path(q.suggest(s)) if text.lower() in YES else absolute(text, q.id)
+        wrong = BROWSER.problem(profile)
+        if wrong:
+            raise SetupStop(f"{q.id}: {wrong}")
+        return str(profile)
     if q.kind == "tool":
         if isinstance(raw, dict) and "folder" in raw and s.default_folder(q.id) is None:
             raise SetupStop(f"{q.id} does not support a custom install folder. Use n or an existing installation")
@@ -696,6 +719,13 @@ QUESTIONS: list[Question] = [
              f"PATH. Set CLAUDE_CODE_GIT_BASH_PATH to {git_bash(s)} in ~/.claude/settings.json?", "yn", lambda s: "y",
              lambda s: s.m.windows and s.will_have("claude") and git_bash(s) is not None and not git_bash_found(s),
              when="on Windows, when Claude Code will run and Git is outside Program Files"),
+    Question("research_browser", lambda s: "Set up a Chrome profile for finding and downloading studies? Setup opens your "
+             "Chrome on it, at the page of the Playwright Extension, and you add the extension there. Chrome keeps the "
+             "extension inside the profile, so this folder holds both", "profile",
+             lambda s: str(BROWSER.suggested(s.var("DEVROOT") or s.m.home / "dev")),
+             lambda s: BROWSER.find_chrome(s.m.windows, s.m.env) is not None
+             and not BROWSER.installed(BROWSER.suggested(s.var("DEVROOT") or s.m.home / "dev")),
+             when="Google Chrome is found, and the suggested profile does not have the extension yet", required=False),
     Question("skill_copy", lambda s: f"{s.skill_target()} differs from this copy of the skill. Keep it, or replace it "
              "(the old folder moves to DEVTOOLS/cm-setup/replaced)?", "choice", lambda s: "keep",
              lambda s: tree_state(s.skill_root, s.skill_target()) == "different", options=("keep", "replace"),
@@ -737,6 +767,9 @@ QUESTIONS: list[Question] = [
              lambda s: "", lambda s: s.value("project") == "y", when="project is y", required=False),
     Question("publication", lambda s: "Where its work is published, if anywhere (Enter leaves a placeholder)", "line",
              lambda s: "", lambda s: s.value("project") == "y", when="project is y", required=False),
+    Question("coderabbit", lambda s: "Does CodeRabbit review this project's pull requests? Then the project gets the rule "
+             "that a pull request has 100 changed files or fewer", "yn", lambda s: "n",
+             lambda s: s.value("project") == "y", when="project is y", required=False),
     Question("objective_claude", lambda s: "Claude Code's first objective, one line (Enter leaves a placeholder)",
              "line", lambda s: "", lambda s: s.value("project") == "y" and s.value("project_mode") == "full",
              when="full workspace", required=False),
@@ -927,6 +960,8 @@ def detect(s: Session) -> dict[str, Any]:
             entry["optional"] = "omit to write GEMINI.md"
         elif q.id == "agent_context":
             entry["optional"] = "omit to share"
+        elif q.id in ("research_browser", "coderabbit"):
+            entry["optional"] = "omit for n"
         elif not q.required:
             entry["optional"] = "an empty string leaves a placeholder or nothing"
         questions.append(entry)
@@ -994,9 +1029,9 @@ def console_ask(s: Session, read: Callable[[str], str] = input) -> None:
                     hint = "[Y/n, p = an existing installation]"
                 if str(suggested).lower() == "n":
                     hint = hint.replace("[Y/n", "[y/N")
-            elif q.kind in ("yn", "folder"):
+            elif q.kind in ("yn", "folder", "profile"):
                 hint = "[Y/n]" if str(suggested).lower() != "n" else "[y/N]"
-                if q.kind == "folder":
+                if q.kind != "yn":
                     hint = f"[Y = {suggested}, n, or another folder]"
             elif q.kind == "venv":
                 hint = "[N, or the venv's folder]"
@@ -1117,6 +1152,10 @@ def build_plan(s: Session) -> list[Step]:
     if QUESTIONS_BY_ID["claude_git_bash"].applies(s) and s.value("claude_git_bash") == "y":
         steps.append(Step(f"Set CLAUDE_CODE_GIT_BASH_PATH={git_bash(s)} in ~/.claude/settings.json",
                           lambda: claude_git_bash(s)))
+    profile = s.answers.get("research_browser", "n")   # only an answer opens a browser, never the suggestion
+    if profile != "n" and not BROWSER.installed(Path(profile)):
+        steps.append(Step(f"Make the Chrome profile {profile} and open Chrome on it, where you add the Playwright Extension",
+                          lambda: research_browser(s, Path(profile))))
     state = tree_state(s.skill_root, s.skill_target())
     if state == "missing" or (state == "different" and s.value("skill_copy") == "replace") or state == "unknown":
         steps.append(Step(f"Copy this skill into {s.skill_target() or '$DEVSKILLS'}", lambda: copy_skill(s)))
@@ -1553,6 +1592,13 @@ def claude_git_bash(s: Session) -> str:
     return f"set in {settings}"
 
 
+def research_browser(s: Session, profile: Path) -> str:
+    chrome = BROWSER.find_chrome(s.m.windows, s.m.env)
+    if chrome is None:
+        raise StepFailed("Google Chrome was not found")
+    return BROWSER.make(profile, chrome)
+
+
 def copy_skill(s: Session) -> str:
     target = s.skill_target()
     if target is None:
@@ -1576,7 +1622,7 @@ def skill_script(s: Session, relative: str) -> Path:
     return s.skill_root / relative
 
 
-def check_initializer(script: Path, cli_only: bool = False) -> None:
+def check_initializer(script: Path, cli_only: bool = False, reviews: bool = False) -> None:
     """A retained initializer must read both setup choices before it can plan a project."""
     validator = script.with_name("validate-project-setup.py")
     try:
@@ -1594,6 +1640,8 @@ def check_initializer(script: Path, cli_only: bool = False) -> None:
         missing = "context.router_imports"
     elif "V.git_blocks(" not in source or "\ndef git_blocks(" not in validation:
         missing = "git_blocks"   # without it, a kept copy would set up a project whose agents can commit and push
+    elif reviews and ("V.coderabbit_reviews(" not in source or "\ndef coderabbit_reviews(" not in validation):
+        missing = "coderabbit_reviews"   # without it, a kept copy would leave the rule out and say nothing
     else:
         return
     raise StepFailed(f"{script} lacks support for {missing}. Update the skill's DEVSKILLS copy instead of "
@@ -1673,6 +1721,8 @@ def project_manifest(s: Session) -> dict[str, Any]:
     brief = manifest["context"]["brief"]
     for key in ("purpose", "boundaries", "publication"):
         brief[key] = s.value(key) or None
+    if s.value("coderabbit") == "y":   # left out otherwise, so the manifests of earlier setups still match
+        manifest["coderabbit_reviews"] = True
     objectives = manifest["context"]["objectives"]
     objectives["CLAUDE.md"] = s.value("objective_claude") or None
     objectives["AGENTS.md"] = s.value("objective_codex") or None
@@ -1748,7 +1798,7 @@ def initialize_command(s: Session, manifest: Path, apply: bool, report: Path | N
     if report:
         args += ["--report", str(report)]
     script = skill_script(s, "scripts/initialize-project.py")
-    check_initializer(script, s.value("project_mode") == "codex-cli")
+    check_initializer(script, s.value("project_mode") == "codex-cli", s.value("coderabbit") == "y")
     return python_command(s, script, *args)
 
 

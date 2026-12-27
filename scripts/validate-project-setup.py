@@ -835,6 +835,14 @@ def git_blocks(manifest: dict[str, Any]) -> bool:
     return value
 
 
+def coderabbit_reviews(manifest: dict[str, Any]) -> bool:
+    """Whether CodeRabbit reviews the project's pull requests: only when coderabbit_reviews is true."""
+    value = manifest.get("coderabbit_reviews", False)
+    if not isinstance(value, bool):
+        raise ValueError("coderabbit_reviews must be true or false")
+    return value
+
+
 def git_denials() -> list[str]:
     """The Git and gh commands that Claude Code's settings refuse while the blocks are on, from the settings template."""
     return json.loads(CLAUDE_SETTINGS_TEMPLATE.read_text(encoding="utf-8"))["permissions"]["deny"]
@@ -1289,6 +1297,7 @@ def validate_setup(manifest_path: Path, project_root: Path, clients=None) -> Rep
         preservation = require_mapping(manifest.get("preservation"), "preservation")
         router_imports(context)
         blocked = git_blocks(manifest)
+        coderabbit_reviews(manifest)
         cli = cli_only(manifest)
         if cli:
             if clients and set(clients) != {"codex-cli"}:

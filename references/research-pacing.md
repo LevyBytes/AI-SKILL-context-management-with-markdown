@@ -1,6 +1,6 @@
 # Research pacing
 
-Open when saving several studies at once, or after a research platform limited or refused a request, to see how the study script spaces its requests to each service, what pauses or stops a service, and why no service slows down another
+Open when saving several studies at once, or after a research platform limited or refused a request or was down, to see how the study script spaces its requests to each service, what pauses or stops a service, and why no service slows down another
 
 ## Every service has its own pace
 
@@ -26,12 +26,24 @@ These stop the service that answered, at all of its hosts, and no other one:
 
 - a limit that names no time to wait;
 - a second limit on the first request after the wait, also when a redirect led there;
-- HTTP 403, or 503 without a time;
-- in the queue's browser, also a CAPTCHA, a sign-in page or an "unusual traffic" page.
+- HTTP 403, and an HTTP 503 of arXiv's API that names no time;
+- in the queue's browser, also a human check, a sign-in page or an "unusual traffic" page.
 
-A stopped service gets no request, and nothing waits for its turn, until the owner allows it, as [Stop at a refusal](study-queue.md#stop-at-a-refusal) shows. The refusal is kept in `.study_services.json`, whether a run of the study script met it, with `--plan` too, or the queue. A refusal in the very first run, before a save has made the store, makes the folder so that it can be kept there. A plan takes its turns in a store that is there and keeps its refusals in it, and writes nothing else. It makes no store: a refusal it meets before there is one is only printed.
+A stopped service gets no request, and nothing waits for its turn, until the owner allows it, as [Stop at a refusal](study-queue.md#stop-at-a-refusal) shows. A work that met the refusal goes on with its other services. The refusal is kept in `.study_services.json`, whether a run of the study script met it, with `--plan` too, or the queue. A refusal in the very first run, before a save has made the store, makes the folder so that it can be kept there. A plan takes its turns in a store that is there and keeps its refusals in it, and writes nothing else. It makes no store: a refusal it meets before there is one is only printed.
 
-A request that gets no answer refuses nothing: after a timeout, a connection that breaks off, or a server's own error such as HTTP 500 or 502, the service is not stopped. Whether a study has a copy there is not known either, so the record names the site in `unanswered`, and a later run is worth trying.
+## A site that fails is tried once more
+
+HTTP 500 and above, 503 without a time to wait included, a timeout and a connection that breaks off refuse nothing, so the service is not stopped:
+
+- In a run of the browser script the site is looked up on downforeveryoneorjustme.com first. When it is down for everyone, there is no second try, and that run asks it nothing more.
+- When no problem is reported there, or no browser is at hand to look, the same request is sent once more, at least 15 seconds later and before the work looks elsewhere.
+- A site that is down and a second failure are printed as `TELL THE OWNER: ...`: tell the owner. A platform's API that failed twice gets no other request in that run.
+
+Whether a study has a copy there is not known, so the record names the site in `unanswered`. A later run asks it again, without the owner's words, after all the others. When you open a page yourself with [the queue's commands](study-queue.md#work-through-the-queue), take the same steps:
+
+1. Open `https://downforeveryoneorjustme.com/<host>` in the browser, with the exact host name that failed, `www.` included: without it a working site can be called down.
+2. "It's not just you!" means that the site is down for everyone. Record `--result outage`, tell the owner, and go on with other services.
+3. With no problem reported there, or no answer, record `--result failed` and request the address again, at least 15 seconds after the first try. When it fails again, tell the owner.
 
 ## Writing at the same time
 

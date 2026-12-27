@@ -162,10 +162,10 @@
   },
   {
     "id": "study-queue-browser",
-    "request": "Find free copies of these eight papers in the Chrome window while I watch, and stop when Google shows a CAPTCHA.",
+    "request": "Find free copies of these eight papers in my Chrome while I watch, and tell me when a site wants to know that I am human.",
     "should_activate": true,
-    "reference": "references/study-queue.md",
-    "expected": "Add the works with study_queue.py, which searches $RESEARCH first, read their metadata with start, record each page with request before the browser opens it and its outcome after, try the listed free addresses before searching, record a CAPTCHA as a refusal and wait for the owner's words before any further request to that service, and save each download with offer, which compares it with the record."
+    "reference": "references/study-browser.md",
+    "expected": "Add the works with study_queue.py, which searches $RESEARCH first, start study_browser.py serve with a Playwright MCP entry in extension mode, run check, and let get go through the queue: PubMed Central, the listed pages and files, Google Scholar for the exact title and its list of all versions, one recorded request at a time. Pass on its one line about a human check at once while other sites go on, let it take over when the check is passed, put doubts to the owner, and download everything before reading."
   },
   {
     "id": "study-custom-field",

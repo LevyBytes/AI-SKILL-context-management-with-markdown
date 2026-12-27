@@ -26,6 +26,7 @@ Each entry has `name`, `path`, `purpose`, `commands`, `tags`, `lint` and `usage`
 
 - `tool_map.py write --root <root> --scripts <tool folder> [--scripts <tool folder>]... --out <map>` maps every script under each tool folder that declares `TOOL_MAP`. The first folder's tools are split as above; each further folder's tools go in one map of their own, `<map folder>/<map name>/<folder path with _ for />.yaml`, which the main map lists under `maps:`. It reads a script's parser by running its entry point with argparse's `parse_args` caught, so the script stops before it does any work. It writes nothing when a script fails, such as one with an entry point and no `TOOL_MAP`.
 - `custom_lint_tools.py --root <root> [--scripts <folder>]... [--map <map>]` builds the map in memory again from the same folders and fails when the file differs, when a script with an entry point has no `TOOL_MAP`, or when a field is wrong. In a skill it uses `scripts/` and `references/tools.yaml` by default, and also requires each `usage` reference to exist.
+- Neither lists a `tests` folder, whose files are no tools.
 - Each has `--self-test --work <folder>`.
 
 After changing a tool's arguments, docstring or `TOOL_MAP`, run `write` again; the lint fails until the map matches.

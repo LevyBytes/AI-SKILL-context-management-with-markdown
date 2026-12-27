@@ -4,7 +4,7 @@ Open when a project needs one part of its setup made or repaired, such as its te
 
 ## Choosing a script
 
-Each script does one task and needs only the project's folder:
+Each script does one task. `set_research_browser.py` serves every project and needs only the folder that the user chose; the others need only the project's folder:
 
 | Task | Script | Writes |
 | --- | --- | --- |
@@ -14,6 +14,7 @@ Each script does one task and needs only the project's folder:
 | Add a folder to the workspace and to what each agent may write to | `add_folder.py` | the workspace file, `.claude/settings.json`, `.codex/config.toml` |
 | Give each agent a temp folder in the project | `set_temp_folders.py` | the temp folders, `.claude/settings.json`, `.codex/config.toml` |
 | Keep agents from committing, pushing and changing pull requests | `set_git_blocks.py` | `.claude/settings.json` |
+| Make a Chrome profile for finding studies, where the user adds the Playwright Extension | `set_research_browser.py` | the profile's folder, which the user chooses |
 | Write the Windows launcher | `make_launcher.py` | `open_<project>_vscode.cmd` |
 | Add missing routers, brief, checkpoints and records | `add_context.py` | the missing documents, the tool map, and the copies in `context/scripts/` and `context/manuals/` |
 
@@ -47,6 +48,8 @@ The scripts find the project's workspace file when it is the only one in the pro
 
 `add_context.py` writes the routers and checkpoints of Claude Code, Codex and Gemini, or only of the agents that `--harness` names. `--harness gemini` adds `GEMINI.md` to a project that has an `AGENTS.md`, which it imports and leaves as it is. `--separate` writes a full router for each agent instead, as [Shared or separate contexts](routers-and-rules.md#shared-or-separate-contexts) explains.
 
+`set_research_browser.py --profile <folder>` makes the profile that [the study browser](study-browser.md) uses. Ask the user where it goes and suggest `$DEVROOT/tools/chrome-research-extension`. Chrome keeps the extension inside the profile, so the one folder holds both. With `--apply` the script opens the user's Chrome on the profile, at the extension's page in the Chrome Web Store, and the user presses "Add to Chrome"; no script can do that for them. The same command then says whether the extension is there.
+
 The exit status is 0 when the work is planned or done, 1 when it failed and 2 when the script refused.
 
 ## What stays as it is
@@ -61,4 +64,4 @@ The scripts neither read nor change a setup manifest. When the project keeps one
 
 ## Self-test
 
-Each script has `--self-test --work <folder>`. It checks that a dry run writes nothing, that `--apply` writes only that task's files, that a second run changes nothing, and that conflicts are refused with nothing written.
+`set_research_browser.py` is tested by `scripts/tests/test_set_research_browser.py`. Each other script has `--self-test --work <folder>`. It checks that a dry run writes nothing, that `--apply` writes only that task's files, that a second run changes nothing, and that conflicts are refused with nothing written.

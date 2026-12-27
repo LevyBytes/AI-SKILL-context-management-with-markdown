@@ -861,8 +861,13 @@ DEFAULTS = {"definitions": ASSETS / "definitions-defaults.md", "universal": ASSE
 DEFAULT_LINE = re.compile(r"^- (?P<text>.+) <!-- (?P<meta>\{.*\}) -->$")
 
 
-def default_calls(kind: str) -> list[dict[str, Any]]:
-    """The add calls that write a skill defaults file's entries, each citing its line and first six words."""
+# A default that only some projects get names its condition as "when": the manifest's answer to it.
+CONDITIONS = {"coderabbit_reviews": lambda manifest: V.coderabbit_reviews(manifest)}
+
+
+def default_calls(kind: str, manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    """The add calls that write a skill defaults file's entries, each citing its line and first six words. An entry with a
+    condition is left out where the manifest does not meet it."""
     tool, path = TREE_TOOLS[kind], DEFAULTS[kind]
     day = datetime.now().astimezone().date().isoformat()
     calls = []
@@ -872,6 +877,9 @@ def default_calls(kind: str) -> list[dict[str, Any]]:
             continue
         text = match["text"]
         meta = json.loads(match["meta"])
+        condition = meta.pop("when", None)
+        if condition and not CONDITIONS[condition](manifest):
+            continue
         call = {"action": "add", **meta, "date": day,
                 "source": {"path": path.as_posix(), "line": number, "words": tool.opening(line)}}
         if kind == "definitions":
@@ -882,11 +890,11 @@ def default_calls(kind: str) -> list[dict[str, Any]]:
     return calls
 
 
-def seeded_documents(kind: str, root: Path, docs: Path) -> dict[Path, str]:
+def seeded_documents(kind: str, root: Path, docs: Path, manifest: dict[str, Any]) -> dict[Path, str]:
     """A tree tool's documents as its create action and the adds of its skill defaults write them, made in a temporary
     folder so that a dry run writes nothing to the project."""
     tool, lint = TREE_TOOLS[kind], V.TREE_LINTS[kind]
-    calls = default_calls(kind)
+    calls = default_calls(kind, manifest)
     with tempfile.TemporaryDirectory(prefix="context-defaults-") as folder:
         home = Path(os.path.realpath(folder)) / root.name
         scratch = home / "docs"
@@ -1033,7 +1041,7 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
     owned = "no sections" if parity and not harness_sections else names_text(harness_sections or V.OWN_SECTIONS)
     seeded: dict[Path, str] = {}
     for kind in DEFAULTS:
-        seeded.update(seeded_documents(kind, root, docs))
+        seeded.update(seeded_documents(kind, root, docs, manifest))
 
     if hand_maintained:
         full_template = (ASSETS / "context-router.md.template").read_text(encoding="utf-8")
@@ -1249,6 +1257,7 @@ def check_manifest(manifest: Any, root: Path) -> dict[str, Any]:
         raise SetupError("context.document_frontmatter must be a boolean")
     command_form(manifest["context"])
     V.git_blocks(manifest)
+    V.coderabbit_reviews(manifest)
     project = manifest["project"]
     if V.canonical(project.get("context_root", "")) != V.canonical(root):
         raise SetupError(f"--project-root {root} differs from project.context_root {project.get('context_root')}")
@@ -1710,7 +1719,7 @@ DECISIONS_TRIGGER = (
     "it holds the owner's rules as short statements, each with its ID, type, tags, last edited date, origin message and lint."
 )
 DECISIONS_RULE = "Manage definitions, universal rules, features, blockers, gotchas, debrief entries, vulnerabilities and owner decisions with `context/scripts/<name>.py`, as `context/manuals/<name>.md` shows."
-# The rules from universal-defaults.md, in its order, as a new project's UNIVERSAL.md holds them.
+# The rules from universal-defaults.md that every project gets, in its order, as a new project's UNIVERSAL.md holds them.
 EVERY_PROJECT_RULES = (
     "The safety rules outrank every other rule.",
     "Ask the owner before every new install of any kind, and install nothing without the owner's yes.",
@@ -2019,8 +2028,7 @@ def run_self_test(work: Path) -> int:
             ),
             "both manifests enable frontmatter checking, and generated documents carry their type, description and UTC timestamp",
         )
-        defaults_lines = {kind: sum(bool(DEFAULT_LINE.match(line)) for line in path.read_text(encoding="utf-8").split("\n"))
-                          for kind, path in DEFAULTS.items()}
+        defaults_lines = {kind: len(default_calls(kind, {})) for kind in DEFAULTS}
         definitions = entry_texts("definitions")
         cited = {kind: sorted(meta["source"].get("line", 0) for meta, _ in items if meta["source"].get("path")
                               == Path(os.path.realpath(DEFAULTS[kind])).as_posix())
