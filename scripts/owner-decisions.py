@@ -51,6 +51,7 @@ IDE_PREFIXES = ("# Files mentioned by the user:", "# Context from my IDE setup:"
 IDE_REQUEST = re.compile(r"^## My request(?: for Codex)?:[ \t]*\r?\n", re.MULTILINE)
 CLAUDE_LINE = re.compile(rb'"type"\s*:\s*"(?:user|queue-operation)"|"queued_command"')
 CODEX_LINE = re.compile(rb'"session_meta"|"user_message"|"role"\s*:\s*"user"')
+AGENT_LINE = re.compile(rb'"role"\s*:\s*"assistant"')
 TOOL_RESULT_KEY = b'"toolUseResult":'
 REASONS = ("question", "information", "one-time task", "one-time exception", "repeats a rule", "replaced by a later rule")
 TAGS = ("design", "implementation", "runtime")
@@ -456,6 +457,21 @@ def codex_messages(path: Path) -> list[Message]:
 
 def messages_in(path: Path) -> list[Message]:
     return codex_messages(path) if path.name.startswith("rollout-") else claude_messages(path)
+
+
+def agent_messages_in(path: Path) -> list[Message]:
+    """What the agent wrote to the owner in a session: no thinking, no tool call and nothing that a subagent wrote."""
+    harness, found = "codex" if path.name.startswith("rollout-") else "claude", []
+    for number, record in json_lines(path, AGENT_LINE):
+        said = record.get("payload" if harness == "codex" else "message")
+        if record.get("type") != ("response_item" if harness == "codex" else "assistant") or record.get("isSidechain") or not isinstance(said, dict):
+            continue
+        parts = said.get("content")
+        parts = [{"type": "text", "text": parts}] if isinstance(parts, str) else parts if isinstance(parts, list) else []
+        text = "\n\n".join(str(part.get("text") or "") for part in parts if isinstance(part, dict) and part.get("type") in ("text", "output_text"))
+        if said.get("role") == "assistant" and text.strip():
+            found.append(Message(harness, path, number, str(record.get("timestamp") or ""), path.stem, str(record.get("cwd") or ""), text))
+    return found
 
 
 def claude_logs(projects: Path) -> list[Path]:
@@ -1287,6 +1303,26 @@ def run_self_test(work: Path) -> int:
             assert len(found) == 3 and not any("Subagent" in item.text for item in found)
             return "subagent sessions are skipped"
 
+        def agent_texts() -> str:
+            folder = temporary / "agent"
+            claude_log, codex_log = folder / "44444444-cccc.jsonl", folder / "rollout-2026-11-24T12-00-00-agent.jsonl"
+            said = lambda content, **more: {"type": "assistant", "timestamp": "2026-11-24T06:00:00Z", "message": {"role": "assistant", "content": content}, **more}
+            jsonl(claude_log, [
+                claude_user("Look at \"role\": \"assistant\""),
+                said([{"type": "thinking", "thinking": "Hidden"}, {"type": "text", "text": "Shown"}, {"type": "tool_use", "name": "Bash", "input": {}}]),
+                said([{"type": "text", "text": "Of a subagent"}], isSidechain=True),
+                said("Plain"), said([{"type": "thinking", "thinking": "Hidden"}]),
+            ])
+            item = lambda role, kind, text: {"type": "response_item", "timestamp": "2026-11-24T06:00:00Z", "payload": {
+                "type": "message", "role": role, "content": [{"type": kind, "text": text}]}}
+            quoting = item("developer", "output_text", "No")
+            quoting["payload"]["about"] = {"role": "assistant"}
+            jsonl(codex_log, [quoting, item("assistant", "output_text", "Shown"), {"type": "event_msg", "payload": {
+                "type": "agent_message", "message": "Shown", "role": "assistant"}}])
+            found = [[(one.harness, one.line, one.text) for one in agent_messages_in(log)] for log in (claude_log, codex_log)]
+            assert found == [[("claude", 2, "Shown"), ("claude", 4, "Plain")], [("codex", 2, "Shown")]], found
+            return "what the agent wrote to the owner is read once, without its thinking, its tool calls and its subagents"
+
         def harness_markup() -> str:
             folder = temporary / "markup"
             claude_log = folder / "claude" / "33333333-bbbb.jsonl"
@@ -1708,7 +1744,7 @@ def run_self_test(work: Path) -> int:
             ("folder_name", folder_name), ("claude_index", claude_index), ("claude_queued_earliest", claude_queued),
             ("claude_ide_context", claude_ide), ("claude_subagents_skipped", claude_subagents),
             ("codex_response_items", codex_new_format), ("codex_ide_request", codex_ide), ("codex_user_message_events", codex_old_format),
-            ("codex_subagents_skipped", codex_subagent), ("harness_markup", harness_markup), ("session_folder", session_folder), ("local_dates", local_dates), ("source_round_trip", source_round_trip),
+            ("codex_subagents_skipped", codex_subagent), ("harness_markup", harness_markup), ("agent_texts", agent_texts), ("session_folder", session_folder), ("local_dates", local_dates), ("source_round_trip", source_round_trip),
             ("url_round_trip", url_round_trip), ("valid_record", valid_record), ("wrong_line", wrong_line), ("wrong_words", wrong_words),
             ("edited_before_origin", edited_early), ("missing_log", missing_log), ("copy_fallback", copy_fallback), ("rewritten_fallback", rewritten_fallback),
             ("copies_named_literally", copies_named_literally), ("unreadable_copy_skipped", unreadable_copy_skipped),

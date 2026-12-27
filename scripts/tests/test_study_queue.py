@@ -14,6 +14,8 @@ import json
 import os
 import sys
 import time
+import urllib.error
+from email.message import Message
 from pathlib import Path
 from unittest import mock
 
@@ -54,7 +56,8 @@ class Desk:
         fetch._down.clear()
         with mock.patch.object(fetch, "_request", support.platforms(self.records, self.sent, self.registry, self.leads)), mock.patch.object(time, "sleep", sleep), \
                 mock.patch.object(time, "time", lambda: real() + self.moved), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            said = support.owner_says(self.folder, str(words[words.index("--words") + 1])) if command in ("allow", "interval") else contextlib.nullcontext()
+            said = support.owner_says(self.folder, str(words[words.index("--words") + 1]), support.question(words)) if command in (
+                "allow", "interval") else contextlib.nullcontext()
             with said:
                 S.main([command, "--queue", str(self.file), *map(str, words)], window=str(words[words.index("--at") + 1]) if "--at" in words else "")
         return out.getvalue()
@@ -319,12 +322,113 @@ def _(folder):
             and "refusal older" in told and "GO" not in told and not desk.work()["requests"])
 
 
+@check("doi_org_stopped", "a lookup of where a DOI leads keeps to the record of the store: while doi.org is stopped none is sent, a refusal that one meets is kept, "
+                          "and a limit that doi.org named is waited out; a lookup within another platform request leaves that one its record")
+def _(folder):
+    doi, answer = "https://doi.org/10.5555/other", json.dumps({"values": [{"data": {"value": JOURNAL}}]}).encode()
+    seen = []
+    for name in ("stopped", "refuses", "limited", "within"):
+        place = folder / name
+        place.mkdir()
+        desk = Desk(place, REVIEWS)
+        desk("start", "--work", 1)
+        if name == "stopped":
+            fetch.keep_refusal(desk.store, "doi.org", "http-429", "another queue", "older")
+        elif name == "limited":
+            desk.limit("doi.org", 90)
+        real, asked = time.time, []
+
+        def opened(request, timeout=None, name=name, asked=asked, desk=desk):
+            asked.append(desk.moved)
+            if name == "refuses":
+                raise urllib.error.HTTPError(request.full_url, 403, "", Message(), io.BytesIO(b""))
+            page = io.BytesIO(answer)
+            page.headers, page.geturl = Message(), lambda: request.full_url
+            return page
+        fetch._leads.clear()
+        fetch._stopped.clear()
+        out, wait = io.StringIO(), lambda seconds, desk=desk: setattr(desk, "moved", desk.moved + seconds)
+        with mock.patch.object(fetch._opener, "open", side_effect=opened), mock.patch.object(time, "sleep", wait), contextlib.redirect_stderr(out), \
+                mock.patch.object(time, "time", lambda real=real, desk=desk: real() + desk.moved), contextlib.redirect_stdout(out), S.opened(desk.file) as queue:
+            if name == "within":
+                with S.platforms(queue):
+                    led, kept = S.leads_to(queue, doi), bool(fetch._on_refusal[0]) and fetch.current_store() == queue.store
+            else:
+                led, kept = S.leads_to(queue, doi), True
+            try:
+                S.request(queue, queue.work(1), doi, "", "")
+                told = "GO"
+            except S.QueueError as err:
+                told = str(err)
+        entry = fetch.read_services(desk.store)["doi.org"]
+        seen.append((led == JOURNAL, len(asked), "doi.org refused" in told, bool(entry["refused"]), bool(asked) and asked[0] >= 89, kept))
+    fetch._stopped.clear()
+    return seen == [(False, 0, True, True, False, True), (False, 1, True, True, False, True), (True, 1, False, False, True, True),
+                    (True, 1, False, False, False, True)]
+
+
+@check("words_about_it", "words that the owner said of something else end no stop and set no interval: the agent has shown the refusal with its ID, and the message, or "
+                         "what the agent wrote right before it, names it or its service; an interval's service and numbers stand there too")
+def _(folder):
+    stop = "journal.example refused a request, refusal 1a2b3c4d. May it be asked again?"
+    pace = ("--seconds", 60, 180)
+    cases = [   # what the log holds, A for the agent and O for the owner; the command's words; whether they count
+        ([("A", stop), ("O", "yes")], (), True),
+        ([("A", stop), ("O", "not now"), ("A", "Shall I rename the file?"), ("O", "yes")], (), False),
+        ([("A", stop), ("O", "which page?"), ("A", "The article at Journal.Example."), ("O", "yes")], (), True),
+        ([("A", stop), ("O", "I look"), ("O", "yes")], (), True),
+        ([("A", stop), ("O", "hm"), ("A", "Shall I rename the file?"), ("O", "yes, and the journal works again")], (), True),
+        ([("A", stop.replace("1a2b3c4d", "9f9f9f9f")), ("O", "yes")], (), False),
+        ([("A", stop.replace("1a2b3c4d", "01a2b3c4d")), ("O", "yes")], (), False),
+        ([("A", "Shall I rename the file?"), ("O", "yes, journal.example works again")], (), False),
+        ([("T", stop), ("O", "yes")], (), False),
+        ([("O", "yes, refusal 1a2b3c4d")], (), True),
+        ([("A", "May journal.example be asked every 60 to 180 seconds?"), ("O", "yes")], pace, True),
+        ([("A", "May journal.example be asked every 1 to 3 minutes?"), ("O", "yes")], pace, True),
+        ([("A", "May journal.example be asked every 1 to 3 hours?"), ("O", "yes")], pace, False),
+        ([("A", "May journal.example be asked every 60 to 1800 seconds?"), ("O", "yes")], pace, False),
+        ([("A", "May journal.example be asked every 2.60 to 180 seconds?"), ("O", "yes")], pace, False),
+        ([("A", "May other.example be asked every 60 to 180 seconds?"), ("O", "yes")], pace, False),
+        ([("A", "How often may journal.example be asked?"), ("O", "yes, 60-180s")], pace, True),
+        ([("A", "journal.example answered.\n\nShall I wait 60 to 180 seconds for the build?"), ("O", "yes")], pace, False),
+        ([("A", "May journal.example be asked every 60 to 180 seconds?"), ("O", "later"), ("A", "Shall I rename it?"), ("O", "yes")], pace, False),
+    ]
+    seen = []
+    for number, (lines, pace_words, _) in enumerate(cases):
+        for harness in ("claude", "codex"):
+            place = folder / "{0}-{1}".format(number, harness)
+            place.mkdir()
+            desk = Desk(place, REVIEWS)
+            fetch.keep_refusal(desk.store, "journal.example", "http-403", "a page", "1a2b3c4d")
+            sent, rows = datetime.datetime.fromtimestamp(time.time() + 1, datetime.timezone.utc).isoformat(), []
+            for who, text in lines:
+                if harness == "claude":
+                    part = {"type": "thinking", "thinking": text} if who == "T" else {"type": "text", "text": text}
+                    rows.append({"type": "user" if who == "O" else "assistant", "timestamp": sent, "message": {
+                        "role": "user" if who == "O" else "assistant", "content": [part]}})
+                elif who != "T":
+                    rows.append({"type": "response_item", "timestamp": sent, "payload": {
+                        "type": "message", "role": "user" if who == "O" else "assistant", "content": [{"type": "input_text" if who == "O" else "output_text", "text": text}],
+                        "internal_chat_message_metadata_passthrough": {"content_item_kinds": ["user.text"]}}})
+            log = place / ("rollout-1.jsonl" if harness == "codex" else "session-1.jsonl")
+            log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            words, out = ["interval", *pace_words] if pace_words else ["allow", "--refusal", "1a2b3c4d"], io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                code = S.main([str(word) for word in (*words, "--queue", desk.file, "--service", "journal.example", "--words", "yes", "--log", log)])
+            entry = fetch.read_services(desk.store)["journal.example"]
+            done = entry["interval"] == [60, 180] if pace_words else not entry["refused"]
+            seen.append(done if code == 0 else None if done or "nothing shows that it is about this" not in out.getvalue() else False)
+    names = [S.names_service("Plan B at pmc.ncbi.nlm.nih.gov works", service) for service in ("nih.gov", "b.example", "plan.example", "works.example", "pla.example")]
+    return seen == [counts for _, _, counts in cases for _ in range(2)] and names == [True, False, True, True, False]
+
+
 @check("words_looked_up", "what ends a stop or sets an interval for every project stands in a message that the owner sent, for a stop after its refusal; the "
                           "record names the message, or that nothing could look it up")
 def _(folder):
     desk = Desk(folder, REVIEWS)
     entry = lambda: fetch.read_services(desk.store)["journal.example"]
-    with support.owner_says(folder, "Yes, allow it now.") as log:
+    question = "journal.example refused a request, refusal older.\n\nMay journal.example be asked every 5 to 9 seconds?"
+    with support.owner_says(folder, "Yes, allow it now.", question) as log:
         pass
     earlier = log.read_text(encoding="utf-8")
     desk.moved = 60
@@ -343,12 +447,12 @@ def _(folder):
     part, lost = run(*seconds, "low it"), run(*seconds, "allow it", session="session-2")
     untouched = bool(entry()["refused"]) and entry()["interval"] is None
     paced = run(*seconds, "yes,  ALLOW it")
-    log.write_text(earlier + earlier.replace("Yes, allow it now.", "go on").replace(json.loads(earlier)["timestamp"], datetime.datetime.fromtimestamp(
+    log.write_text(earlier + earlier.replace("Yes, allow it now.", "go on").replace(json.loads(earlier.splitlines()[0])["timestamp"], datetime.datetime.fromtimestamp(
         time.time() + 90, datetime.timezone.utc).isoformat()), encoding="utf-8")
     done, said = run(*allow, "go on"), entry()["refusals"][0]["allowed"]["said"]
     alone, empty = run(*seconds, "nobody said this", session=""), run(*seconds, " ")
     return (all(told.startswith("1 error: No message of the owner") for told in (old, unsaid, part, empty)) and "since the refusal" in old and lost.startswith("1 error: The owner")
-            and untouched and paced.startswith("0") and done.startswith("0 requests may go") and said == {"log": log.as_posix(), "line": 2}
+            and untouched and paced.startswith("0") and done.startswith("0 requests may go") and said == {"log": log.as_posix(), "line": 4}
             and alone.startswith("0 NOT LOOKED UP") and entry()["set"]["said"] is None)
 
 
@@ -374,6 +478,69 @@ def _(folder):
         held = fetch.read_services(desk.store)["journal.example"]["held"]
         seen.append((why, longer, held["id"] == desk.work()["requests"][0]["key"]))
     return seen == [("", True, True), ("", True, False), ("", True, True)]
+
+
+@check("turn_where_the_page_is", "a page that a redirect led to another site takes a turn there before it asks for more, waits while another page has that site or had it "
+                                 "just now, and gives it back with its outcome, also when it moves on; a refusal there stops it, and the request keeps the time it was made")
+def _(folder):
+    seen = []
+    for other in ("free", "asked", "held", "refused"):
+        place = folder / other
+        place.mkdir()
+        desk = Desk(place, REVIEWS)
+        desk("start", "--work", 1)
+        desk("request", "--work", 1, "--address", JOURNAL)
+        began, real, out = desk.moved, time.time, io.StringIO()
+        with mock.patch.object(time, "sleep", lambda seconds, desk=desk: setattr(desk, "moved", desk.moved + seconds)), contextlib.redirect_stderr(out), \
+                mock.patch.object(time, "time", lambda real=real, desk=desk: real() + desk.moved):
+            if other == "refused":
+                fetch.keep_refusal(desk.store, "library.example", "http-403", "another queue", "older")
+            elif other != "free":
+                fetch.take_turn(desk.store, "library.example", 25, 50, hold="other" if other == "held" else None)
+            with S.opened(desk.file) as queue:
+                made = queue.work(1)["requests"][0]
+                when = made["when"]
+                why = S.turn_kept(queue, made, LIBRARY)
+                waited, entry = desk.moved - began, fetch.read_services(desk.store)["library.example"]
+                again = S.turn_kept(queue, made, LIBRARY) if not why else ""
+                kept = (entry["held"] or {}).get("id") == made["key"]
+                S.outcome(queue, queue.work(1), 1, "answered", None, "a page", AUTHOR)
+                after = fetch.read_services(desk.store)
+        seen.append(("refusal older" in why, 0 if not waited else 1 if waited < 60 else 2, desk.moved - began == waited and again == "", kept, when == made["when"],
+                     [bool(after[name]["held"]) for name in ("journal.example", "library.example", "author.example")],
+                     after["library.example"]["next_at"] > time.time() + desk.moved + 20))
+    done = [False] * 3
+    return seen == [(False, 0, True, True, True, done, True), (False, 1, True, True, True, done, True), (False, 2, True, True, True, done, True),
+                    (True, 0, True, False, True, done, False)]
+
+
+@check("check_after_a_redirect", "a human check that a redirect led to gives its own site to the page behind it, not the site that was asked, and the next outcome gives "
+                                 "it back; a request that never opened gives back every site it has")
+def _(folder):
+    desk = Desk(folder, REVIEWS)
+    desk("start", "--work", 1)
+    held = lambda: {name: (entry["held"] or {}).get("id") for name, entry in fetch.read_services(desk.store).items() if name in ("journal.example", "library.example")}
+    desk("request", "--work", 1, "--address", JOURNAL)
+    desk("outcome", "--work", 1, "--request", 1, "--result", "refused", "--sign", "captcha", "--note", "a check", "--at", LIBRARY)
+    stopped = held()
+    desk("passed", "--work", 1, "--request", 1)
+    behind, key = held(), desk.work()["requests"][0]["key"]
+    copied = desk.file.read_text(encoding="utf-8")
+    desk("outcome", "--work", 1, "--request", 1, "--result", "answered", "--note", "the article", "--at", LIBRARY)
+    ended = held()
+    desk.file.write_text(copied, encoding="utf-8")
+    with fetch.services(desk.store) as entries:
+        entries["library.example"]["held"] = {"id": key, "until": time.time() + desk.moved + 200}
+    desk("outcome", "--work", 1, "--request", 1, "--result", "unopened", "--note", "never opened")
+    none, last = {"journal.example": None, "library.example": None}, held()
+    desk("request", "--work", 1, "--address", JOURNAL)   # and after a control had led to another site, the check of the asked one leaves that site alone
+    with mock.patch.object(time, "sleep", lambda seconds: None), mock.patch.object(time, "time", lambda real=time.time: real() + desk.moved + 60), S.opened(desk.file) as queue:
+        S.turn_kept(queue, queue.work(1)["requests"][1], AUTHOR)
+    both = desk.work()["requests"][1]["sites"]
+    desk("outcome", "--work", 1, "--request", 2, "--result", "refused", "--sign", "captcha", "--note", "a check", "--at", JOURNAL)
+    desk("passed", "--work", 1, "--request", 2)
+    return (stopped == ended == last == none and behind == dict(none, **{"library.example": key}) and both == ["author.example"]
+            and "sites" not in desk.work()["requests"][1])
 
 
 @check("address_from_the_window", "an outcome given by hand counts only for the service that was asked: another one's address is read from the window by the "

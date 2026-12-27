@@ -70,9 +70,10 @@ Rules the script keeps
     human check, sign captcha, ends with passed once the window shows that it was passed. A request is checked before the
     page opens, and a DOI's address is replaced by the one it leads to. Where any other page then sends the window is known only
     afterwards, so request names the stopped services, and a window that ended at one of them is reported. An outcome at another
-    service than the one asked comes from study_browser.py, which reads the address from the window.
+    service than the one asked comes from study_browser.py, which reads the address from the window or from beside the file.
   - What allow and interval change counts for every project on the store, so the owner's words are looked up in the session's log: for
-    allow in a message that the owner sent after that refusal. The record names the message.
+    allow in a message that the owner sent after that refusal. Words about something else change nothing: that message, or what the
+    agent wrote right before it, names the refusal or its service, or the interval's service and numbers. The record names the message.
     Refusals, the owner's intervals and each service's next free time are kept in the store, .study_services.json, so
     every queue on it and study_fetch.py keep to them.
   - When OpenAlex gives no answer, start goes on with doi.org's or arXiv's record of the work. A file that came is compared with it
@@ -118,7 +119,7 @@ import tempfile
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import study_fetch as fetch  # noqa: E402  the sibling that reads metadata, searches the store and saves
@@ -282,7 +283,11 @@ def opened(path: Path, store: Optional[Path] = None):
 
 @contextlib.contextmanager
 def platforms(queue: Queue):
-    """Run study_fetch's requests under the store's record of its services, and keep a refusal the moment it comes."""
+    """Run study_fetch's requests under the store's record of its services, and keep a refusal the moment it comes. Within another one it
+    changes nothing."""
+    if fetch._on_refusal[0]:
+        yield
+        return
     fetch._stopped.clear()
     fetch.use_store(queue.store)
 
@@ -296,6 +301,14 @@ def platforms(queue: Queue):
         fetch._on_refusal[0] = None
         fetch.use_store(None)
         fetch.close_browser()  # the headless browser that reads arXiv's API, when this command started one
+
+
+def leads_to(queue: Queue, address: str) -> str:
+    """Where a DOI's address leads, as study_fetch.py asks doi.org, under the store's record of doi.org's pace and stops."""
+    if fetch.service_of(address) != "doi.org":
+        return address
+    with platforms(queue):
+        return fetch.leads_to(address)
 
 
 # ------------------------------------------------------------------------------- the store
@@ -662,7 +675,7 @@ def request(queue: Queue, work: dict, address: str, query: str, again: str, by: 
     address = fetch.web_address(address)
     if not address:
         raise QueueError("--address must be an http(s) address.")
-    address = fetch.leads_to(address)
+    address = leads_to(queue, address)
     other, waiting = queue.open_request()
     if waiting:
         raise QueueError("Work {0}'s request of {1} has no outcome yet; record it first.".format(other["n"], waiting["address"]))
@@ -691,28 +704,34 @@ def request(queue: Queue, work: dict, address: str, query: str, again: str, by: 
     return made
 
 
-def turn_kept(queue: Queue, made: dict) -> str:
-    """Right before an open request asks its service for anything: "", or why nothing may be asked there now, since another request
-    met a refusal meanwhile. Its hold is made as long as a new one. When it ran out and another page had the service since, the
-    turn is taken again, with its wait."""
+def turn_kept(queue: Queue, made: dict, at: str = "") -> str:
+    """Right before an open request asks a service for anything: "", or why nothing may be asked there now, since another request
+    met a refusal meanwhile. at is the address of the page that asks, once there is one: after a redirect its service is another one
+    than the request's, and the request takes a turn there too. Its hold is made as long as a new one. When it ran out and another
+    page had the service since, the turn is taken again, with its wait."""
+    service = fetch.service_of(at) if fetch.web_address(at) else made["service"]
     while True:
         with fetch.services(queue.store) as entries:
-            entry, moment = fetch.service_entry(entries, made["service"]), time.time()
+            entry, moment = fetch.service_entry(entries, service), time.time()
             held, refused = entry.get("held") or {}, bool(entry.get("refused"))
             kept = held.get("id") == made["key"]
             if kept and not refused:
                 held["until"] = moment + fetch.SITE_HOLD
         if refused:
-            return queue.refused(made["service"])
+            return queue.refused(service)
         if kept:
             return ""
+        if service != made["service"] and service not in made.get("sites", ()):
+            made["sites"] = [*made.get("sites", ()), service]   # before its turn, so that the hold there ends with the request
+            queue.save()
         try:
-            fetch.take_turn(queue.store, made["service"], *queue.interval(made["service"]), hold=made["key"], told=lambda wait: print(
-                "waiting {0:.0f} s for a new turn at {1}".format(wait, made["service"]), file=sys.stderr, flush=True))
+            fetch.take_turn(queue.store, service, *queue.interval(service), hold=made["key"], told=lambda wait: print(
+                "waiting {0:.0f} s for a new turn at {1}".format(wait, service), file=sys.stderr, flush=True))
         except fetch.StudyError as err:
             return str(err).rstrip(".")
-        made["when"] = now()
-        queue.save()
+        if not at:   # else the page was opened at the time that the request has
+            made["when"] = now()
+            queue.save()
 
 
 def may_open(queue: Queue, made: dict) -> None:
@@ -730,12 +749,13 @@ def number_of(work: dict, made: dict) -> int:
 
 def request_ended(queue: Queue, made: dict, at: str = "") -> None:
     """Count the interval of the service that a request asked from now. at is the address that answered: after a redirect to
-    another service, that one was asked too, and its interval counts as well. The times go into the queue first, while the
-    request still has no outcome, so that recording it again after a stop makes no other request wait longer."""
-    asked = [made["service"]]
+    another service, that one was asked too, and its interval counts as well, like that of each service where a page of the request took
+    a turn. The times go into the queue first, while the request still has no outcome, so that recording it again after a stop makes no
+    other request wait longer."""
+    asked = [made["service"], *made.get("sites", ())]
     if at and fetch.service_of(at) != made["service"]:
         made["at"] = at
-        asked.append(fetch.service_of(at))
+        asked += [fetch.service_of(at)] if fetch.service_of(at) not in asked else []
     ended, times = time.time(), made.setdefault("ended", {})   # by service: when it answered, and when it may be asked again
     for service in asked:
         times.setdefault(service, [ended, ended + random.uniform(*queue.interval(service))])
@@ -747,7 +767,8 @@ def request_ended(queue: Queue, made: dict, at: str = "") -> None:
 def unopened(queue: Queue, made: dict, result: str, note: str) -> None:
     """Record that a request ended without its page, and let the next one have the service: first the service, since a stop in between
     then leaves a request that is still open, which can be ended again, and not a service that nobody can have for minutes."""
-    fetch.turn_ended(queue.store, made["service"], 0, ended=0, free=0, hold=made.get("key"))
+    for service in (made["service"], *made.get("sites", ())):
+        fetch.turn_ended(queue.store, service, 0, ended=0, free=0, hold=made.get("key"))
     made["outcome"], made["note"], made["answered"] = result, note, now()
     queue.save()
 
@@ -885,13 +906,13 @@ def passed(queue: Queue, work: dict, number: int) -> dict:
     if left:
         queue.save()
         return made
-    for key in ("sign", "at", "ended", "answered", "tabs"):
+    for key in ("sign", "at", "ended", "answered", "tabs", "sites"):
         made.pop(key, None)
-    # A second check on the way is a refusal of its own, so the request goes on under a new ID, and keeps the site for the page
-    # behind the check unless another page has it.
-    made.update(outcome=None, note="", key=os.urandom(4).hex(), passed=now())
+    # A second check on the way is a refusal of its own, so the request goes on under a new ID, and keeps the site of the check, which a
+    # redirect can have led to, for the page behind it unless another page has it.
+    made.update(outcome=None, note="", key=os.urandom(4).hex(), passed=now(), **({"sites": [service]} if service != made["service"] else {}))
     with fetch.services(queue.store) as entries:
-        entry, moment = fetch.service_entry(entries, made["service"]), time.time()
+        entry, moment = fetch.service_entry(entries, service), time.time()
         if not entry.get("held") or entry["held"]["until"] <= moment:
             entry["held"] = {"id": made["key"], "until": moment + fetch.SITE_HOLD}
     queue.save()
@@ -1130,10 +1151,46 @@ def decide(queue: Queue, work: dict, number: int, words: str, then: str) -> None
     queue.save()
 
 
-def owner_said(words: str, log: Optional[Path], since: float = 0.0) -> Optional[dict]:
+def stands(text: str, *forms) -> bool:
+    """Whether one of the forms stands in a text by itself, not as a part of a longer word or number."""
+    return any(re.search(r"(?<!\w)(?<!\d[.,]){0}(?!\w|[.,]\d)".format(re.escape(form)), text, re.IGNORECASE) for form in forms)
+
+
+def names_service(text: str, service: str) -> bool:
+    """Whether a text names a service: nih.gov also by an address there, or as NIH."""
+    first = service.partition(".")[0]
+    return stands(text, service, *([first] if len(first) > 2 else []))
+
+
+def about_refusal(service: str, refusal: str) -> Callable:
+    """For owner_said: whether an answer is about this refusal. The agent has shown it to the owner with its ID, and the owner's message,
+    or what the agent wrote right before it, names the ID or the service: words said of anything else end no stop."""
+    return lambda shown, right_before, said: any(stands(text, refusal) for text in (*shown, said)) and any(
+        stands(text, refusal) or names_service(text, service) for text in (*right_before, said))
+
+
+def about_interval(service: str, seconds: tuple) -> Callable:
+    """For owner_said: whether an answer is about this interval of this service. One paragraph, of the owner's message or of what the agent
+    wrote right before it, names the service and the numbers, as seconds or minutes, or the owner gives the numbers and the other
+    names the service."""
+    def numbers(text: str) -> bool:
+        text = re.sub(r"(?<=\d)(?=[A-Za-z])", " ", text)   # 50s
+        short = re.search(r"\bmin", text, re.IGNORECASE)
+        return all(stands(text, "{0:g}".format(n)) or short and stands(text, "{0:g}".format(n / 60)) for n in seconds)
+
+    def about(shown: list, right_before: list, said: str) -> bool:
+        parts = [part for text in (*right_before, said) for part in re.split(r"\n\s*\n", text)]
+        return any(names_service(part, service) and numbers(part) for part in parts) or numbers(said) and any(
+            names_service(part, service) for part in parts)
+    return about
+
+
+def owner_said(words: str, log: Optional[Path], about: Callable, show: str, since: float = 0.0) -> Optional[dict]:
     """Where the owner said these words: the session log and the line of the owner's message that has them, sent no earlier than
     since. A stop or an interval counts for every project on the store, so what changes one is looked up and not only taken as given.
-    None without a session of Claude Code or Codex and without a log: then nothing here can look, and the record says so."""
+    about takes all that the agent wrote before that message, what it wrote right before it, and the message itself, and tells whether the
+    message is about this very change; show is what the owner has to be shown for that. None without a session of Claude Code or Codex
+    and without a log: then nothing here can look, and the record says so."""
     session = next((os.environ[name] for name in SESSIONS if os.environ.get(name)), "")
     if log is None and not session:
         print("NOT LOOKED UP: this is no session of Claude Code or Codex, so nothing shows that the owner said {0!r}; the record says so.".format(words))
@@ -1144,14 +1201,23 @@ def owner_said(words: str, log: Optional[Path], since: float = 0.0) -> Optional[
     spec.loader.exec_module(tool)
     try:
         log = Path(log) if log else tool.session_log(session, tool.default_claude_home() / "projects", tool.default_codex_home() / "sessions")
-        messages = tool.messages_in(log)
+        messages, told = tool.messages_in(log), tool.agent_messages_in(log)
     except (LookupError, OSError) as err:
         raise QueueError("The owner's words cannot be looked up: {0}. Name the session's log with --log.".format(err))
     wanted = re.compile(r"(?<!\w){0}(?!\w)".format(re.escape(tool.normalized(words).casefold())))
+    elsewhere = None
     for message in reversed(messages):
         sent = message.local()
         if sent and sent.timestamp() >= since and words.strip() and wanted.search(tool.normalized(message.text).casefold()):
-            return {"log": log.as_posix(), "line": message.line}
+            before = [one for one in told if one.line < message.line]
+            # The owner can send several messages in a row: what the agent wrote last, since the owner's message before that, is meant.
+            earlier = max((one.line for one in messages if before and one.line < before[-1].line), default=0)
+            if about([one.text for one in before], [one.text for one in before if one.line > earlier], message.text):
+                return {"log": log.as_posix(), "line": message.line}
+            elsewhere = elsewhere or message.line
+    if elsewhere:
+        raise QueueError("The owner's message in line {0} of {1} has the words {2!r}, but nothing shows that it is about this. Show the owner "
+                         "{3}, ask, and give the words of the answer.".format(elsewhere, log.name, words, show))
     raise QueueError("No message of the owner{0} in {1} has the words {2!r}. Give their exact words; without any, ask the owner.".format(
         " since the refusal" if since else "", log.name, words))
 
@@ -1159,11 +1225,12 @@ def owner_said(words: str, log: Optional[Path], since: float = 0.0) -> Optional[
 def allow(queue: Queue, service: str, refusal: str, words: str, log: Optional[Path] = None) -> str:
     """The owner lets requests go to a service again after the refusal with this ID, the one the owner was shown. Any other one that
     nobody allowed yet, from any queue on the store, stays and is returned as why the service is still stopped, else "". Every
-    project on the store gets the service back, so the words must stand in a message that the owner sent after that refusal, and
-    the record names it and the queue that the words were given in."""
+    project on the store gets the service back, so the words must stand in a message that the owner sent after that refusal and about it,
+    and the record names it and the queue that the words were given in."""
     known = fetch.read_services(queue.store).get(service) or {}
     meant = next((one for one in (*known.get("refusals", []), known.get("refused")) if one and fetch.refusal_id(one) == refusal), None)
-    said = owner_said(words, log, seconds_of(meant["when"])) if meant else None   # before the lock, since a log can be long
+    said = owner_said(words, log, about_refusal(service, refusal), "refusal {0} of {1} with its ID".format(refusal, service),
+                      seconds_of(meant["when"])) if meant else None   # before the lock, since a log can be long
     with fetch.services(queue.store) as entries:
         entry = entries.get(service) or {}
         stop = entry.get("refused")
@@ -1371,7 +1438,7 @@ def show(work: dict) -> str:
 
 # ------------------------------------------------------------------------------- the command line
 
-OWNER_WORDS = "the owner's own words, exactly; they are looked up in the session's log"
+OWNER_WORDS = "the owner's own words about this very change, exactly; they are looked up in the session's log"
 OWNER_LOG = "the session log with the owner's message; without it, the log of this session of Claude Code or Codex"
 
 
@@ -1476,8 +1543,8 @@ def seen_only(work: dict, number: int, at: Optional[str], window: str) -> None:
     made, service = work["requests"][number - 1], fetch.service_of(landed)
     if service not in {fetch.service_of(address) for address in (made["address"], made.get("at") or "", fetch.web_address(window))}:
         raise QueueError("{0} is not the service that was asked, {1}, and what is recorded of it counts for every project on the store. Let "
-                         "study_browser.py read the address from the window: its command record takes the same --work, --request, --result, "
-                         "--sign, --note, --copy and --versions.".format(service, made["service"]))
+                         "study_browser.py read the address, from the window or, of a file, from what Chrome keeps beside it: its command record "
+                         "takes the same --work, --request, --result, --sign, --note, --file, --copy and --versions.".format(service, made["service"]))
 
 
 def run_command(args, window: str = "") -> None:
@@ -1535,7 +1602,8 @@ def run_command(args, window: str = "") -> None:
             low, high = args.seconds
             if not 0 < low <= high:
                 raise QueueError("--seconds takes the shortest and the longest wait, in that order.")
-            said = owner_said(args.words, args.log)
+            said = owner_said(args.words, args.log, about_interval(args.service, (low, high)),
+                              "{0} and the {1:g} to {2:g} seconds between its requests".format(args.service, low, high))
             with fetch.services(queue.store) as entries:
                 fetch.service_entry(entries, args.service).update(interval=[low, high], set={
                     "when": now(), "words": args.words, "queue": queue.path.absolute().as_posix(), "said": said})
@@ -1657,7 +1725,8 @@ def run_self_test(work: Path) -> int:
     def cli(folder: Path, *words) -> tuple:
         """(exit code, stdout, stderr) of one command on the folder's queue. An outcome is that of the open request, a refusal
         that of the address asked, an answer that to the last question, and an allowance that of the last refusal, unless the
-        words name another. What the owner said stands in the log of a session, and an address that the window shows was read there."""
+        words name another. What the owner said stands in the log of a session, right after the agent asked for it, and an address that the
+        window shows was read there."""
         words = list(words)
         if words[0] == "outcome" and "--request" not in words:
             made = state(folder, words[words.index("--work") + 1])["requests"]
@@ -1673,7 +1742,11 @@ def run_self_test(work: Path) -> int:
         out, err, home = io.StringIO(), io.StringIO(), temporary / "claude"
         if words[0] in ("allow", "interval"):
             (home / "projects" / "D--work").mkdir(parents=True, exist_ok=True)
+            given = {name: words[words.index("--" + name) + 1:] for name in ("service", "refusal", "seconds") if "--" + name in words}
+            asked = "May {0} be asked again after refusal {1}?".format(given["service"][0], given["refusal"][0]) if words[
+                0] == "allow" else "May {0} be asked every {1} to {2} seconds?".format(given["service"][0], *given["seconds"][:2])
             with open(home / "projects" / "D--work" / "session-1.jsonl", "a", encoding="utf-8") as log:
+                log.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": asked}]}}) + "\n")
                 log.write(json.dumps({"type": "user", "message": {"role": "user", "content": words[words.index("--words") + 1]}, "cwd": "D:/work",
                                       "timestamp": datetime.datetime.fromtimestamp(time.time() + 1, datetime.timezone.utc).isoformat()}) + "\n")
         with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err), mock.patch.dict(

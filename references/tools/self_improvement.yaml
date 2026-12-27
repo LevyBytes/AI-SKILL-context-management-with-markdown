@@ -32,7 +32,7 @@ tools:
       watch: "python scripts/self_improvement/research/studies/study_browser.py watch --state <state> --queue <queue> [--keys <keys>] --downloads <downloads> [--work <work>]... [--seconds <seconds>]"
       open: "python scripts/self_improvement/research/studies/study_browser.py open --state <state> --queue <queue> [--keys <keys>] --downloads <downloads> --work <work> [--address <address>] [--query <query>] [--again <again>]"
       press: "python scripts/self_improvement/research/studies/study_browser.py press --state <state> --queue <queue> [--keys <keys>] --downloads <downloads> --work <work> --control <control>"
-      record: "python scripts/self_improvement/research/studies/study_browser.py record --state <state> --queue <queue> --work <work> --request <request> --result {answered|nothing|failed|refused|outage} [--sign {captcha|sign-in|http-403|http-429|unusual-traffic}] --note <note> [--copy <copy>]... [--versions <versions>]"
+      record: "python scripts/self_improvement/research/studies/study_browser.py record --state <state> --queue <queue> --work <work> --request <request> --result {answered|downloaded|nothing|failed|refused|outage} [--file <file>] [--sign {captcha|sign-in|http-403|http-429|unusual-traffic}] --note <note> [--copy <copy>]... [--versions <versions>]"
       look: "python scripts/self_improvement/research/studies/study_browser.py look --state <state>"
       tool: "python scripts/self_improvement/research/studies/study_browser.py tool --state <state> <tool> [<arguments>]"
       stop: "python scripts/self_improvement/research/studies/study_browser.py stop --state <state>"

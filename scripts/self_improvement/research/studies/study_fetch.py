@@ -1639,26 +1639,29 @@ def hold_again(url: str, hold: Optional[str], left: float) -> None:
         site_turn(url, hold)
 
 
-_leads = {}  # by DOI: where doi.org said in this process that it leads
+_leads = {}  # by DOI: where doi.org said in this process that it leads, "" when it names no address
 
 
 def leads_to(address: str) -> str:
     """Where a DOI's address leads, as doi.org itself says it, so that the site behind it is known, with its stops and its pace,
-    before anything is asked of it. Any other address, an arXiv DOI's, and a DOI that doi.org says nothing about stay as they are."""
+    before anything is asked of it. Any other address, an arXiv DOI's, and a DOI that doi.org says nothing about stay as they are. Its
+    requests are spaced like every other one to doi.org, and a refusal there is one like any other."""
     parts = urllib.parse.urlsplit(address)
     doi = urllib.parse.unquote(parts.path).strip("/")
     if service_of(address) != "doi.org" or not doi.startswith("10."):
         return address
     if doi.lower() not in _leads:
+        asked = DOI_LEADS.format(urllib.parse.quote(doi, safe="/"))
+        turn = lambda: site_turn(asked)
         try:
-            told = json.loads(http_get(DOI_LEADS.format(urllib.parse.quote(doi, safe="/")), "doi.org") or b"{}")
+            with _crossref_lock:
+                turn()
+                told = json.loads(http_get(asked, "doi.org", turn=turn) or b"{}")
             found = [web_address(value["data"]["value"]) for value in told.get("values", [])]
         except (StudyError, ValueError, KeyError, TypeError, AttributeError):
             return address
-        if not any(found):
-            return address
-        _leads[doi.lower()] = next(filter(None, found))
-    return _leads[doi.lower()]
+        _leads[doi.lower()] = next(filter(None, found), "")
+    return _leads[doi.lower()] or address
 
 
 def site_ended(name: str, hold: Optional[str] = None) -> None:

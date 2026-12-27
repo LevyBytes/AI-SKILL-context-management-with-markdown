@@ -65,8 +65,8 @@ class Sites:
     def sleep(self, seconds: float) -> None:
         self.moved += seconds
 
-    def get(self, *urls: str, site: bool = False) -> list:
-        """What each request brings in one run: its page, or the kind of error and its words."""
+    def get(self, *urls: str, site: bool = False, by=None) -> list:
+        """What each request brings in one run: its page, or the kind of error and its words. by is what sends one instead of _request."""
         real, began, got = time.time, time.monotonic, []
         S._stopped.clear()
         S._down.clear()
@@ -77,7 +77,7 @@ class Sites:
                     mock.patch.object(S, "site_status", [self.look if self.said is not None else None]), contextlib.redirect_stderr(self.out):
                 for url in urls:
                     try:
-                        got.append(S._request(url, "A platform", site=site)[0])
+                        got.append(by(url) if by else S._request(url, "A platform", site=site)[0])
                     except S.StudyError as err:
                         got.append((type(err).__name__, str(err)))
         finally:
@@ -443,6 +443,32 @@ class Audited:
         file = next(self.store.rglob("10.5555_reviews.{0}.study.json".format(number)))
         summary = file.with_name("SUMMARY_10.5555_reviews.{0}.md".format(number))
         return json.loads(file.read_text(encoding="utf-8")), summary.read_text(encoding="utf-8"), summary
+
+
+@check("doi_lookups_spaced", "the lookups of where DOIs lead start 0.4 seconds apart in one run and from one run to the next, each DOI is asked once in a run, "
+                             "a limit that doi.org names is waited out and the new request takes its turn, and a refusal stops them until the owner allows it")
+def _(folder):
+    led = lambda *values: json.dumps({"values": [{"type": "URL", "data": {"format": "string", "value": value}} for value in values]}).encode()
+    dois = ["https://doi.org/10.5555/" + name for name in "abcdef"]
+    sites = Sites(folder, [led("https://a.example/1"), led("https://b.example/2"), led(), led("https://d.example/4"), 403])
+    S._leads.clear()
+    first = sites.get(*dois[:3], *dois[:3], by=S.leads_to)
+    second = Sites(folder, sites.answers)
+    second.moved, second.asked = sites.moved, sites.asked   # another command on the store, right after the first one
+    later = second.get(*dois[3:], by=S.leads_to)
+    times = [when for when, _ in sites.asked]
+    entry = S.read_services(folder)["doi.org"]
+    limited, began = folder / "limited", time.time()
+    limited.mkdir()
+    wait = Sites(limited, [urllib.error.HTTPError("", 429, "", headers_of({"Retry-After": "30"}), io.BytesIO(b"")), led("https://a.example/1")])
+    S._leads.clear()
+    waited = wait.get(dois[0], by=S.leads_to)
+    S._leads.clear()
+    return (first == ["https://a.example/1", "https://b.example/2", dois[2]] * 2 and later == ["https://d.example/4", *dois[4:]]
+            and [address.rpartition("/")[2] for _, address in sites.asked] == [name + "?type=URL" for name in "abcde"]
+            and all(after - before >= S.CROSSREF_INTERVAL - 0.02 for before, after in zip(times[:3], times[1:3])) and times[4] - times[3] >= S.CROSSREF_INTERVAL - 0.02
+            and entry["refused"]["sign"] == "http-403" and len(entry["refusals"]) == 1
+            and waited == ["https://a.example/1"] and wait.asked[1][0] - wait.asked[0][0] >= 29.9 and S.read_services(limited)["doi.org"]["asked"] - began >= 29.9)
 
 
 @check("audit_saved", "a save keeps what Audit Science lists in the record and the summary's front matter, and prints it; a study without a "

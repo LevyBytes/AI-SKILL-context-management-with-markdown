@@ -93,13 +93,24 @@ class Checks:
         return 1 if counts["FAILED"] else 0 if counts["PASSED"] else 2
 
 
+def question(words: tuple) -> str:
+    """What the agent asks the owner before it gives study_queue.py's allow or interval these words."""
+    after = lambda name, place=1: words[words.index(name) + place]
+    if "--refusal" in words:
+        return f"{after('--service')} refused a request, refusal {after('--refusal')}. May it be asked again?"
+    return f"May {after('--service')} be asked every {after('--seconds')} to {after('--seconds', 2)} seconds?"
+
+
 @contextlib.contextmanager
-def owner_says(folder: Path, words: str):
-    """A session of Claude Code in which the owner has just sent these words, after all that the same folder was given before."""
+def owner_says(folder: Path, words: str, shown: str = ""):
+    """A session of Claude Code in which the owner has just sent these words, right after what the agent has shown, when that is given, and
+    after all that the same folder was given before."""
     log = folder / "claude" / "projects" / "D--work" / "session-1.jsonl"
     log.parent.mkdir(parents=True, exist_ok=True)
     sent = datetime.datetime.fromtimestamp(time.time() + 1, datetime.timezone.utc).isoformat()
     with open(log, "a", encoding="utf-8") as out:
+        if shown:
+            out.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": shown}]}, "timestamp": sent}) + "\n")
         out.write(json.dumps({"type": "user", "message": {"role": "user", "content": words}, "timestamp": sent, "cwd": "D:/work"}) + "\n")
     with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(folder / "claude"), "CLAUDE_CODE_SESSION_ID": "session-1"}):
         yield log
