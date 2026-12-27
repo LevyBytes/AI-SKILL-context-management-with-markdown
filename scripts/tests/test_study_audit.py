@@ -106,9 +106,49 @@ def _(folder):
     listed = json.dumps({"items": [finding(9)], "total": 1}).encode()
     page = {"paper": {}, "headline_findings": [], "author_diagnostics": [], "inconsequential_findings": []}
     return all(refused(answers) for answers in (
-        [None], [b"<html>"], [b"[]"], [b"{}"], [b'{"items": null, "total": 0}'], [b'{"results": [], "total": 0}'], [b'{"items": ["x"], "total": 1}'],
+        [None], [b"<html>"], [b"\xff\xfe{}"], [b"[]"], [b"{}"], [b'{"items": null, "total": 0}'], [b'{"results": [], "total": 0}'],
+        [b'{"items": ["x"], "total": 1}'],
         [listed, None], [listed, b"{}"], [listed, json.dumps(page).encode()],
         [json.dumps({"items": [finding(9, **OTHER)], "total": 1}).encode(), b'{"finding": {}}']))
+
+
+@check("studies_named", "a hit or a linked study without its ID or its DOI field, as after a new name for either, is never read as a study without "
+                       "findings, also not when the other field matches; a study that has no DOI is")
+def _(folder):
+    def answer(hit: dict, linked: dict) -> str:
+        answers = [json.dumps({"items": [dict({"id": 9}, **hit)], "total": 1}).encode(), json.dumps({"linked_papers": [linked]}).encode()]
+        try:
+            return S.look_up(IDS, lambda url: answers.pop(0))["result"]
+        except S.Unreadable as err:
+            return "unreadable" if "without its ID" in str(err) else str(err)
+    other, linked = {"paper_id": "PMC7000002", "paper_doi": "10.5555/defects"}, {"pmcid": "PMC7000002", "doi": "10.5555/defects"}
+    hits = ({}, {"study": "PMC7000001", "paper_doi": "10.5555/defects"}, {"paper_id": "PMC7000002"}, {"paper_id": "", "paper_doi": None},
+            {"paper_id": "PMC7000002", "paper_doi": 5})
+    links = ({"doi": "10.5555/reviews"}, {"pmcid": "PMC7000002"}, {"pmcid": None, "doi": "10.5555/reviews"})
+    return ([answer(hit, linked) for hit in hits] == ["unreadable"] * 5 and [answer(other, one) for one in links] == ["unreadable"] * 3
+            and answer(other, linked) == answer({"paper_id": "PMC7000002", "paper_doi": None}, {"pmcid": "PMC7000003", "doi": None}) == "none listed")
+
+
+@check("every_hit_asked", "of a full page of hits on other studies each is asked about, so that the last one is found too; when the site has more hits "
+                          "than it shows, nothing is known")
+def _(folder):
+    hits = [finding(n, paper_id="PMC80000{0}".format(n), paper_doi="10.5555/other.{0}".format(n)) for n in range(10, 30)]
+    mine = [{"pmcid": "PMC7000001", "doi": "10.5555/reviews"}]
+    asked, outcomes = [], []
+    for total, involved in ((20, {}), (20, {29: mine}), (31, {}), (31, {29: mine})):
+        site = Site(hits, involved)
+
+        def answered(url, site=site, total=total):
+            if "/rpc/findings.list" in url:
+                site.asked.append(url)
+                return json.dumps({"items": hits, "total": total}).encode()
+            return site(url)
+        try:
+            outcomes.append(S.look_up(IDS, answered)["result"])
+        except S.Unreadable as err:
+            outcomes.append("31 studies" in str(err) and "shows 20" in str(err))
+        asked.append(len(site.asked))
+    return outcomes == ["none listed", "findings", True, "findings"] and asked == [21, 22, 21, 22]
 
 
 @check("outage_keeps_finding", "when the site gives no answer the earlier one stays, with that said beside it; the next answer replaces both")

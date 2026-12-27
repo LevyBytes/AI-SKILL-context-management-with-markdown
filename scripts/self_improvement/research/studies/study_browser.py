@@ -767,7 +767,7 @@ class Session:
         and whether an open work still has an address at that service."""
         with self.queue() as queue:
             entries, found = fetch.read_services(queue.store), []
-            self.browser.taken.update(place_of(o["file"]) for w in queue.data["works"] for o in w["offers"])
+            self.browser.taken.update(place_of(o["file"]) for w in queue.data["works"] for o in w["offers"] + w["requests"] if o.get("file"))
             wanted = {w["n"]: {fetch.service_of(c["address"]) for c in sum(study_queue.left_of(w), [])}
                       for w in queue.data["works"] if w["state"] in study_queue.OPEN}
             for work in queue.data["works"]:
@@ -793,6 +793,15 @@ class Session:
                 return self.browser.site_status(host, self.busy)
         except (fetch.StudyError, BrowserError):
             return ""
+
+    def stopped(self, at: str, asked: str) -> str:
+        """Why nothing of the page that the window shows may be used, or "": a redirect or a control led from the address that was asked
+        to a service that refused an earlier request. No check could come before it."""
+        service = fetch.service_of(at) if fetch.web_address(at) else ""
+        if not service or service == fetch.service_of(asked):
+            return ""
+        with self.queue() as queue:
+            return "it led to {0}, which is stopped, so nothing of that page is used".format(service) if queue.refused(service) else ""
 
     def failure(self, number: int, title: str, asked: str, page: dict, last: bool) -> tuple:
         """What follows when a site failed: (the queue's outcome, its note, the line to print). STATUS_SITE is asked once. Unless it says
@@ -861,18 +870,24 @@ class Session:
         as for failure."""
         copies, versions, note, line = [], "", "", ""
         listing, listed = ((urllib.parse.urlsplit(a).hostname or "").startswith("scholar.google.") for a in (page["at"], asked))
-        if not page["saved"] and kind_of(page)[0] == "page" and (listing or not listed):
+        stopped = self.stopped(page["at"], asked)
+        if not (page["saved"] or stopped) and kind_of(page)[0] == "page" and page["type"] != "application/pdf" and (listing or not listed):
             if listing:
                 mine = results_for(title, results_of(self.browser.nodes(), page["at"]))
                 copies = list(dict.fromkeys(c for r in mine for c in r["copies"] if not fetch.unused(c)))
                 versions = next((r["versions"] for r in mine if r["versions"]), "")
                 note = "{0} results with this title, {1} copies".format(len(mine), len(copies))
             else:
-                page, copies = self.take(page, since)
+                page, copies = self.take(page, since, asked)
+                stopped = self.stopped(page["at"], asked)
         kind, sign = kind_of(page)
         at = page["at"] if fetch.web_address(page["at"]) or page["at"].startswith(study_queue.NOT_LOADED) else ""
         site = urllib.parse.urlsplit(page["at"]).hostname or ""
-        if page["saved"]:
+        if stopped and (page["saved"] or not sign):   # its address waits for the owner's words like any other of that service
+            kind, sign, note = "failed" if listed else "nothing", "", stopped + (
+                "; {0} came from it and stays there".format(page["saved"]) if page["saved"] else "")
+            copies += [page["at"]] if not listed and page["at"] not in copies else []
+        elif page["saved"]:
             return self.offer(number, place, page["saved"], at)
         if kind == "page" and listed and not listing:   # such as a page that asks for consent first: the search was not read
             kind, note = "failed", "no list of results, but " + note_of(page)
@@ -882,7 +897,7 @@ class Session:
             say("LOOK: work {0}, request {1}: {2}, {3}. No control for its file was recognized: press one with press, or record the outcome "
                 "with study_queue.py.".format(number, place, note_of(page), page["at"]))
             return 4
-        if kind == "failed" and (not_loaded(page) or page["status"] >= 500):
+        if kind == "failed" and not stopped and (not_loaded(page) or page["status"] >= 500):
             kind, note, line = self.failure(number, title, asked, page, last)
         result = {"check": "refused", "page": "answered"}.get(kind, kind)
         printed = io.StringIO()
@@ -900,9 +915,10 @@ class Session:
             say("  " + printed.getvalue().strip())
         return 0
 
-    def take(self, page: dict, since: float) -> tuple:
+    def take(self, page: dict, since: float, asked: str) -> tuple:
         """Press a page's own controls for its file, one after the other, until a file comes or the window shows something else than
-        a page: (the page then, the addresses of its file at other services). Those need a request of their own."""
+        a page: (the page then, the addresses of its file at other services). Those need a request of their own. Nothing is pressed in
+        Chrome's viewer of a PDF or on a page of a stopped service."""
         pressed, elsewhere, declared = set(), [], page["pdf"]
         for _ in range(PRESSES):
             here = fetch.service_of(page["at"])
@@ -919,7 +935,7 @@ class Session:
                 break
             say("  pressing {0!r}".format(step["name"][:80]))
             page = self.browser.press(step, since)
-            if page["saved"] or kind_of(page)[0] != "page":
+            if page["saved"] or kind_of(page)[0] != "page" or page["type"] == "application/pdf" or self.stopped(page["at"], asked):
                 return page, elsewhere
         declared = fetch.web_address(urllib.parse.urljoin(page["at"], declared)) if declared else ""
         if declared and fetch.service_of(declared) == fetch.service_of(page["at"]) and declared not in {a for _, a in pressed}:
@@ -935,7 +951,8 @@ class Session:
             work = queue.work(number)
             made = work["requests"][place - 1]
             source = fetch.web_address(at) or made["address"]
-            study_queue.outcome(queue, work, place, "downloaded", None, "saved as {0}".format(file.name), fetch.web_address(at) or None)
+            study_queue.outcome(queue, work, place, "downloaded", None, "saved as {0}".format(file.name), fetch.web_address(at) or None,
+                                file=file)   # with it, so that a stop from here on does not ask the site for it again
             study_queue.choose(queue, work, source, "it gave a PDF")
         return self.save(number, file, source)
 
@@ -964,7 +981,8 @@ class Session:
             if only and waiting["work"] not in only:
                 continue
             made, key = waiting["made"], waiting["made"]["key"]
-            # Only a file that came after the check was last seen on can be behind it: an earlier one is the owner's own.
+            # Only a file that came after the check was last seen on can be behind it: an earlier one is the owner's own. A file proves
+            # nothing by itself, so a check whose tab is closed counts as not passed.
             since, now = self.looked.get(key, study_queue.seconds_of(made["when"])), time.time()
             if not waiting["needed"] and key not in self.unneeded:
                 self.unneeded.add(key)
@@ -972,32 +990,35 @@ class Session:
                     waiting["work"], urllib.parse.urlsplit(made.get("at") or made["address"]).hostname))
             with self.browser.turn():
                 tab = self.tab_of(waiting)
-                if tab is None and not self.browser.new_files(since):
-                    say("the tab with the check of work {0} is closed; allow {1} with the owner's words and open its page again".format(
-                        waiting["work"], fetch.service_of(made.get("at") or made["address"])))
+                if tab is None:
+                    came = ", ".join(str(file) for file in self.browser.new_files(since))
+                    say("the tab with the check of work {0} is closed, so nothing shows that it was passed; allow {1} with the owner's words and "
+                        "open its page again{2}".format(waiting["work"], fetch.service_of(made.get("at") or made["address"]),
+                                                        ", or offer the file with study_queue.py when it is the study: " + came if came else ""))
                     self.gone.add(key)
                     continue
                 # A tab behind the front one is only put in front once its title or address changed: that disturbs nobody.
-                if tab and not tab["current"] and self.shown.setdefault(key, (tab["title"], tab["address"])) == (tab["title"], tab["address"]):
+                if not tab["current"] and self.shown.setdefault(key, (tab["title"], tab["address"])) == (tab["title"], tab["address"]):
                     still, self.looked[key] = still + waiting["needed"], now
                     continue
-                if tab:
-                    self.shown[key] = (tab["title"], tab["address"])
-                    self.browser.select(tab)
-                    if kind_of(self.browser.read())[0] == "check":
-                        still, self.looked[key] = still + waiting["needed"], now
-                        continue
+                self.shown[key] = (tab["title"], tab["address"])
+                self.browser.select(tab)
+                if kind_of(self.browser.read())[0] == "check":
+                    still, self.looked[key] = still + waiting["needed"], now
+                    continue
                 page = self.browser.arrive(self.browser.tabs(), since, "") if waiting["open"] else None
                 if page and kind_of(page)[0] == "check" and not page["saved"]:
                     still += 1
                     continue
                 with self.queue() as queue:
                     work = queue.work(waiting["work"])
-                    study_queue.passed(queue, work, waiting["number"])
-                    if not page:
+                    stopped = study_queue.passed(queue, work, waiting["number"])["outcome"] and queue.refused(
+                        fetch.service_of(made.get("at") or made["address"]))
+                    if not page and not stopped:
                         study_queue.outcome(queue, work, waiting["number"], "answered", None, "passed after the work had its outcome", None)
-                say("work {0}: the check was passed".format(waiting["work"]))
-                if not page:
+                say("work {0}: the check was passed{1}".format(waiting["work"], ", but {0}. Nothing of the page is used.".format(
+                    stopped) if stopped else ""))
+                if stopped or not page:
                     taken += 1
                     continue
                 still += self.settle(waiting["work"], waiting["title"], waiting["number"], made["address"], page, since) == 3
@@ -1027,7 +1048,10 @@ class Session:
             with self.queue() as queue:
                 work = queue.work(number)
                 last, chosen = work["offers"][-1] if work["offers"] else {}, (work["result"] or {}).get("address")
-            if last and Path(last["file"]).is_file():
+                kept = study_queue.unoffered(work)
+            if kept:
+                self.save(number, Path(kept["file"]), kept.get("at") or kept["address"])
+            elif last and Path(last["file"]).is_file():
                 self.save(number, Path(last["file"]), last["from"])
             elif chosen:
                 self.visit(number, chosen, again="the chosen copy has no file yet")
@@ -1052,14 +1076,15 @@ class Session:
                 todo = [(w["n"], s, (w["n"], s["do"], s.get("address", ""), answers[w["n"]]))
                         for w, s in ready if s["do"] not in ("look", "page")]
                 todo = [item for item in todo if item[1]["do"] != "offer" or queue.work(item[0])["events"][-1]["by"] == "owner"
-                        or not queue.work(item[0])["offers"] or queue.work(item[0])["offers"][-1].get("again")]
+                        or not queue.work(item[0])["offers"] or queue.work(item[0])["offers"][-1].get("again")
+                        or study_queue.unoffered(queue.work(item[0]))]
                 todo = [item for item in todo if item[2] not in done]
                 entries = fetch.read_services(queue.store)
                 for number, address in [key for key, failed in self.failures.items() if failed["again"]]:
                     work = queue.work(number)   # it looks nowhere else before the second try, while the other works go on
                     if work["state"] in study_queue.OPEN and not queue.closed(fetch.service_of(address)):
                         query = next(made["query"] for made in reversed(work["requests"]) if made["address"] == address)
-                        due = max(self.second_try(number, address), (entries.get(fetch.service_of(address)) or {}).get("next_at") or 0.0)
+                        due = max(self.second_try(number, address), fetch.free_at(entries.get(fetch.service_of(address)) or {}))
                         todo = [item for item in todo if item[0] != number]
                         todo.insert(0 if due <= time.time() else len(todo), (
                             number, {"do": "request", "address": address, "query": query}, (number, "again", address)))
@@ -1070,7 +1095,7 @@ class Session:
             if todo:
                 number, step, key = todo[0]
                 entry = entries.get(fetch.service_of(step["address"])) or {} if step.get("address") else {}
-                left = max(entry.get("next_at") or 0.0, self.second_try(number, step.get("address", ""))) - time.time()
+                left = max(fetch.free_at(entry), self.second_try(number, step.get("address", ""))) - time.time()
                 if left > 0:   # outside the queue's lock, so that the owner's answers are recorded meanwhile
                     time.sleep(min(left, CHECK_EVERY))
                     continue

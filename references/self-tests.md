@@ -7,7 +7,7 @@ Open when running a codebase's tests with the self-test runner: every test befor
 [`scripts/testing/self_tests.py`](../scripts/testing/self_tests.py) runs a codebase's tests one at a time, hidden, with the Python that runs the runner and at most 15 minutes each. Each test's output stays in `<work>/<number>_<name>/output.txt`. It counts as a test:
 
 - a script with a `--self-test` option, which it runs as `<script> --self-test --work <its own empty folder>`;
-- a file `test_<name>.py` in a folder named `tests` that runs its tests when Python starts it, through `if __name__ == "__main__"`.
+- a file `test_<name>.py` in a folder named `tests` that runs its tests when Python starts it, through `if __name__ == "__main__"`, with any spacing and either kind of quotes.
 
 The skill's own test files are in `scripts/tests/`, one for each script they test. They write only in the folder that the environment's `TMPDIR`, `TEMP` or `TMP` names, the first that is set, and remove what they wrote. When none is set, or the folder does not exist or is inside a skill, they run nothing, say so in a `WARNING` and exit 2, which the runner reports as a failure.
 

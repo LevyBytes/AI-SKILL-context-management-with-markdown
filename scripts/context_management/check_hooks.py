@@ -67,7 +67,7 @@ SHELL_TOOLS = {"claude": {"Bash", "Monitor", "PowerShell"}, "codex": {"Bash"}}  
 # What each script of a project must define for the hook to refuse Git changes, and the version of the Git blocks that these scripts
 # and this check make together. Each of the four names it: raise it in all of them whenever what they refuse changes, so that a set
 # of which only a part was copied is told from a whole one.
-GIT_BLOCKS = 3
+GIT_BLOCKS = 4
 GIT_PARTS = {"context_hooks.py": "git_block", "git_guard.py": "refusal", "tasks.py": "git_change_reason"}
 
 
@@ -263,13 +263,14 @@ def runs_hook(harness: str, words: list, root: Path | None = None) -> bool:
 
 def our_handlers(harness: str, data, event: str, root: Path | None = None) -> list:
     """The matcher and command lines of each handler that runs context_hooks.py, with root the one of that project, at an event,
-    every time, and that the agent waits for: one with async or asyncRewake cannot refuse a call, and one with if does not see each."""
+    every time, and that the agent waits for: one with async or asyncRewake cannot refuse a call, and one with if does not see each.
+    Only a handler of the type command runs its command: a prompt that kept one asks a model instead."""
     hooks = data.get("hooks") if isinstance(data, dict) and data.get("disableAllHooks") is not True else None
     groups, found = hooks.get(event) if isinstance(hooks, dict) else None, []
     for group in groups if isinstance(groups, list) else []:
         handlers = group.get("hooks") if isinstance(group, dict) else None
         for handler in handlers if isinstance(handlers, list) else []:
-            lines = command_words(handler)
+            lines = command_words(handler) if isinstance(handler, dict) and handler.get("type") == "command" else []
             if lines and all(runs_hook(harness, words, root) for words in lines) and not any(
                     handler.get(key) for key in ("async", "asyncRewake", "if")):
                 found.append((group.get("matcher"), lines))
@@ -900,10 +901,11 @@ def run_self_test(work: Path) -> int:
                                 "none: a flag for a part": [*run, "--part", GIT_FLAG], "none: a root without its value": [
                                     *run[:-1], "--part", "state"], "none: a flag for a root": [*run[:-1], GIT_FLAG],
                                 "on: a root with =": [*run[:-2], "--project-root=-p"], "none: two parts, one unknown": [*run, "--part=x", "--part=state"]}.items():
-                handler = {"command": words[0], "args": words[1:]} if harness == "claude" else {"command": " ".join(words)}
+                handler = {"type": "command", **({"command": words[0], "args": words[1:]} if harness == "claude" else {"command": " ".join(words)})}
                 states[harness, case] = git_hook(harness, {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [handler]}]}})
         states["claude", "none: disabled"] = git_hook("claude", {**wanted["claude"], "disableAllHooks": True})
-        for key, value, state in (("async", True, "none"), ("asyncRewake", True, "none"), ("if", "Bash(git *)", "none"), ("async", False, "on")):
+        for key, value, state in (("async", True, "none"), ("asyncRewake", True, "none"), ("if", "Bash(git *)", "none"), ("async", False, "on"),
+                                  ("type", "prompt", "none"), ("type", None, "none")):
             group = wanted["claude"]["hooks"]["PreToolUse"][0]
             states["claude", f"{state}: {key} {value}"] = git_hook("claude", {"hooks": {"PreToolUse": [
                 {**group, "hooks": [{**group["hooks"][0], key: value}]}]}})
@@ -922,7 +924,7 @@ def run_self_test(work: Path) -> int:
                 "on: spelled otherwise": ("python", root / "context" / ".." / script, f"{root}{os.sep}"), "none: another project's script": (
                     "python", temporary / "moved" / script, root), "none: another project": ("python", script, temporary / "moved"),
                 "none: another script of that name": ("python", "context_hooks.py", "."), "none: a Python that is gone": (temporary / "gone" / "python", script, ".")}.items():
-            handler = {"command": str(program), "args": [str(path), "--harness", "claude", "--project-root", str(folder)]}
+            handler = {"type": "command", "command": str(program), "args": [str(path), "--harness", "claude", "--project-root", str(folder)]}
             places[case] = git_hook("claude", {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [handler]}]}}, root)
         for harness in HOOK_FILES:
             places[f"on: {harness} here"] = git_hook(harness, wanted[harness], root)

@@ -54,7 +54,7 @@ The exit status is 0 when the work is planned or done, 1 when it failed and 2 wh
 
 ## What stays as it is
 
-A script adds what is missing and keeps everything else in the file. A value that differs from the one it would write, a file where a folder must be, also above the venv that `set_venv.py --create` makes, or a folder where a file must be, is a `CONFLICT`, and then it writes nothing. A workspace that names the venv by its folder instead of its interpreter, which VS Code accepts too, already has the right value and keeps it. Change that value in the file by hand, or give the script the value the file has. A context document that exists is never overwritten; the copies of the skill's scripts and manuals are updated to match the skill.
+A script adds what is missing and keeps everything else in the file. A value that differs from the one it would write, a file where a folder must be, also above the venv that `set_venv.py --create` makes, or a folder where a file must be, is a `CONFLICT`, and then it writes nothing. A workspace that names the venv by its folder instead of its interpreter, which VS Code accepts too, already has the right value and keeps it. Change that value in the file by hand, or give the script the value the file has. `make_launcher.py` refuses a temp folder when a file stands at its place or above it. A context document that exists is never overwritten; the copies of the skill's scripts and manuals are updated to match the skill.
 
 A workspace file with comments is refused, because writing it again would drop them.
 

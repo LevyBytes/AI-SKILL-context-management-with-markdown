@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 from pathlib import Path
@@ -36,6 +37,14 @@ def _(folder):
     done = attempt(profile, chrome)
     return (planned[0] == done[0] == 0 and untouched and not planned[2] and profile.is_dir()
             and done[2] == [[str(chrome), f"--user-data-dir={profile}", B.STORE_PAGE]] and "Add to Chrome" in done[1])
+
+
+@check("relative_chrome", "a Chrome program named by a relative path is started by its full path, not looked for on PATH")
+def _(folder):
+    chrome = program(folder)
+    with contextlib.chdir(folder):
+        done = attempt(folder / "profile", Path(chrome.name))
+    return done[0] == 0 and Path(done[2][0][0]) == chrome and Path(done[2][0][0]).is_absolute()
 
 
 @check("extension_found", "the extension counts by its folder or by its entry in either settings file, and Chrome is not opened again")

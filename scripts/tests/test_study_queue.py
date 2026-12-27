@@ -243,6 +243,53 @@ def _(folder):
             and "scholar.google.com" in third)
 
 
+@check("limited_goes_last", "a service that named a wait, or that another page has just now, does not hold up a work whose service is free")
+def _(folder):
+    second = support.openalex(4000000002, "Defects Nobody Reports", ["Cleo Vance"], "2008-03-01", "10.5555/defects", (), ("https://other.example/d.pdf",))
+    answers = []
+    for name in ("limited", "held"):
+        place = folder / name
+        place.mkdir()
+        desk = Desk(place, support.openalex(4000000001, "Reviews That Teach", AUTHORS, "2020-05-01", "10.5555/reviews", (JOURNAL,)), second)
+        for number in (1, 2):
+            desk("start", "--work", number)
+        free = desk.next()
+        if name == "limited":
+            desk.limit("journal.example", 600)
+        else:
+            with fetch.services(desk.store) as entries:
+                fetch.service_entry(entries, "journal.example")["held"] = {"id": "another", "until": time.time() + desk.moved + 200}
+        answers.append((free.startswith("request " + JOURNAL), desk.next().startswith("request https://other.example/d.pdf")))
+    now = time.time()
+    back = [fetch.free_at(entry) <= now + 60 for entry in ({"next_at": now + 9000, "longest": 50.0}, {"held": {"id": "a", "until": now + 9000}},
+                                                             {"limited": {"until": now + 9000, "seconds": 60.0}}, {"asked": now + 9000})]
+    return answers == [(True, True)] * 2 and back == [True] * 4
+
+
+@check("each_refusal_ended", "two refusals of one service that were on their way at once each need their own end: a passed check ends its own, the "
+                             "owner's words the one they name, and the service stays stopped until none is left")
+def _(folder):
+    desk = Desk(folder, REVIEWS)
+    entry = lambda: fetch.read_services(desk.store)["journal.example"]
+    desk("start", "--work", 1)
+    desk("request", "--work", 1, "--address", JOURNAL)
+    fetch.keep_refusal(desk.store, "journal.example", "http-403", "from another queue", "older")
+    desk("outcome", "--work", 1, "--request", 1, "--result", "refused", "--sign", "captcha", "--note", "a check", "--at", JOURNAL)
+    told = desk("passed", "--work", 1, "--request", 1)
+    made, between = desk.work()["requests"][0], entry()
+    fetch.keep_refusal(desk.store, "journal.example", "http-429", "a third", "third")
+    unknown = desk("allow", "--service", "journal.example", "--refusal", made["key"], "--words", "go on")
+    one = desk("allow", "--service", "journal.example", "--refusal", "older", "--words", "the first")
+    stopped = desk("request", "--work", 1, "--address", JOURNAL)
+    last = desk("allow", "--service", "journal.example", "--refusal", "third", "--words", "the last")
+    again = desk("request", "--work", 1, "--address", JOURNAL)
+    return ("STILL STOPPED" in told and "refusal older" in told and made["outcome"] == "refused" and between["refused"]["id"] == "older"
+            and [bool(stop.get("allowed")) for stop in between["refusals"]] == [False, True] and "refusal third" in unknown and "error" in unknown
+            and "STILL STOPPED" in one and "refusal third" in one and "until the owner allows it" in stopped and "may go to journal.example again" in last
+            and [stop["allowed"]["words"] for stop in entry()["refusals"]] == ["the first", "the check was passed in the browser window", "the last"]
+            and "GO: open" in again)
+
+
 @check("not_loaded", "a page that did not load is recorded with the browser's own error address, for that result only, and is asked again")
 def _(folder):
     desk = Desk(folder, REVIEWS)

@@ -1724,6 +1724,7 @@ EVERY_PROJECT_RULES = (
     "The safety rules outrank every other rule.",
     "Ask the owner before every new install of any kind, and install nothing without the owner's yes.",
     "When an action could harm the host machine or its environment, explain the risk to the owner and wait for the owner's decision before acting.",
+    "Every removal script or command given to the owner echoes each item just before deleting it, and stops as soon as any key is pressed, not only Ctrl+C.",
     "Current owner instructions control; preserve settled decisions and concurrent work.",
     "Before acting, state the scope.",
     "Do not make uninformed decisions.",

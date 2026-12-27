@@ -105,6 +105,7 @@ def run(profile: Path | None, chrome: Path | None, apply: bool, out: Callable[[s
     if chrome is None or not chrome.is_file():
         out("REFUSED  Google Chrome was not found; install it, which is the user's decision, or name its program with --chrome")
         return 2
+    chrome = Path(os.path.abspath(chrome))   # a bare name would be looked for on PATH instead of in this folder
     if not profile.is_dir():
         out(f"MKDIR    {profile}")
     out(f"OPEN     {chrome} on this profile, at {STORE_PAGE}")

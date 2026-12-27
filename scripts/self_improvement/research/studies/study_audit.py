@@ -64,10 +64,19 @@ def _read(raw: Optional[bytes], what: str, **parts) -> dict:
     return answer
 
 
+def _named(entries: list, key: str, doi: str) -> list:
+    """The entries, each of which must name its study: by the site's own ID under key, and by a DOI, or null, under doi. Without them
+    nothing says whose finding it is."""
+    if not all(_text(entry.get(key)) and doi in entry and isinstance(entry[doi], (str, type(None))) for entry in entries):
+        raise Unreadable("Audit Science lists a study without its ID, so its answer has another form than before")
+    return entries
+
+
 def look_up(ids: dict, ask: Callable) -> dict:
     """What Audit Science lists about the study with these IDs, or Unreadable. ask gets an address and returns the answer's bytes,
-    None for one that is not found. A study without a finding takes one request, and one with a finding two or, when the
-    finding is about another study, three or more."""
+    None for one that is not found. A study that the search does not find takes one request, and one with a finding of its own two.
+    When the search only finds others, each of those is asked about until one names this study: at most 20 requests more, as many as
+    the site lists for one search."""
     name = search_name(ids)
     if not name:
         return {"result": "no ID"}
@@ -76,16 +85,20 @@ def look_up(ids: dict, ask: Callable) -> dict:
     def ours(key, doi) -> bool:
         return isinstance(key, str) and (_text(doi).lower() == own_doi or key in own_keys)
 
-    listed = _read(ask(SEARCH.format(urllib.parse.quote(name, safe=""))), "the study", items=list, total=int)["items"]
-    keys = [item["paper_id"] for item in listed if ours(item.get("paper_id"), item.get("paper_doi"))]
+    answer = _read(ask(SEARCH.format(urllib.parse.quote(name, safe=""))), "the study", items=list, total=int)
+    listed = _named(answer["items"], "paper_id", "paper_doi")
+    keys = [item["paper_id"] for item in listed if ours(item["paper_id"], item["paper_doi"])]
     if not keys:   # the search also finds a study by what others share with it, and by words like its ID
         for item in listed:
             if not isinstance(item.get("id"), int):
                 raise Unreadable("Audit Science lists a finding without its number")
             linked = _read(ask(FINDING.format(item["id"])), "finding {0}".format(item["id"]), linked_papers=list)["linked_papers"]
-            keys = [paper["pmcid"] for paper in linked if ours(paper.get("pmcid"), paper.get("doi"))]
+            keys = [paper["pmcid"] for paper in _named(linked, "pmcid", "doi") if ours(paper["pmcid"], paper["doi"])]
             if keys:
                 break
+        if not keys and answer["total"] > len(listed):
+            raise Unreadable("Audit Science has {0} studies for this ID and shows {1} of them, none of which is this one".format(
+                answer["total"], len(listed)))
     if not keys:
         return {"result": "none listed"}
     found, notices, pubpeer = {}, [], ""
@@ -97,7 +110,7 @@ def look_up(ids: dict, ask: Callable) -> dict:
         notices += [word for flag, word in NOTICES if paper.get(flag) is True and word not in notices]
         if paper.get("is_on_pubpeer") is True:
             pubpeer = pubpeer or _text(paper.get("pubpeer_url"))
-        for item in study["headline_findings"] + study["author_diagnostics"] + study["inconsequential_findings"]:
+        for item in _named(study["headline_findings"] + study["author_diagnostics"] + study["inconsequential_findings"], "paper_id", "paper_doi"):
             if not isinstance(item.get("id"), int):
                 raise Unreadable("Audit Science lists a finding without its number")
             entry = {"id": item["id"], "page": FINDING_PAGE.format(item["id"]), "severity": _text(item.get("effective_severity")),
@@ -106,7 +119,7 @@ def look_up(ids: dict, ask: Callable) -> dict:
                      "title": _text(item.get("lay_title")) or _text(item.get("title")),
                      "summary": _text(item.get("lay_summary")) or _text(item.get("summary")),
                      "published": _text(item.get("created_at"))[:10]}
-            if not ours(item.get("paper_id"), item.get("paper_doi")):   # this study is only linked to it
+            if not ours(item["paper_id"], item["paper_doi"]):   # this study is only linked to it
                 entry["about"] = {"title": _text(item.get("paper_title")), "doi": _text(item.get("paper_doi"))}
             found[item["id"]] = entry
     if not found:

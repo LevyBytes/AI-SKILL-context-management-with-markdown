@@ -23,6 +23,7 @@ import html.parser
 import io
 import re
 import unicodedata
+import urllib.parse
 from typing import Optional
 
 PDF_STARTS_WITHIN = 1024  # bytes that can come before a PDF's own start, as an old Mac file header does; PDF readers allow as many
@@ -265,11 +266,11 @@ def author_agreement(authors: list, front: dict) -> tuple:
 
 def version_of(front: dict, source: str = "") -> str:
     """published, accepted manuscript, preprint or unknown, from what the copy says and where it came from."""
-    host = re.sub(r"^https?://(?:www\.)?", "", source.lower()).split("/")[0]
+    host = (urllib.parse.urlsplit(source).hostname or "").rstrip(".")
     text = front["text"][:FRONT_CHARACTERS]
     if ACCEPTED.search(text):
         return "accepted manuscript"
-    if front["arxiv"] or host.endswith("arxiv.org") or host.endswith("ssrn.com") or PREPRINT.search(text[:1500]):
+    if front["arxiv"] or any(("." + host).endswith("." + site) for site in ("arxiv.org", "ssrn.com")) or PREPRINT.search(text[:1500]):
         return "preprint"
     return "published" if PUBLISHED.search(text) else "unknown"
 

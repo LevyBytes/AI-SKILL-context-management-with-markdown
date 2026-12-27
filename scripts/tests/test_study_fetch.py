@@ -10,7 +10,9 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import queue
 import sys
+import threading
 import time
 import urllib.error
 from email.message import Message
@@ -25,6 +27,7 @@ check = support.Checks()
 
 FILLER = ["Developers read each change and say what they would do differently and why."] * 6
 GOOD = S.study_identity.sample_pdf("Reviews That Teach", "Ada Stone and Ben Ruiz", "2020", *FILLER)
+NOW = time.monotonic   # the real clock, also while a test has another one in its place
 UNUSED = "https://www." + S.UNUSED_SITES[0] + "/publication/1_Reviews_That_Teach"
 
 
@@ -39,14 +42,15 @@ class Page(io.BytesIO):
 
 class Sites:
     """Requests that get these answers one after the other, an HTTP code, an error or a page, on a clock that moves on by each wait.
-    said is what the status site says of a host, or None when nothing can ask it."""
+    asked keeps when each came, the time that really passed included, and its address. said is what the status site says of a host,
+    or None when nothing can ask it."""
 
     def __init__(self, store: Path, answers: list, said: str | None = None):
         self.store, self.answers, self.said = store, answers, said
-        self.asked, self.looked, self.moved, self.out = [], [], 0.0, io.StringIO()
+        self.asked, self.looked, self.moved, self.out, self.began = [], [], 0.0, io.StringIO(), NOW()
 
     def opened(self, request, timeout=None):
-        self.asked.append((self.moved, request.full_url))
+        self.asked.append((self.moved + NOW() - self.began, request.full_url))
         answer = self.answers.pop(0)
         if isinstance(answer, int):
             raise urllib.error.HTTPError(request.full_url, answer, "", Message(), io.BytesIO(b"<h1>503 Backend is unhealthy</h1>"))
@@ -106,7 +110,7 @@ def _(folder):
         store.mkdir()
         sites = Sites(store, [first, b"page"], "up")
         got = sites.get(ONE)
-        seen.append(got == [b"page"] and sites.looked == ["api.down.test"] and len(sites.asked) == 2 and sites.asked[1][0] - sites.asked[0][0] >= 15
+        seen.append(got == [b"page"] and sites.looked == ["api.down.test"] and len(sites.asked) == 2 and sites.asked[1][0] - sites.asked[0][0] > 14.9
                     and not sites.told() and (S.read_services(store).get("down.test") or {}).get("refused") is None)
     return S.TRY_AGAIN == 15 and seen == [True] * 5
 
@@ -202,13 +206,13 @@ def _(folder):
 
 
 @check("redirect_back_held", "a page that a redirect sends to another site and back has its first site to itself again until the answer, without a "
-                             "second wait; when another page took the site meanwhile, it waits for it")
+                             "second wait; when another page took the site meanwhile, or was asked and answered there, it waits for its turn")
 def _(folder):
     seen, one, two = [], "https://a.test/1", "https://b.test/1"
 
     def held() -> dict:
         return {name: entry["held"]["id"] for name, entry in S.read_services(store).items() if entry.get("held")}
-    for number, taken in enumerate((False, True)):
+    for number, taken in enumerate(("", "held", "answered")):
         store, sites, holds = folder / str(number), None, []
         store.mkdir()
         sites = Sites(store, [])
@@ -218,8 +222,10 @@ def _(folder):
             follow.redirect_request(request, None, 302, "Found", {}, two)
             holds.append((sites.moved, held()))
             if taken:
+                sites.moved += 5
                 with S.services(store) as entries:
-                    S.service_entry(entries, "a.test")["held"] = {"id": "another", "until": time.time() + 20}
+                    S.service_entry(entries, "a.test").update({"held": {"id": "another", "until": time.time() + 20}} if taken == "held" else {
+                        "asked": time.time(), "next_at": time.time() + 30, "longest": 50.0})
             there = S.urllib.request.Request(two)
             there.trip = request.trip
             follow.redirect_request(there, None, 302, "Found", {}, one)
@@ -229,8 +235,126 @@ def _(folder):
         got = sites.get(one, site=True)
         first, second = holds
         seen.append(got == [b"page"] and list(first[1]) == ["b.test"] and list(second[1]) == ["a.test"] and second[1]["a.test"] != "another"
-                    and (second[0] - first[0] >= 20 if taken else second[0] == first[0]) and held() == {})
-    return seen == [True, True]
+                    and (second[0] - first[0] >= 20 if taken else second[0] - first[0] < 15) and held() == {})
+    return seen == [True, True, True]
+
+
+@check("wait_outlives_refusal", "a wait that a service named stays when another request meets a refusal there: once the owner allowed that one, the next "
+                                "request still waits out the rest")
+def _(folder):
+    with S.services(folder) as entries:
+        S.service_entry(entries, "down.test")["limited"] = {"when": "", "code": 429, "until": time.time() + 600, "seconds": 600.0}
+    S.keep_refusal(folder, "down.test", "captcha", "a page in the browser")
+    with S.services(folder) as entries:
+        left = S.allowed_again(entries["down.test"], entries["down.test"]["refused"]["id"], {"words": "solved"})
+    sites = Sites(folder, [b"page"])
+    try:
+        got = sites.get(ONE, site=True)
+    finally:
+        S._paused.clear()
+    return left is None and got == [b"page"] and 590 < sites.asked[0][0] < 700
+
+
+class Batch:
+    """Saves of a links file whose works are not looked up: each only does what work says, and how many did so at once is counted."""
+
+    def __init__(self, folder: Path, count: int, work=lambda value: None, limit: int = 5):
+        self.work, self.lock, self.now, self.most = work, threading.Lock(), 0, 0
+        with mock.patch.object(S, "save_study", self.save), mock.patch.object(S, "SAVERS", limit), mock.patch.object(S, "prefetch_arxiv", lambda ids: {}):
+            self.results = S._save_linked({"10.5555/batch.{0}".format(n): [] for n in range(count)}, folder / "store", True)
+
+    def save(self, value: str, *_, **__) -> str:
+        with self.lock:
+            self.now += 1
+            self.most = max(self.most, self.now)
+        try:
+            time.sleep(0.01)
+            return self.work(value) or value
+        finally:
+            with self.lock:
+                self.now -= 1
+
+
+@check("savers_bounded", "a long links file is saved with no more threads at once than SAVERS, while its requests to arXiv are answered by the thread that "
+                         "started it; one that gets no more threads goes on with those it has, or with none")
+def _(folder):
+    here, start, given = threading.get_ident(), threading.Thread.start, []
+
+    def few(thread) -> None:   # the system gives two threads in all, and then none until the end
+        if len(given) == 2:
+            raise RuntimeError("can't start new thread")
+        given.append(thread)
+        start(thread)
+
+    def none(thread) -> None:
+        raise RuntimeError("can't start new thread")
+    whole = Batch(folder, 40, lambda value: S.in_browser_thread(threading.get_ident))
+    with mock.patch.object(threading.Thread, "start", few):
+        short = Batch(folder, 12)
+    with mock.patch.object(threading.Thread, "start", none):
+        alone = Batch(folder, 6)
+    return (2 <= whole.most <= 5 and [saved for _, saved, why in whole.results if not why] == [here] * 40 and S.SAVERS == 100
+            and [len(batch.results) for batch in (short, alone)] == [12, 6] and all(saved == value for value, saved, _ in short.results + alone.results)
+            and alone.most == 1 and short.most <= 2)
+
+
+@check("no_request_left_behind", "a request to arXiv that another thread makes just as a batch ends gets an answer that says so, and does not wait for ever")
+def _(folder):
+    told, outsiders = [], []
+
+    class Late:
+        """A queue whose last look, before the batch ends, comes just before the request."""
+
+        def __init__(self):
+            self.kept = queue.SimpleQueue()
+            self.put, self.get_nowait = self.kept.put, self.kept.get_nowait
+
+        def get(self, timeout: float):
+            time.sleep(0.01)
+            raise queue.Empty
+
+        def empty(self) -> bool:
+            return S._browser_jobs[0] is not None or self.kept.empty()
+    made = []
+
+    def outside() -> None:
+        try:
+            told.append(S.in_browser_thread(lambda: "asked"))
+        except S.StudyError as err:
+            told.append(err)
+
+    def work(value: str) -> None:
+        outsiders.append(threading.Thread(target=outside, daemon=True))
+        outsiders[0].start()
+        while made[0].kept.empty():
+            time.sleep(0.01)
+    with mock.patch.object(S, "queue", mock.Mock(SimpleQueue=lambda: made.append(Late()) or made[-1], Empty=queue.Empty)):
+        Batch(folder, 1, work)
+    outsiders[0].join(5)
+    return not outsiders[0].is_alive() and len(told) == 1 and isinstance(told[0], S.StudyError) and "ask again" in str(told[0]) and S._browser_jobs[0] is None
+
+
+@check("copy_checked_again", "a copy found while another save corrects the study's title must match the title of now: one that does is kept without a second "
+                             "request, and another work's is not")
+def _(folder):
+    seen = []
+    for number, title in enumerate(("Reviews that Teach", "Defects Nobody Reports")):
+        place = folder / str(number)
+        place.mkdir()
+        site, asked = Audited(place), []
+        site.records = [support.openalex(4000000001, "Reviews That Teach", ["Ada Stone", "Ben Ruiz"], "2020-05-01", "10.5555/reviews", ("https://a.test/1",))]
+        site.run("10.5555/reviews", "--field", "computer_science/software", "--no-document")
+
+        def fetched(label, url, want, declared=None, title=title, site=site, asked=asked):
+            asked.append(url)
+            if len(asked) == 1:
+                S.save_study("10.5555/reviews", site.store, title=title, want_document=False)
+            return ("pdf", GOOD), ""
+        with mock.patch.object(S, "fetch_document", fetched):
+            code, _, err = site.run("10.5555/reviews")
+        record = json.loads(next(site.store.rglob("*.study.json")).read_text(encoding="utf-8"))
+        seen.append((code, record["title"], bool(record["document"]), len(asked), "not the study" in json.dumps(record.get("document_search", ""))))
+    return seen == [(0, "Reviews that Teach", True, 1, False), (0, "Defects Nobody Reports", False, 2, True)]
 
 
 def audit_answer(*numbers: int) -> dict:
@@ -328,7 +452,7 @@ def _(folder):
 
 
 @check("audit_stops_with_the_site", "--audit ends at the first study that the site does not answer for, keeps the earlier answers, and the next "
-                                    "run goes on with that study")
+                                    "run goes on with the others and then with that study")
 def _(folder):
     site = Audited(folder, 3)
     site.answers["10.5555/reviews.2"] = audit_answer(9)
@@ -346,8 +470,24 @@ def _(folder):
     site.run("--audit")
     return (code == 1 and asked == ["10.5555/reviews.1", "10.5555/reviews.2"] and "1 left" in err and "stopped answering: HTTP 503" in err
             and [f["id"] for f in record["audit"]["findings"]] == [9] and record["audit"]["unanswered"]["checked"] == "2026-12-26"
-            and later[0] == 0 and went_on == ["10.5555/reviews.2", "10.5555/reviews.3"] and site.asked == ["10.5555/reviews.1"] and "no longer listed: Finding 9" in later[1]
+            and later[0] == 0 and went_on == ["10.5555/reviews.3", "10.5555/reviews.2"] and site.asked == ["10.5555/reviews.1"]
+            and "no longer listed: Finding 9" in later[1]
             and "unanswered" not in site.held(2)[0]["audit"])
+
+
+@check("audit_stops_unreadable", "--audit ends with exit code 1 at an answer that cannot be read, and the next run asks about every other study before the one "
+                                 "that got it")
+def _(folder):
+    site = Audited(folder, 4)
+    for number in (1, 2, 3, 4):
+        site.run("10.5555/reviews.{0}".format(number), "--field", "computer_science/software", today="2026-12-01")
+    site.answers["10.5555/reviews.2"] = S.study_audit.Unreadable("another form than before")
+    first, asked = site.run("--audit"), list(site.asked)
+    second, then = site.run("--audit"), list(site.asked)
+    third = site.run("--audit")
+    return (first[0] == second[0] == third[0] == 1 and asked == ["10.5555/reviews.1", "10.5555/reviews.2"] and "2 left" in first[2]
+            and then == ["10.5555/reviews.3", "10.5555/reviews.4", "10.5555/reviews.2"] and site.asked == ["10.5555/reviews.2"]
+            and "another form than before" in first[2] and site.held(2)[0]["audit"]["result"] == "none listed")
 
 
 @check("audit_refusals", "--audit names a study that is not in the store, an address that is no ID and an option it does not take, and asks nothing")
@@ -375,7 +515,7 @@ def _(folder):
             got = [S.audit_get("https://audit.science/rpc/x"), S.audit_get("https://audit.science/rpc/x")]
     finally:
         S.use_store(None)
-    starts = [moved for moved, _ in sites.asked]
+    starts = [when for when, _ in sites.asked]
     return (S.AUDIT_INTERVAL == 1.0 and got == [b"one", b"two"] and len(starts) == 3 and starts[1] - starts[0] > 0.9
             and starts[2] - starts[1] > 2.9)
 

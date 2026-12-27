@@ -93,6 +93,19 @@ def self_test(folder: Path, expect: P.Expect) -> None:
            and data["settings"][V.WINDOWS_TERMINAL_ENV]["PROJECT_TERMINAL_ROOT"] == "${workspaceFolder:Sample}",
            f"an interpreter named through a folder without a name of its own is followed, and the entry stays ({status}, {lines[-2:]})")
 
+    # Without a name, ${workspaceFolder} is the workspace's only folder; with two, nothing says which one it is.
+    outcomes = []
+    for name, more in (("single", []), ("several", [{"name": "Other", "path": "."}])):
+        root = P.sample_project(folder / name, {"python.defaultInterpreterPath": "${workspaceFolder}/.venv"})
+        P.I.stand_in_venv(root / ".venv")
+        path = root / P.DEFAULT_WORKSPACE
+        path.write_bytes(P.I.json_bytes({**P.read_json(path), "folders": [*P.read_json(path)["folders"], *more]}))
+        status, _ = P.attempt(build, root, parse_args(["--plain"]))
+        given, _ = P.attempt(build, root, parse_args(["--plain", "--venv", ".venv"]))
+        outcomes.append((status, given, P.read_json(path)["settings"]["python.defaultInterpreterPath"]))
+    expect("only_folder", outcomes == [(0, 0, "${workspaceFolder}/.venv"), (2, 2, "${workspaceFolder}/.venv")],
+           f"a venv named through ${{workspaceFolder}} is found in a workspace with one folder, and never guessed in one with two {outcomes}")
+
     root = P.sample_project(folder / "unlisted")
     source = root.parent / "Source"
     source.mkdir()

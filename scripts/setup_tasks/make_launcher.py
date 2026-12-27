@@ -35,6 +35,9 @@ def code_exe(launcher: Path) -> str | None:
 def build(root: Path, args: argparse.Namespace) -> Any:
     workspace = P.workspace_file(root, args.workspace)
     temp = P.V.project_path(root, args.temp_folder)
+    taken = next((place for place in (temp, *temp.parents) if os.path.lexists(place)), None)   # the launcher makes the folders below it
+    if taken is not None and not taken.is_dir():
+        raise P.I.SetupError(f"{taken} is a file where Claude Code's temp folder must be; move it, or give another folder with --temp-folder")
     launcher = f"open_{P.shown_name(root, args.name_prefix)}_vscode.cmd"
     plan = P.I.Plan(root=root)
     P.I.plan_launcher(plan, {
@@ -78,6 +81,16 @@ def self_test(folder: Path, expect: P.Expect) -> None:
     expect("percent_kept", status == 0 and r"_workspace\notes%%TEMP%%.code-workspace" in text and r"work\50%%OFF%%" in text
            and (os.name != "nt" or f'"{odd}" "{marked / "work" / "50%OFF%"}"' in shown),
            f"a % in the workspace's or the temp folder's name reaches VS Code as it is {shown.strip()}")
+    blocked = P.sample_project(folder / "blocked")
+    (blocked / "work").write_text("mine", encoding="utf-8")
+    first, lines = P.attempt(build, blocked, parse_args([]))
+    (blocked / "work").unlink()
+    (blocked / "work").mkdir()
+    (blocked / "work" / "temp").write_text("mine", encoding="utf-8")
+    second, _ = P.attempt(build, blocked, parse_args([]))
+    other, _ = P.attempt(build, blocked, parse_args(["--temp-folder", "work/other/deep"]))
+    expect("temp_folder_taken", (first, second, other) == (2, 2, 0) and "--temp-folder" in "\n".join(lines) and not (blocked / "work" / "other").exists(),
+           f"a file at the temp folder's place, or above it, is refused with nothing written, and a missing folder is not {(first, second, other)}")
     prefixed = root.rename(root.with_name("Mine_Sample"))
     (prefixed / launcher).unlink()
     status, _ = P.attempt(build, prefixed, parse_args(["--name-prefix", "Mine_"]))

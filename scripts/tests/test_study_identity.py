@@ -77,5 +77,14 @@ def _(folder):
     return (named["verdict"], named["id"]) == ("match", "same") and unnamed["verdict"] == own["verdict"] == "unsure"
 
 
+@check("repository_hosts", "only arXiv's and SSRN's own hosts make a copy a preprint, not another name that ends with theirs")
+def _(folder):
+    front = {"text": "Journal of Reviews, Volume 3, Issue 2, pages 1-9. Published 2020. " * 3, "arxiv": [], "dois": []}
+    versions = [S.version_of(front, address) for address in (
+        "https://arxiv.org/pdf/2609.1", "https://export.arxiv.org/pdf/2609.1", "http://www.SSRN.com/a", "https://papers.ssrn.com:443/a",
+        "https://notarxiv.org/a", "https://my-ssrn.com/a", "https://host.test/arxiv.org", "https://arxiv.org.test/a", "")]
+    return versions[:4] == ["preprint"] * 4 and "preprint" not in versions[4:]
+
+
 if __name__ == "__main__":
     sys.exit(check.main())

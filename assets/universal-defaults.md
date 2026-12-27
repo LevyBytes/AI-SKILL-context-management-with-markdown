@@ -5,6 +5,7 @@ Project setup writes each rule below into the new project's `UNIVERSAL.md` throu
 - The safety rules outrank every other rule. <!-- {"type": "duty", "tags": ["design", "implementation", "runtime"], "topic": "safety", "subtopic": ["precedence"], "lint": "none"} -->
 - Ask the owner before every new install of any kind, and install nothing without the owner's yes. <!-- {"type": "duty", "tags": ["implementation", "runtime"], "topic": "safety", "subtopic": ["installs"], "lint": "none"} -->
 - When an action could harm the host machine or its environment, explain the risk to the owner and wait for the owner's decision before acting. <!-- {"type": "duty", "tags": ["implementation", "runtime"], "topic": "safety", "subtopic": ["risk"], "lint": "none"} -->
+- Every removal script or command given to the owner echoes each item just before deleting it, and stops as soon as any key is pressed, not only Ctrl+C. <!-- {"type": "duty", "tags": ["implementation", "runtime"], "topic": "safety", "subtopic": ["removals"], "lint": "none"} -->
 - Current owner instructions control; preserve settled decisions and concurrent work. <!-- {"type": "duty", "tags": ["runtime"], "topic": "scope", "subtopic": ["owner"], "lint": "none"} -->
 - Before acting, state the scope. <!-- {"type": "duty", "tags": ["design", "implementation", "runtime"], "topic": "scope", "subtopic": ["statement"], "lint": "none"} -->
 - Do not make uninformed decisions. <!-- {"type": "prohibition", "tags": ["design", "implementation"], "topic": "research", "subtopic": ["history"], "lint": "none"} -->

@@ -70,6 +70,8 @@ python scripts/self_improvement/research/studies/study_browser.py get --state <s
 | `LOOK YOURSELF: ...` | Search the web, or look at a page that the script could not read, with `open` and `press` |
 | `WAIT: ...` | A service refused, which waits for the owner's words, or was down in this run, which a later `get` asks again |
 
+When `get` was stopped after a file came, the next one offers that file and does not open its page again.
+
 For one page at a time, `open --work <n>` takes the queue's next step for that work, or `--address <URL>`. When the page has no control for its file that the script knows, it stays open: `look` lists what the window shows, `press --work <n> --control <name>` presses one and records what comes, and `study_queue.py outcome` ends the request when there is nothing to press. `tool <name> <JSON>` calls any tool of the server. An agent that drives the browser with the server's tools itself uses the queue's own commands, as [Study queue](study-queue.md#work-through-the-queue) lists them, and does what the next two sections and [A site that fails is tried once more](research-pacing.md#a-site-that-fails-is-tried-once-more) say.
 
 ## How a file comes
@@ -79,7 +81,7 @@ For one page at a time, `open --work <n>` takes the queue's next step for that w
 - **"Download is starting":** the file goes to Chrome's own download folder. When that is not the owner's folder, the script moves this one file there.
 - **A PDF that the site refuses to that fetch:** the script puts a link to the file on its page and clicks it, once, which downloads the file. When the site does not give it out that way either, the request is recorded as failed.
 - **No save window:** a window that asks where to save a file disrupts the owner. Never press the buttons of Chrome's PDF viewer or Ctrl+S, which open one. In a Chrome that is set to ask where to save each file, the script opens nothing and says what to ask the owner in chat.
-- **A page's own control:** press Download PDF, Open PDF in Browser or the like on the article's page. A control of the same name that leads to many addresses belongs to a list of other papers.
+- **A page's own control:** press Download PDF, Open PDF in Browser or the like on the article's page. A control of the same name that leads to many addresses belongs to a list of other papers. When a redirect or a control ends at a service that is stopped, the script presses nothing there and uses no file from it: the address waits for the owner's words like any other of that service.
 - **Bytes before the PDF:** an old file header can stand before `%PDF-`. Within the first 1,024 bytes the file counts as a PDF and is kept from its own start.
 
 ## At a human check
@@ -91,4 +93,4 @@ A page such as "Just a moment", "Verify you are human" or a CAPTCHA is a human c
 3. Stay connected, look about every five seconds, and take over the moment it is passed: `passed` opens the request again and gives the service back, without the owner's words. Never end the turn to wait, and never make the owner say that it was passed.
 4. Meanwhile go on with other sites in a second tab, and leave the tab with the check in front.
 
-`get` does all four, and `watch` only waits for the checks that are on. When a work got its copy elsewhere meanwhile, the script says that its check needs nobody any more. Offer no theory about why a check has not passed: it waits for the owner.
+`get` does all four, and `watch` only waits for the checks that are on. When a work got its copy elsewhere meanwhile, the script says that its check needs nobody any more. A check whose tab was closed counts as not passed, whatever file came meanwhile: the script names that file, and the service waits for the owner's words. Offer no theory about why a check has not passed: it waits for the owner.

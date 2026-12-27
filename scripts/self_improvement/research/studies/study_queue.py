@@ -735,12 +735,20 @@ def settle_stopped_requests(queue: Queue) -> None:
                     unopened(queue, made, "stopped", "the command ended before an answer came")
 
 
+def unoffered(work: dict) -> dict:
+    """The latest request of a work that brought a file which is on the disk and was not offered yet, as after a stop, or {}."""
+    offered = {offer["file"] for offer in work["offers"]}
+    return next((made for made in reversed(made_for(work, "requests")) if made.get("file") and made["file"] not in offered
+                 and Path(made["file"]).is_file()), {})
+
+
 def outcome(queue: Queue, work: dict, number: int, result: str, sign: Optional[str], note: str, at: Optional[str],
-            copies: tuple = (), versions: str = "") -> None:
+            copies: tuple = (), versions: str = "", file: Optional[Path] = None) -> None:
     """Record what one request showed. Its number, which request gave, keeps a late answer from ending a later request. at, the
     address the window ended at, says which service answered: after a redirect it is not the one that was asked. A request
     that the browser never opened, as after a stop before its page was given to it, can be made again. copies and versions are
-    the addresses that a search showed for this very work: its copies, and the list of all its versions."""
+    the addresses that a search showed for this very work: its copies, and the list of all its versions. file is the one that a
+    download brought, which is still to be offered."""
     if not 0 < number <= len(work["requests"]):
         raise QueueError("Work {0} has no request {1}.".format(work["n"], number))
     waiting = work["requests"][number - 1]
@@ -772,6 +780,8 @@ def outcome(queue: Queue, work: dict, number: int, result: str, sign: Optional[s
         unopened(queue, waiting, result, note)
         return
     service = fetch.service_of(landed) if landed else waiting["service"]
+    if file is not None:
+        waiting["file"] = Path(os.path.abspath(file)).as_posix()
     answered(queue, waiting, result, note, landed)
     if not_loaded:
         waiting["at"] = at.strip()
@@ -799,7 +809,8 @@ def outcome(queue: Queue, work: dict, number: int, result: str, sign: Optional[s
 def passed(queue: Queue, work: dict, number: int) -> dict:
     """The human check that a request met was passed in the browser window, which now shows what lies behind it: the service goes
     on, for every queue on the store, and the request is open again, so that its outcome is what the window shows. Only the refusal
-    of this very request ends so, and only a check: anything else that a service refuses waits for the owner's words."""
+    of this very request ends so, and only a check: anything else that a service refuses waits for the owner's words. While another
+    refusal still stops the service, the request stays refused and nothing of its page is used: it is asked again afterwards."""
     if not 0 < number <= len(work["requests"]):
         raise QueueError("Work {0} has no request {1}.".format(work["n"], number))
     made = work["requests"][number - 1]
@@ -815,13 +826,13 @@ def passed(queue: Queue, work: dict, number: int) -> dict:
         if stop and fetch.refusal_id(stop) != made["key"]:
             raise QueueError("{0} refused another request at {1} ({2}: {3}), refusal {4}, which waits for the owner.".format(
                 service, stop["when"], stop["sign"], stop["note"], fetch.refusal_id(stop)))
-        for past in entry.get("refusals") or []:
-            past.setdefault("allowed", {"when": now(), "words": "the check was passed in the browser window",
-                                        "queue": queue.path.absolute().as_posix()})
-        if stop:
-            entry["refused"] = None
+        left = fetch.allowed_again(entry, made["key"], {"when": now(), "words": "the check was passed in the browser window",
+                                                        "queue": queue.path.absolute().as_posix()}) if stop else None
         fetch._stopped.pop(service, None)
     event(work, "script", "the human check of {0} was passed in the browser window".format(service))
+    if left:
+        queue.save()
+        return made
     for key in ("sign", "at", "ended", "answered"):
         made.pop(key, None)
     # A second check on the way is a refusal of its own, so the request goes on under a new ID.
@@ -853,6 +864,10 @@ def offer(queue: Queue, work: dict, file: Path, source: str, version: Optional[s
     data = fetch.read_checked(Path(file), None)   # a PDF from its own start, as the store keeps it
     problem = fetch.unfinished(Path(file).name, data)
     if problem:
+        for made in work["requests"]:   # its address is opened again instead
+            if made.get("file") == Path(os.path.abspath(file)).as_posix():
+                del made["file"]
+        queue.save()
         raise QueueError("{0} is {1}; nothing was saved.".format(Path(file).name, problem))
     digest = fetch.sha256_bytes(data)
     record = {"title": work["title"], "authors": work["authors"], "published": work.get("published") or work["year"],
@@ -1058,23 +1073,23 @@ def decide(queue: Queue, work: dict, number: int, words: str, then: str) -> None
     queue.save()
 
 
-def allow(queue: Queue, service: str, refusal: str, words: str) -> None:
-    """The owner lets requests go to a service again after the refusal with this ID, the one the owner was shown. A later
-    refusal, from any queue on the store, stays. Every project on the store gets the service back, so the record names the queue
-    that the words were given in."""
+def allow(queue: Queue, service: str, refusal: str, words: str) -> str:
+    """The owner lets requests go to a service again after the refusal with this ID, the one the owner was shown. Any other one that
+    nobody allowed yet, from any queue on the store, stays and is returned as why the service is still stopped, else "". Every
+    project on the store gets the service back, so the record names the queue that the words were given in."""
     with fetch.services(queue.store) as entries:
         entry = entries.get(service) or {}
         stop = entry.get("refused")
         if not stop:
             raise QueueError("{0} is not stopped.".format(service))
-        if fetch.refusal_id(stop) != refusal:
+        if refusal not in [fetch.refusal_id(one) for one in (*entry["refusals"], stop) if not one.get("allowed")]:
             raise QueueError("{0} refused a request at {1} ({2}: {3}), refusal {4}, so the owner's words about another refusal do "
                              "not allow it; show the owner this one.".format(
                                  service, stop["when"], stop["sign"], stop["note"], fetch.refusal_id(stop)))
-        for past in entry["refusals"]:
-            past.setdefault("allowed", {"when": now(), "words": words, "queue": queue.path.absolute().as_posix()})
-        entry["refused"] = None
+        left = fetch.allowed_again(entry, refusal, {"when": now(), "words": words, "queue": queue.path.absolute().as_posix()})
         fetch._stopped.pop(service, None)   # what this process met before counts no more either
+    return "{0} refused another request at {1} ({2}: {3}), refusal {4}".format(
+        service, left["when"], left["sign"], left["note"], fetch.refusal_id(left)) if left else ""
 
 
 def close(queue: Queue, work: dict, state: str, why: str) -> None:
@@ -1119,6 +1134,9 @@ def step_of(queue: Queue, work: dict, tried: frozenset = frozenset()) -> dict:
     if not work["id"]:
         return {"do": "look", "text": "search for it in the browser{0}, and start it with --id once its ID is known".format(
             "" if searched(work) else ", no search answered yet")}
+    kept = unoffered(work)
+    if kept and not queue.closed(work.get("waits")):
+        return {"do": "offer", "text": "offer {0}, which came from {1}".format(kept["file"], kept.get("at") or kept["address"])}
     if work["state"] == "found":
         last, why = work["offers"][-1] if work["offers"] else {}, queue.closed(work.get("waits"))
         if why:
@@ -1183,7 +1201,7 @@ def steps_of(queue: Queue, only: tuple = (), tried=()) -> tuple:
             waits.append((work, step["wait"]))
         elif step:
             entry = entries.get(fetch.service_of(step["address"])) or {} if step.get("address") else {}
-            ready.append(((STEP_ORDER[step["do"]], max(0.0, (entry.get("next_at") or 0.0) - moment), place), work, step))
+            ready.append(((STEP_ORDER[step["do"]], max(0.0, fetch.free_at(entry) - moment), place), work, step))
     return [(work, step) for _, work, step in sorted(ready, key=lambda item: item[0])], waits
 
 
@@ -1382,8 +1400,10 @@ def run_command(args) -> None:
         elif args.command == "outcome":
             outcome(queue, work, args.request, args.result, args.sign, args.note, args.at, tuple(args.copy), args.versions)
         elif args.command == "passed":
-            passed(queue, work, args.request)
-            print("record what the window shows now as the outcome of --work {0} --request {1}".format(work["n"], args.request))
+            made = passed(queue, work, args.request)
+            print("record what the window shows now as the outcome of --work {0} --request {1}".format(work["n"], args.request)
+                  if made["outcome"] is None else "STILL STOPPED: {0}. Use nothing of the page.".format(
+                      queue.refused(fetch.service_of(made.get("at") or made["address"]))))
         elif args.command == "choose":
             choose(queue, work, args.address, args.why)
         elif args.command == "offer":
@@ -1398,8 +1418,9 @@ def run_command(args) -> None:
         elif args.command == "decide":
             decide(queue, work, args.question, args.words, args.then)
         elif args.command == "allow":
-            allow(queue, args.service, args.refusal, args.words)
-            print("requests may go to {0} again".format(args.service))
+            left = allow(queue, args.service, args.refusal, args.words)
+            print("STILL STOPPED: {0}; show the owner that one too.".format(left) if left else "requests may go to {0} again".format(
+                args.service))
         elif args.command == "interval":
             low, high = args.seconds
             if not 0 < low <= high:
@@ -1886,13 +1907,15 @@ def run_self_test(work: Path) -> int:
             cli(other, "outcome", "--work", 1, "--result", "refused", "--sign", "unusual-traffic", "--note", "blocked")
         late = cli(folder, "allow", "--service", "google", "--refusal", shown["id"], "--words", "solved it")
         still = stop()
-        named = still["id"] in late[2] and still["id"] in cli(folder, "status")[1]
+        unknown = cli(folder, "allow", "--service", "google", "--refusal", "never", "--words", "that one")
+        named = all(still["id"] in text for text in (late[1], unknown[2], cli(folder, "status")[1]))
         done = cli(folder, "allow", "--service", "google", "--refusal", still["id"], "--words", "both are solved")
         again = cli(folder, "allow", "--service", "google", "--refusal", still["id"], "--words", "once more")
         refusals = fetch.read_services(store)["google"]["refusals"]
-        return (late[0] == 1 and named and still["sign"] == "unusual-traffic" and still["when"] == shown["when"] and done[0] == 0
+        return (late[0] == 0 and unknown[0] == 1 and "STILL STOPPED" in late[1] and named
+                and still["sign"] == "unusual-traffic" and still["when"] == shown["when"] and done[0] == 0
                 and {r["allowed"]["queue"] for r in refusals} == {(folder / "queue.json").absolute().as_posix()}
-                and stop() is None and [r["allowed"]["words"] for r in refusals] == ["both are solved"] * 2
+                and stop() is None and [r["allowed"]["words"] for r in refusals] == ["solved it", "both are solved"]
                 and again[0] == 1 and "is not stopped" in again[2])
 
     @check("allow_without_queue", "a stop that study_fetch.py met on its own is allowed with the store's folder and a queue file "

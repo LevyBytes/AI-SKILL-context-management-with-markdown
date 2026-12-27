@@ -80,8 +80,8 @@ def controls(*names: str) -> str:
 class Window(S.Browser):
     """A window whose pages come from a dict: address to {title, text, status, pdf, snapshot, press: {ref: address}, attach}.
     pdf shows a file, attach downloads one into Chrome's own folder, new opens a control's page in another tab, and dead gives no
-    page. once is a PDF that the site gives out a second time only to the page's own link, or with once: False not at all. A value can be
-    a list, one page for each look, the last one for all later ones."""
+    page. to is where a redirect leads. once is a PDF that the site gives out a second time only to the page's own link, or with
+    once: False not at all. A value can be a list, one page for each look, the last one for all later ones."""
 
     def __init__(self, folder: Path, site: dict):
         super().__init__(folder / "state", folder / "downloads")
@@ -107,7 +107,7 @@ class Window(S.Browser):
             file.write_bytes(page["attach"])
             os.utime(file, (time.time(), time.time()))
             return "Error: browserBackend.callTool: page.goto: Download is starting"
-        self.open_tabs[self.front] = ERROR if isinstance(page, dict) and page.get("dead") else address
+        self.open_tabs[self.front] = ERROR if isinstance(page, dict) and page.get("dead") else isinstance(page, dict) and page.get("to") or address
         return "### Page\n- Page URL: " + address
 
     def call(self, tool: str, seconds: float = 90, **asked) -> tuple:
@@ -464,6 +464,121 @@ def _(folder):
     return (ended == 0 and len(pair.said("ASK THE OWNER")) == 2 and [pair.work(n)["state"] for n in (1, 2)] == ["saved", "saved"] and alone == 0 and room.work()["state"] == "saved" and len(room.said("work 1 has its outcome from elsewhere")) == 1
             and needed == 3 and not both.said("work 1 has its outcome from elsewhere") and after == 0 and both.work(2)["state"] == "saved"
             and both.outcomes()[0] == (JOURNAL, "answered"))
+
+
+@check("check_tab_closed", "a check whose tab was closed counts as not passed, whatever file came meanwhile: its service stays stopped, the file stays "
+                           "where it is, and the script names it")
+def _(folder):
+    seen = []
+    for name, data in (("notes.txt", b"mine"), ("reviews.pdf", GOOD), ("", b"")):
+        place = folder / (name or "none")
+        place.mkdir()
+        room = Room(place, {JOURNAL: CHECK, SCHOLAR: {"title": "Google Scholar"}}, reviews(JOURNAL))
+
+        def owner(room, name=name, data=data, done=[]):
+            if room.said("ASK THE OWNER") or len(room.window.open_tabs) > 1 and room.moved > 60 and not room.window.site.get("closed"):
+                room.window.site["closed"] = {}
+                room.window.open_tabs, room.window.front = ["about:blank"], 0
+                if name:
+                    (room.window.chrome / name).write_bytes(data)
+                    os.utime(room.window.chrome / name, (time.time(), time.time()))
+        room.on_sleep = owner
+        room.get(200)
+        closed, entry = room.said("the tab with the check of work 1 is closed"), fetch.read_services(room.store)["journal.example"]
+        seen.append((len(closed), bool(entry["refused"]), room.work()["state"], room.outcomes()[0], not name or (room.window.chrome / name).is_file(),
+                     name in closed[0] if closed else None, bool(closed) and "when it is the study" in closed[0]))
+    return seen == [(1, True, "searching", (JOURNAL, "refused"), True, True, bool(name)) for name in ("notes.txt", "reviews.pdf", "")]
+
+
+@check("other_refusal_stays", "a check that was passed while an older refusal still stops its service is told, and nothing of its page is used until the owner "
+                              "allows that one; then its address is opened again")
+def _(folder):
+    room = Room(folder, {JOURNAL: CHECK, SCHOLAR: {"title": "Google Scholar"}}, reviews(JOURNAL))
+    real = S.study_queue.outcome
+
+    def overtaken(queue, work, number, result, *rest, **more):
+        if result == "refused" and "journal.example" not in fetch.read_services(room.store).get("journal.example", {}).get("refusals", []):
+            with contextlib.suppress(StopIteration):
+                next(iter_once)
+                fetch.keep_refusal(room.store, "journal.example", "http-403", "another queue", "older")
+        real(queue, work, number, result, *rest, **more)
+    iter_once = iter([1])
+    with mock.patch.object(S.study_queue, "outcome", overtaken):
+        first = room.get(20)
+    room.window.site[JOURNAL] = {"pdf": GOOD}
+    room.get(20)
+    told, state, refused = room.said("work 1: the check was passed, but"), room.work()["state"], fetch.read_services(room.store)["journal.example"]["refused"]
+    with room.clock():
+        S.study_queue.main(["allow", "--queue", str(room.file), "--service", "journal.example", "--refusal", "older", "--words", "go on"])
+    room.later()
+    return (first == 3 and len(told) == 1 and "refusal older" in told[0] and state == "searching" and refused["id"] == "older"
+            and room.work()["state"] == "saved" and room.window.opened.count(JOURNAL) == 2)
+
+
+@check("led_to_a_stopped_service", "nothing is pressed on, or saved from, a page that a redirect or a control led to at a stopped service; its address waits "
+                                   "for the owner like any other there, and is opened once the owner allowed it")
+def _(folder):
+    seen, there = [], "https://library.example/reviews.pdf"
+    page = {"title": "Reviews", "snapshot": controls("link Download PDF -> /reviews.pdf"), "press": {"c1": there}}
+    for name, site in (("file", {JOURNAL: {"to": there}, there: {"pdf": GOOD}}), ("page", {JOURNAL: {"to": LIBRARY}, LIBRARY: page, there: {"pdf": GOOD}}),
+                       ("pressed", {JOURNAL: {"title": "Reviews", "snapshot": controls("button Download PDF"), "press": {"c1": there}}, there: {"pdf": GOOD}}),
+                       ("led on", {JOURNAL: {"title": "Reviews", "snapshot": controls("button Download PDF"), "press": {"c1": LIBRARY}}, LIBRARY: page,
+                                   there: {"pdf": GOOD}})):
+        place = folder / name
+        place.mkdir()
+        room = Room(place, dict(site, **{SCHOLAR: {"title": "Google Scholar"}}), reviews(JOURNAL))
+        fetch.keep_refusal(room.store, "library.example", "http-403", "another queue", "older")
+        room.get()
+        before = (room.work()["state"], len(room.work()["offers"]), room.outcomes()[0], len(room.window.pressed),
+                  "is stopped, so nothing" in room.work()["requests"][0]["note"])
+        with room.clock():
+            S.study_queue.main(["allow", "--queue", str(room.file), "--service", "library.example", "--refusal", "older", "--words", "go on"])
+        room.later()
+        seen.append((before, room.work()["state"], room.window.opened.count(JOURNAL)))
+    return seen == [(("searching", 0, (JOURNAL, "nothing"), pressed, True), "saved", 1) for pressed in (0, 0, 1, 1)]
+
+
+@check("viewer_left_alone", "no control is pressed by itself in the tab of a PDF that could not be saved")
+def _(folder):
+    room = Room(folder, {JOURNAL: {"pdf": GOOD, "once": False, "snapshot": controls("button Download")},
+                         LIBRARY: {"title": "Reviews", "snapshot": controls("button Download PDF"), "press": {"c1": OTHER}},
+                         OTHER: {"pdf": GOOD, "once": False, "snapshot": controls("button Download")}}, reviews(JOURNAL, LIBRARY))
+    room.get()
+    return (room.window.pressed == ["Download PDF"] and [outcome for _, outcome in room.outcomes()[:2]] == ["failed", "failed"]
+            and "not give it out a second time" in room.work()["requests"][0]["note"])
+
+
+@check("stopped_before_the_offer", "a file that came before the run was stopped is offered by the next run, and its page is not opened again")
+def _(folder):
+    seen = []
+    for number, (holder, name) in enumerate(((S.Session, "save"), (S.study_queue, "choose"), (S.study_queue, "offer"))):
+        place = folder / str(number)
+        place.mkdir()
+        room = Room(place, {JOURNAL: {"pdf": GOOD}}, reviews(JOURNAL))
+        with contextlib.suppress(KeyboardInterrupt), mock.patch.object(holder, name, side_effect=KeyboardInterrupt):
+            room.get()
+        between = (room.work()["state"], len(room.work()["offers"]))
+        with room.clock():
+            S.study_queue.main(["next", "--queue", str(room.file)])
+        named = any(line.startswith("NEXT: offer ") and "reviews" in line for line in room.lines)
+        room.later()
+        seen.append((between[1], named, room.work()["state"], room.window.opened))
+    return seen == [(0, True, "saved", [JOURNAL])] * 3
+
+
+@check("limited_site_holds_up_nobody", "while a site that named a wait is not to be asked, the other works go on, and its own page follows after the wait")
+def _(folder):
+    room, seen = Room(folder, {JOURNAL: {"pdf": GOOD}, OTHER: {"pdf": DEFECTS}}, reviews(JOURNAL), defects(OTHER)), {}
+    with fetch.services(room.store) as entries:
+        fetch.service_entry(entries, "journal.example")["limited"] = {"when": "", "code": 429, "until": time.time() + 600, "seconds": 600.0}
+
+    def watched(room):
+        if room.work(2)["state"] == "saved":
+            seen.setdefault("other", room.moved)
+    room.on_sleep = watched
+    room.get()
+    fetch._paused.clear()
+    return room.window.opened == [OTHER, JOURNAL] and seen["other"] < 100 and room.moved > 590 and [room.work(n)["state"] for n in (1, 2)] == ["saved"] * 2
 
 
 @check("check_by_itself", "a check that passes by itself within ten seconds costs the owner nothing")

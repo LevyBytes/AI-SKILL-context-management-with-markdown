@@ -339,6 +339,7 @@ BROWSER_TIMEOUT = 90  # seconds an arXiv API request through the browser gets
 # Seconds between two downloads of a page or a PDF from the same site, chosen at random each time like a person who opens one
 # study after another there; on 2026-12-21 arXiv refused the fifth of a run of saves 18 to 25 s apart. Other sites wait for nothing.
 SITE_PAUSE = (25.0, 50.0)
+SAVERS = 100  # the most works of a links file that are saved at the same time, each in a thread of its own that mostly waits
 SITE_HOLD = 300.0  # the most seconds that a page or a file keeps its site to itself before its answer, as when its command was stopped
 TRY_AGAIN = 15.0  # the least seconds between a request that a site failed and its second try
 # Says whether a site is down for everyone. It needs the site's exact host name, www. included, and answers only in a browser.
@@ -994,6 +995,7 @@ _core_cache, _s2_cache, _openaire_cache = {}, {}, {}  # the platforms' answers b
 _batch = []  # the lowercase DOIs of a links file whose works are still being saved
 _batch_locks = {}  # by platform: one work asks for several, the others wait for its answer
 _browser_jobs = [None]  # while works are saved at the same time: (requests to arXiv, the thread that sends them)
+_jobs_lock = threading.Lock()  # so that no request is put there once nobody sends them any more
 
 
 def _blocked(err: OSError) -> bool:
@@ -1219,8 +1221,19 @@ def keep_refusal(root: Path, name: str, sign: str, note: str, key: Optional[str]
         entry = service_entry(entries, name)
         if any(refusal_id(past) == key for past in entry["refusals"]):
             return
-        entry["refused"], entry["limited"] = stop, None   # the latest one, which the owner is shown and allows
+        entry["refused"] = stop   # the latest one, which the owner is shown first; see allowed_again
         entry["refusals"].append(stop)
+
+
+def allowed_again(entry: dict, key: str, by: dict) -> Optional[dict]:
+    """End the refusal with this ID in a service's entry, by whom and how as by says it, and return the latest of the others that nobody
+    ended yet, which then stops the service, or None. Two requests that were on their way at once can each meet a refusal, and
+    the words about one say nothing of the other."""
+    for stop in entry["refusals"]:
+        if refusal_id(stop) == key:
+            stop.setdefault("allowed", by)
+    entry["refused"] = next((stop for stop in reversed(entry["refusals"]) if not stop.get("allowed")), None)
+    return entry["refused"]
 
 
 def refusal_id(stop: dict) -> str:
@@ -1301,6 +1314,17 @@ def limit_left(name: str, left: Optional[float] = None) -> float:
 def interval_of(root: Optional[Path], name: str) -> tuple:
     """The shortest and longest seconds between two pages or files from a site: the owner's for it, or SITE_PAUSE."""
     return tuple((root is not None and read_services(root).get(name) or {}).get("interval") or SITE_PAUSE)
+
+
+def free_at(entry: dict) -> float:
+    """When a page may be asked of a service next, as far as its entry tells: after the interval, the wait that the service named and the
+    page that it is busy with. take_turn decides; this only says which of several services is free first. A time further away than
+    its kind of wait can be is from before the clock was set back, which take_turn corrects, so it counts as now."""
+    now, limit, held = time.time(), entry.get("limited") or {}, entry.get("held") or {}
+    shortest, longest = entry.get("interval") or SITE_PAUSE
+    times = ((entry.get("next_at") or 0.0, max(longest, entry.get("longest") or 0.0)), ((entry.get("asked") or 0.0) + shortest, shortest),
+             (limit.get("until", 0.0), limit.get("seconds", 0.0)), (held.get("until", 0.0), SITE_HOLD))
+    return max(when if when <= now + most else now for when, most in times)
 
 
 def take_turn(root: Optional[Path], name: str, shortest: float, longest: Optional[float] = None,
@@ -1463,7 +1487,7 @@ def _request(url: str, label: str, accept: Optional[str] = None, limit: Optional
         hold = os.urandom(4).hex()
         site_turn(url, hold)
     while True:
-        trip, again, failed = types.SimpleNamespace(sites=[service_of(url)] if site else None, hold=hold, sent=0.0), False, False
+        trip, again, failed = types.SimpleNamespace(sites=[service_of(url)] if site else None, hold=hold, sent=0.0, left={}), False, False
         try:
             return _send(url, label, accept, limit, extra, timeout, data, trip)
         except Limited as err:
@@ -1493,7 +1517,8 @@ class Limited(Exception):
 def _send(url: str, label: str, accept: Optional[str], limit: Optional[int], extra: Optional[dict], timeout: float,
           data: Optional[bytes], trip: types.SimpleNamespace) -> Optional[tuple]:
     """One attempt of _request. trip goes along over each redirect: sites are the services asked for a page so far, None for a
-    platform's request, hold is as for take_turn, and sent is when the last one was asked, in time.monotonic's seconds."""
+    platform's request, hold is as for take_turn, sent is when the last one was asked, in time.monotonic's seconds, and left says by
+    service when a redirect led away from it."""
     check_service(url)
     request = urllib.request.Request(url, data=data, headers=dict(
         HEADERS, **({"Accept": accept} if accept else {}), **({"Content-Type": "application/json"} if data else {})))
@@ -1597,16 +1622,16 @@ def site_turn(url: str, hold: Optional[str] = None) -> None:
         _reserve([0.0, name], shortest, None, None, longest, hold)
 
 
-def hold_again(url: str, hold: Optional[str]) -> None:
+def hold_again(url: str, hold: Optional[str], left: float) -> None:
     """Keep a site to a page that a redirect brings back to it, until its answer and without a second wait. When another page has the
-    site by now, this one waits for its turn like any other."""
+    site by now, or had it since left, when the redirect led away from it, this one waits for its turn like any other."""
     name = service_of(url)
     if hold is None or name == "doi.org":
         return
     with services(current_store()) as entries:
         entry, now = service_entry(entries, name), time.time()
         held = entry.get("held")
-        taken = bool(held) and held["id"] != hold and held["until"] > now
+        taken = bool(held) and held["id"] != hold and held["until"] > now or (entry.get("asked") or 0.0) > left
         if not taken:
             entry["held"], entry["asked"] = {"id": hold, "until": now + SITE_HOLD}, max(entry.get("asked") or 0.0, now)
     if taken:
@@ -1717,11 +1742,13 @@ def browser_get(url: str, label: str = "arXiv", accept: Optional[str] = None, **
 def in_browser_thread(ask: Callable):
     """What ask returns or raises, run in the one thread that may use the headless browser: while works are saved at the same
     time, the one that started them (see _save_linked), else this one."""
-    if _browser_jobs[0] is None or _browser_jobs[0][1] == threading.get_ident():
-        return ask()
-    answer = concurrent.futures.Future()
-    _browser_jobs[0][0].put((ask, answer))
-    return answer.result()
+    with _jobs_lock:
+        jobs, thread = _browser_jobs[0] or (None, None)
+        elsewhere = jobs is not None and thread != threading.get_ident()
+        if elsewhere:
+            answer = concurrent.futures.Future()
+            jobs.put((ask, answer))
+    return answer.result() if elsewhere else ask()
 
 
 def arxiv_get(url: str, sleep: Optional[Callable] = None, clock: Optional[Callable] = None):
@@ -2121,7 +2148,7 @@ class UnrequestedRedirects(urllib.request.HTTPRedirectHandler):
     again but has no second turn."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        trip = getattr(req, "trip", None) or types.SimpleNamespace(sites=None, hold=None, sent=time.monotonic())
+        trip = getattr(req, "trip", None) or types.SimpleNamespace(sites=None, hold=None, sent=time.monotonic(), left={})
         limit_over(req.full_url, trip.sent)
         why = "" if is_arxiv_help(newurl) else unrequested(newurl)
         if why:
@@ -2136,8 +2163,9 @@ class UnrequestedRedirects(urllib.request.HTTPRedirectHandler):
                 _reserve([0.0, name], CROSSREF_INTERVAL, None, None)
             else:
                 site_ended(before, trip.hold)
+                trip.left[before] = time.time()
                 if name in trip.sites:
-                    hold_again(newurl, trip.hold)
+                    hold_again(newurl, trip.hold, trip.left[name])
                 else:
                     site_turn(newurl, trip.hold)
                 trip.sites.append(name)
@@ -2950,29 +2978,35 @@ def build_references(record: dict, openalex: Optional[dict], document: Optional[
             "count": len(entries), "references": entries}
 
 
-def audit_study(ids: dict) -> tuple:
-    """What Audit Science lists about a study, as study_audit.look_up gives it, and whether the site can be asked about another
-    one. That the site gives no answer is an answer too, so it never stops a save."""
+def audit_study(ids: dict) -> dict:
+    """What Audit Science lists about a study, as study_audit.look_up gives it. That the site gives no answer, or one that cannot be
+    read, is an answer too, so it never stops a save."""
     try:
-        return study_audit.look_up(ids, audit_get), True
-    except study_audit.Unreadable as err:
-        return {"result": "no answer", "why": str(err)}, True
-    except StudyError as err:
-        return {"result": "no answer", "why": str(err)}, not isinstance(err, (Unreached, Refused, Paused))
+        return study_audit.look_up(ids, audit_get)
+    except (study_audit.Unreadable, StudyError) as err:
+        return {"result": "no answer", "why": str(err)}
+
+
+def audit_open(folder: Path) -> bool:
+    """Whether the last check of a stored study got no answer."""
+    files = record_files(folder)
+    audit = (json.loads(files[0].read_text(encoding="utf-8")).get("audit") or {}) if len(files) == 1 else {}
+    return audit.get("result") == "no answer" or "unanswered" in audit
 
 
 def audit_store(root: Path, value: Optional[str] = None, today: Optional[str] = None, tell: Optional[Callable] = None) -> dict:
     """Ask Audit Science again about the stored study that value names or, without it, about every stored study without an answer of
-    today, and write each answer into its record and its summary's front matter; nothing else of a study changes. tell gets
-    (the summary's path in the store, the title, the audit entry, what changed) after each. Return how many were stored, asked
-    and left, and why the run ended early, if it did."""
+    today, and write each answer into its record and its summary's front matter; nothing else of a study changes. The first study that
+    gets no answer, or one that cannot be read, ends the run. Those whose last check ended so come last, so that one that never gets
+    an answer keeps no other from being asked about. tell gets (the summary's path in the store, the title, the audit entry, what
+    changed) after each. Return how many were stored, asked and left, and why the run ended early, if it did."""
     root, today = Path(root), today or time.strftime("%Y-%m-%d")
     check_store(root)
     tree = root / TREES["study"]
     with keeping_to(root):
         if value is None:
             with store_held(root):
-                folders = work_folders(tree)
+                folders = sorted(work_folders(tree), key=audit_open)
         else:
             identifier = parse_identifier(value)
             if identifier["type"] == "web":
@@ -2993,7 +3027,7 @@ def audit_store(root: Path, value: Optional[str] = None, today: Optional[str] = 
             earlier = record.get("audit") or {}
             if value is None and earlier.get("checked") == today and earlier["result"] != "no answer" and "unanswered" not in earlier:
                 continue
-            answer, asks_on = audit_study(record.get("ids") or {})
+            answer = audit_study(record.get("ids") or {})
             with store_held(root, write=True):
                 files = record_files(folder) if folder.is_dir() else []
                 now = json.loads(files[0].read_text(encoding="utf-8")) if len(files) == 1 else {}
@@ -3012,7 +3046,7 @@ def audit_store(root: Path, value: Optional[str] = None, today: Optional[str] = 
             done["asked"] += 1
             if tell is not None:
                 tell(summary.relative_to(root).as_posix(), now.get("title") or "", audit, study_audit.changes(earlier, audit))
-            if not asks_on:
+            if answer["result"] == "no answer":
                 done["left"] += len(folders) - place - 1
                 done["why"] = (audit.get("unanswered") or audit)["why"]
                 break
@@ -3617,6 +3651,18 @@ def _save_one(value: str, out_dir: Path, answers: dict, field: Optional[str] = N
                       for label, url in html_urls + pdf_urls + list(links) if not unused(url)]
             record["document"] = ""
         else:
+            # A copy found for an earlier try was compared with the record as it was then. When another save has corrected that since,
+            # the copy must match the record of now, or the search starts again.
+            compared = json_text([record.get(key) for key in ("title", "authors", "published", "ids")])
+            if "document" in answers and answers["compared"] != compared:
+                copy, searched, _ = answers["document"]
+                verdict = check_identity(record, copy[1], copy[2]) if copy else {"verdict": ""}
+                if verdict["verdict"] == "match":
+                    answers["document"] = (copy, searched, {"found": verdict})
+                else:
+                    del answers["document"]
+                    answers.pop("references", None)   # they can come from the copy
+            answers["compared"] = compared
             found, searched, checked = once("document", lambda: (*find_document(
                 record["ids"], arxiv_meta, openalex, links, record, found_check), found_check))
             tried += searched
@@ -3674,7 +3720,7 @@ def _save_one(value: str, out_dir: Path, answers: dict, field: Optional[str] = N
         record.pop("audit", None)
     elif not plan:
         earlier = record.get("audit")
-        record["audit"] = study_audit.keep(earlier, once("audit", lambda: audit_study(record["ids"]))[0], today)
+        record["audit"] = study_audit.keep(earlier, once("audit", lambda: audit_study(record["ids"])), today)
         audit_changes = study_audit.changes(earlier, record["audit"])
 
     files = {f["name"]: f for f in record.get("files", [])}
@@ -3815,7 +3861,7 @@ def read_links(path: Path) -> dict:
 
 
 def save_linked(path: Path, out_dir: Path, plan: bool = False) -> list:
-    """Save every work a links file names with its links (see save_study), all at the same time, so that a work waits only for
+    """Save every work a links file names with its links (see save_study), up to SAVERS at the same time, so that a work waits only for
     the services it needs itself. A platform is asked about several of their DOIs in one request (see batched), and arXiv about
     all their records first. Return [(ID, result or None, why it failed or "")], the works already stored first; one failure
     never stops the rest, and once arXiv refuses, the works that need it name the refusal without asking arXiv again."""
@@ -3844,14 +3890,31 @@ def _save_linked(entries: dict, root: Path, plan: bool) -> list:
                 _batch.remove(dois[value])
     # A thread for each work: most of them only wait for a service, and those that wait for one hold up no other. They end with
     # the command, also when it is stopped. arXiv's requests come back to this thread, the only one its browser answers.
-    savers = [threading.Thread(target=save, args=(value,), daemon=True) for value in results]
-    jobs = queue.SimpleQueue()
-    _batch[:], _browser_jobs[0] = dois.values(), (jobs, threading.get_ident())
+    waiting, savers, jobs = list(results), [], queue.SimpleQueue()
+
+    def start_savers() -> None:
+        """Start the next works, as many as may run beside those that still do. When the system gives no thread, they start once one
+        of those has ended, or, when none runs, one after the other in this thread."""
+        savers[:] = [saver for saver in savers if saver.is_alive()]
+        while waiting and len(savers) < SAVERS:
+            saver = threading.Thread(target=save, args=(waiting[0],), daemon=True)
+            try:
+                saver.start()
+            except RuntimeError:
+                if savers:
+                    return
+                save(waiting.pop(0))
+            else:
+                savers.append(saver)
+                waiting.pop(0)
+    _batch[:] = dois.values()
+    with _jobs_lock:
+        _browser_jobs[0] = (jobs, threading.get_ident())
     try:
-        for saver in savers:
-            saver.start()
+        start_savers()
         prefetch_arxiv([ident["value"] for ident in idents.values() if ident["type"] == "arxiv"])
-        while any(saver.is_alive() for saver in savers) or not jobs.empty():
+        while waiting or savers or not jobs.empty():
+            start_savers()
             with contextlib.suppress(queue.Empty):
                 ask, answer = jobs.get(timeout=0.1)
                 try:
@@ -3859,7 +3922,10 @@ def _save_linked(entries: dict, root: Path, plan: bool) -> list:
                 except Exception as err:
                     answer.set_exception(err)
     finally:
-        _browser_jobs[0] = None
+        with _jobs_lock:   # another thread of the program can have asked just now
+            _browser_jobs[0] = None
+            while not jobs.empty():
+                jobs.get_nowait()[1].set_exception(Unreached("arXiv was not asked: the saves whose browser asks it have ended; ask again."))
         _batch.clear()
     return list(results.values())
 

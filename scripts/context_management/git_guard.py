@@ -13,7 +13,8 @@ variables set first, wrappers such as xargs and sudo, and text handed to another
 behind a wrapper. A program or an option in a variable, such as $g, ${g}t or $options, is followed when the line sets the
 variable, by an assignment or a loop, and becomes the arguments that the shell makes of it: Bash splits $o at its spaces
 and keeps "$o" whole, or splits it where the line's IFS says, and PowerShell hands on a string whole and a list item by
-item. Every value that the line gives a variable is checked, after what Bash does to it, as in ${o,,} or ${o%/*}. A
+item. Every value that the line gives a variable is checked, after what Bash does to it, as in ${o,,} or ${o%/*}. A value is
+worked out where it is set, so g=${g}t adds to what g held before, and in Bash g and G are two variables. A
 program that a substitution works out, such as $(command -v git), is refused. A variable that makes Git or gh run
 another program, such as GIT_PAGER, is refused when Git or gh gets it. Text that only mentions git, in quotes, a comment
 or another program's argument, is not a command and passes.
@@ -140,7 +141,12 @@ PART = re.compile(r"\\.|\$?'(?:(?<=\$')(?:[^'\\]|\\.)*|[^']*)'|\"(?:[^\"\\]|\\.)
                   r"\$\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|[^\s;|&<>()]", re.S)
 BETWEEN = re.compile(r"(?:([a-zA-Z])\.\.([a-zA-Z])|(-?\d+)\.\.(-?\d+))(?:\.\.(-?\d+))?")   # Bash's {a..c} and {1..9..2}, without the brackets
 # A variable that is a part of a word or changed, as in ${g}t, or one that says how values split or join.
-GLUED = re.compile(r"\w\$|\$\w+\$|\$\{[\w:]+\}[\w$]|\$\{[^}]*[^\w:}]|\$\{\w+:\d|\bIFS=|\$(?:\w+:)?OFS\b", re.I)
+GLUED = re.compile(r"\w\$|\$\w+\$|\$\{[\w:]+\}[\w$]|\$\{[^}]*[^\w:}]|\$\{\w+:\d|\w\s*\+=|\bIFS=|\$(?:\w+:)?OFS\b", re.I)
+ADJACENT = re.compile(r"\$(?:\w+|\{[^}]*\})[\\`'\"]+[\w$]")   # the same with a quote between the two, as in $g"t"
+# What can run a command again, or later than where it stands: a loop, a function, a script block for each item.
+LOOPS = {"for", "while", "until", "select", "do", "function"}
+BRANCHES = re.compile(r"\b(?:if|elif|else|case|switch|try|catch)\b|&&|\|\|", re.I)
+REPEATS = re.compile(r"\b(?:for|foreach|while|until|do|function|filter|select|foreach-object)\b|\(\s*\)|%\s*\{", re.I)
 UNSET = re.compile(r"[$@]\{[^}]*\}|\$(?:(?:\w+:)?\w+|[@*])")   # a program that is a variable the line does not set
 COMPUTED = re.compile(r"\$\(.*\)(?:\.\w+)*", re.S)   # how Reader keeps a substitution, its spaces turned into NUL
 # A program word whose value the line does not show, but which names git: $(command -v git), unlike $(git rev-parse HEAD),
@@ -150,6 +156,7 @@ COMPUTED_GIT = re.compile(r"\$\((?!(?:[^\0]*[/\\])?(?:git|gh)(?:\.exe)?\b).*(?<!
 GIT_NAME = re.compile(r"\$\{?(?:env:)?(?:git|gh)(?:_?(?:bin|cmd|exe|path))?\}?", re.I)
 UNREADABLE = "the program it runs is worked out when the line runs, and it can be git or gh"
 UNKNOWN = "${?}"   # the value of a variable that is set but not followed
+AGAIN = "~"   # after the name of a variable whose value grows from itself in a loop or a function
 KEYED = re.compile(r"\[[^\]]*\]=")   # the index of an item in a=([1]=x [b]=y)
 UNFOLLOWED = "its variables or brackets give too many words, or its variables are changed in a way that cannot be followed"
 # The variables that name a program for Git or gh to run, or settings and protocols that can.
@@ -163,8 +170,9 @@ API_VALUES = {"-X", "--method", "-f", "--raw-field", "-F", "--field", "--input",
               "-p", "--preview", "-t", "--template", "--cache"}
 # An argument made only of variables or a substitution, so that it can be options: $o, ${a}$b, ${o[@]}, $(cat o), @o.
 EXPANSION = re.compile(r"[$@](?:\w+(?::\w+)?|[@*]|\{[^}]*\}|\$?\(.*\)(?:\.\w+)*)|(?:\$\w+|\$\{[^}]*\})+", re.S)
-GIT_BLOCKS = 3   # the version of the Git blocks: raise it here and in check_hooks.py, context_hooks.py and tasks.py together, see check_hooks.py
+GIT_BLOCKS = 4   # the version of the Git blocks: raise it here and in check_hooks.py, context_hooks.py and tasks.py together, see check_hooks.py
 MAX_DEPTH = 5
+MAX_HELD = 8   # the latest values of a variable that a value set from it is worked out with
 MAX_FORMS = 5000   # the steps that text with variables is followed for; long text takes more than one at a time
 MAX_STEPS = 50000   # the same for all the text of one command line, and the characters that its brackets make
 _steps = [0]   # taken for the line that refusal is judging
@@ -177,7 +185,8 @@ _own = [False]   # whether such a program gets words that would make git or gh c
 
 class Reader:
     """Splits a command line into simple commands. Each is a pair: its words, with quotes and escapes resolved and variables
-    marked, and its own text when it is a PowerShell command that can set a variable."""
+    marked, and its own text when it is a PowerShell command that can set a variable. The text is None for a value that a variable can
+    have beside its own, as in ${a:-b}."""
 
     def __init__(self, text, shell):
         self.text, self.ps, self.at, self.found = text, shell == "ps", 0, []
@@ -194,7 +203,7 @@ class Reader:
         self.at = part.end()
         name = part["a"] or part["b"] or part["c"]
         if part["c"] and not self.ps:   # ${a:-b} is b or what the line does not show, as if the line set both
-            self.found += [([f"{name}={part['other']}"], ""), ([f"{name}=${{{name}}}"], "")]
+            self.found += [([f"{name}={part['other']}"], None), ([f"{name}=${{{name}}}"], None)]
         return f"{mark}{part[0][0]}{{{name}}}"
 
     def changed(self, mark):
@@ -227,8 +236,8 @@ class Reader:
             if reader.at == len(reader.text) and reader.found and len(reader.found[-1][0]) == 1 and (
                     whole or mark == QUOTED or text[:1] == "\"" == text[-1:] or not re.search(r"\s", text)):
                 value = reader.found.pop()[0][0].partition("=")[2]
-                self.found += [*reader.found, ([f"{both}={item}{mark}${{{name}{index or ''}}}"], ""), ([f"{both}={item}{value}"], "")]
-                self.found += [([f"{name}={value}"], "")] * (other[1] == "=")
+                self.found += [*reader.found, ([f"{both}={item}{mark}${{{name}{index or ''}}}"], None), ([f"{both}={item}{value}"], None)]
+                self.found += [([f"{name}={value}"], None)] * (other[1] == "=")
                 mark, index = (QUOTED, "[@]") if whole else (mark, index if item else "")
                 return f"{mark}${{{both}{index}}}"
         elif "$(" in body or "`" in body:
@@ -400,6 +409,9 @@ class Reader:
                 if "$(" in body or "`" in body:
                     self.nested(body)
                 word = (word or "") + c + body + "}"
+            elif c == "{" and not self.ps and (word or "").endswith("()") and after in tuple(" \t\n"):   # f(){ is f() {
+                end_word()
+                word = c
             elif c == "{" and not (ASSIGNMENT.match(word or "") and all(ASSIGNMENT.match(one) or one in PREFIXES for one in words)) and (
                     self.spread(began)):   # x{a,b} is xa and xb, but not in o={a,b} before a command
                 word = None
@@ -697,10 +709,29 @@ def change(items, how, whole):
     return [replaced(item) if kind == "/" else without(item) for item in items]
 
 
+def known_as(name, shell):
+    """The name under which a variable's values are kept: Bash tells g from G, and PowerShell does not."""
+    return name if shell == "sh" else name.lower()
+
+
+def handed_on(names, text, shell, inner):
+    """The variables of a line as another shell that gets text from it can have them. What PowerShell sets in one case the text can name
+    in any."""
+    if inner == shell:
+        return names
+    if inner != "sh":
+        merged = {}
+        for name, values in names.items():
+            merged[name.lower()] = list(dict.fromkeys(merged.get(name.lower(), []) + values))
+        return merged
+    texts = [text, *(value for values in names.values() for value in values)]
+    return {**names, **{name: names[name.lower()] for one in texts for name in re.findall(r"\w+", one) if name.lower() in names}}
+
+
 def separators(names, shell):
     """What Bash can split a value at, IFS, or PowerShell can put between a list's items, $OFS: None for its usual one, and each
     text that the line sets."""
-    name = "ifs" if shell == "sh" else "ofs"
+    name = "IFS" if shell == "sh" else "ofs"
     if name not in names:
         return [None]
     others = {other: values for other, values in names.items() if other != name}
@@ -719,9 +750,10 @@ def split(text, ifs):
     return re.sub(f"({VARIABLE.pattern})|{blank}+", lambda part: part[1] or BREAK, text)
 
 
-def forms(text, names, shell, gap=None):
+def forms(text, names, shell, gap=None, marked=False):
     """Text once for each choice among the values that the same line gives its variables, each variable once, and None after them
-    when there are too many to follow. Where a value separates words, BREAK stands. gap is one of separators()."""
+    when there are too many to follow. Where a value separates words, BREAK stands. gap is one of separators(). With marked, a variable
+    that has no value stays one that can get it later."""
     def put(part):   # value in the place of a variable: Bash splits it unless it is quoted, PowerShell hands on a list's items
         mark, _, index = part.groups()
         index, _, how = (index or "")[1:-1].partition(CHANGED)
@@ -753,19 +785,21 @@ def forms(text, names, shell, gap=None):
             return
         text, done = waiting.pop()
         _steps[0] += 1 + len(text) // 500
-        if CHANGED + "?" in text and any(name.lower() in names for part in VARIABLE.finditer(text)
+        if CHANGED + "?" in text and any(known_as(name, shell) in names for part in VARIABLE.finditer(text)
                                          if CHANGED + "?" in (part[3] or "") for name in re.findall(r"\w+", part[3])):
             _unread[0] = True
             yield None
             return
         # The one set last goes first, since its value can hold the others.
-        name = max((name for part in VARIABLE.finditer(text) if (name := part[2].lower()) in order and name not in done),
+        name = max((name for part in VARIABLE.finditer(text) if (name := known_as(part[2], shell)) in order and name not in done),
                    key=order.get, default=None)
         if name is None:
-            yield text.replace(BARE, "").replace(QUOTED, "")
+            if not marked:   # a variable that is left although the line sets it is a part of its own value
+                text = VARIABLE.sub(lambda part: part[0].replace("}", AGAIN + "}") if known_as(part[2], shell) in order else part[0], text)
+            yield text if marked else text.replace(BARE, "").replace(QUOTED, "")
             continue
         values = names[name]
-        if any(CHANGED in (part[3] or "") for part in VARIABLE.finditer(text) if part[2].lower() == name) and any(
+        if any(CHANGED in (part[3] or "") for part in VARIABLE.finditer(text) if known_as(part[2], shell) == name) and any(
                 BARE in value or QUOTED in value or len(value) > MAX_CHANGED for value in values):   # only a whole value can be changed
             others = {other: values for other, values in names.items() if other != name}
             values = list(dict.fromkeys(form for value in values for form in forms(value.replace(BARE, QUOTED), others, shell, gap)))
@@ -774,7 +808,30 @@ def forms(text, names, shell, gap=None):
                 yield None
                 return
         for value in values:
-            waiting.append((VARIABLE.sub(lambda part: put(part) if part[2].lower() == name else part[0], text), done | {name}))
+            waiting.append((VARIABLE.sub(lambda part: put(part) if known_as(part[2], shell) == name else part[0], text), done | {name}))
+
+
+def repeated(read, text, shell):
+    """The first and the last of a text's commands that can run more than once, or later than where they stand: those of a loop or a
+    function. Only their values can also be worked out after a later one was set."""
+    if shell == "ps":   # its script blocks leave no word to find them by
+        return (0, len(read)) if REPEATS.search(text) else (len(read), 0)
+    first = next((n for n, (words, *_) in enumerate(read) if any(word in LOOPS or word.endswith("()") for word in words)), len(read))
+    last = next((n for n in reversed(range(len(read))) if read[n][0][:1] in (["done"], ["}"])), len(read))
+    bodies = [words for words, *_ in read if any(word.endswith("()") for word in words)]
+    return first, last if all("{" in words for words in bodies) else len(read)   # f() ( ... ) has no end that shows
+
+
+def held(value, latest, shell):
+    """An assigned value with what its variables hold at that point, once for each choice, the one of their latest values last. A shell works a
+    value out when it sets it, so g=${g}t takes what g held before, and a later value of h changes nothing in g=$h."""
+    text, made = value if value.startswith(BREAK) else value.replace(BARE, QUOTED), []   # text is not split when it is set
+    for form in itertools.chain.from_iterable(forms(text, latest, shell, gap, True) for gap in separators(latest, shell)):
+        if form is None or len(form) > MAX_CHANGED:
+            name = VARIABLE.search(value)[2]
+            return [f"{QUOTED}${{{name}[{CHANGED}?{name}]}}"]   # as a change that is not followed
+        made.append(form)
+    return list(dict.fromkeys(made))[::-1]
 
 
 def expanded(words, names, shell):
@@ -796,14 +853,14 @@ def expanded(words, names, shell):
             yield [part for part in argv if part]
 
 
-def may_be_git(word, names):
+def may_be_git(word, names, shell):
     """Whether a program that is changed in a way not followed can still be git or gh: their letters stand in this order in it and in the
     values of the variables it names, since a change takes letters out or puts in what the line shows."""
     if re.search(r"[/\\]", word[word.rfind("}") + 1:]):   # its name comes after its folder, and no variable is in it
         return False
     texts, seen = [word], set()
     for text in texts:   # it grows, since a value can name other variables
-        for name in map(str.lower, re.findall(r"\w+", text)):
+        for name in (known_as(name, shell) for name in re.findall(r"\w+", text)):
             if name in names and name not in seen:
                 seen.add(name)
                 texts += [form for value in names[name] for form in ((value, ansi(value)) if "\\" in value else (value,))]
@@ -812,11 +869,11 @@ def may_be_git(word, names):
     return "h" in after or "i" in after and "t" in after[after.find("i"):]
 
 
-def works_out_git(word, names):
+def works_out_git(word, names, shell):
     """Whether a word is a substitution that names git or gh itself or in a variable that the line sets: g=git; $(echo $g) push."""
     if not COMPUTED.fullmatch(word) or COMPUTED_GIT.fullmatch(word):
         return bool(COMPUTED_GIT.fullmatch(word))
-    known = {name: names[name.lower()] for name in re.findall(r"\$\{?(\w+)", word) if name.lower() in names}
+    known = {name: names[known_as(name, shell)] for name in re.findall(r"\$\{?(\w+)", word) if known_as(name, shell) in names}
     return any(COMPUTED_GIT.fullmatch(re.sub(rf"\$(?:{name}\b|\{{{name}\b[^}}]*\}})", lambda _: value, word))
                for name, values in known.items() for value in values)
 
@@ -866,7 +923,7 @@ def given_reason(text, values, depth, names, ran):
 def argv_reason(words, shell, depth, names, ran):
     """Why the program that a command's arguments run could change something; ran gets its name when it is git or gh."""
     while words and (UNSET.fullmatch(words[0]) or COMPUTED.fullmatch(words[0])):
-        if GIT_NAME.fullmatch(words[0]) or works_out_git(words[0], names):
+        if GIT_NAME.fullmatch(words[0]) or works_out_git(words[0], names, shell):
             return UNREADABLE
         _own[0] = _own[0] or own_words(words)
         _loose[0], words = True, words[1:]   # it may be empty or a wrapper, so the next word may be the program
@@ -897,13 +954,13 @@ def argv_reason(words, shell, depth, names, ran):
     _loose[0] = _loose[0] or feeds(words)
     at = text_at(words) if name in COMMAND_SHELLS else 0
     if at:
-        return given_reason(words[at], words[at + 1:], depth, names, ran)
+        return given_reason(words[at], words[at + 1:], depth, handed_on(names, words[at], shell, "sh"), ran)
     inner = SHELLS.get(name) or shell
     if name in SHELLS or name in TEXT_WRAPPERS:
         for word in words[1:]:
-            if name in SHELLS and works_out_git(word, names):
+            if name in SHELLS and works_out_git(word, names, shell):
                 return UNREADABLE
-            if re.search(r"[\s$]", word) and (reason := text_reason(word, inner, depth + 1, names, ran)):
+            if re.search(r"[\s$]", word) and (reason := text_reason(word, inner, depth + 1, handed_on(names, word, shell, inner), ran)):
                 return reason
     host = name == "ssh"
     for n, word in enumerate(words[1:], 1):
@@ -917,14 +974,15 @@ def argv_reason(words, shell, depth, names, ran):
             continue
         if program(word) in TEXT_PROGRAMS and not value:
             break
-        if name in WRAPPERS and (GIT_NAME.fullmatch(word) or works_out_git(word, names)):
+        if name in WRAPPERS and (GIT_NAME.fullmatch(word) or works_out_git(word, names, shell)):
             return UNREADABLE
         again = name in REREADERS and program((word.split() or [""])[0]) in RUNNERS
         if again or program(word) in RUNNERS or DASHED.fullmatch(program(word)):
             _steps[0] += 1 + len(words) // 4 if value else 0   # what follows a value is read twice
             if _steps[0] > MAX_STEPS:
                 return UNFOLLOWED
-            reason = (text_reason(" ".join(words[n:]), inner, depth + 1, names, ran) if again
+            text = " ".join(words[n:])
+            reason = (text_reason(text, inner, depth + 1, handed_on(names, text, shell, inner), ran) if again
                       else argv_reason(words[n:], shell, depth, names, ran))
             if reason or not value:   # when it is a value after all, the program comes later
                 return reason
@@ -961,11 +1019,13 @@ def command_reason(words, shell, depth, names, ran):
     _unread[0] = False
     for argv in expanded(words, names, shell):
         if argv is None and _unread[0] and program(words[0]) not in GUARDED and not mentioned(words, names) and not any(
-                may_be_git(word, names) for word in ([word for word in words if re.search(f"[{BARE}{QUOTED}]", word) and word[0] != "-"]
+                may_be_git(word, names, shell) for word in ([word for word in words if re.search(f"[{BARE}{QUOTED}]", word) and word[0] != "-"]
                                                      if program(words[0]) in RUNNERS else words[:1])):
             return None   # it is no git or gh, such as a line of JavaScript with ${...} that the command writes to a file
         if argv and not _loose[0] and program(argv[0]) in RUNNERS - GUARDED and any(map(EXPANSION.fullmatch, argv)):
             _loose[0] = True   # what it runs can be in the variable
+        if argv and called and AGAIN + "}" in argv[0] and may_be_git(argv[0], names, shell):
+            return UNFOLLOWED   # a loop or a function adds to it each time it runs, as in for x in g i t; do c=$c$x; done; $c push
         if reason := UNFOLLOWED if argv is None else argv_reason(argv, shell, depth, names, ran):
             return reason
     return None
@@ -1043,8 +1103,8 @@ def text_reason(text, shell, depth=0, names=None, ran=None):
     text = ps_codes(text) if shell == "ps" else text
     bare = QUOTING.sub("", re.sub(r"\$'" + ANSI.pattern, lambda part: ansi(part[1]), text, flags=re.S))
     brackets = shell == "sh" and "{" in bare and ("," in bare or ".." in bare)   # g{i,i}t is git too
-    if not names and not brackets and not any(map(MENTIONS.search, (text, bare, LINE_BREAK.sub(" ", text)))) and not GLUED.search(bare) and not (
-            depth and "$" in text):   # as in bash -c '$0 push' git
+    if not names and not brackets and not any(map(MENTIONS.search, (text, bare, LINE_BREAK.sub(" ", text)))) and not GLUED.search(bare) and (
+            not ADJACENT.search(text)) and not (depth and "$" in text):   # as in bash -c '$0 push' git
         return None
     if depth > MAX_DEPTH:
         return "the line hands text from shell to shell too many times to be read"
@@ -1053,27 +1113,45 @@ def text_reason(text, shell, depth=0, names=None, ran=None):
         return UNFOLLOWED
     names = {name: list(values) for name, values in (names or {}).items()}
     lasting, commands, loops = None, [], []   # lasting: a variable that every program of the line gets, for example by export
-    for words, raw in commands_in(text, shell):
-        pairs, own, loop = assigned(words, raw, shell)
+    read = [(words, raw, *assigned(words, raw, shell)) for words, raw in commands_in(text, shell)]
+    once, often = set(), set(names)   # often: the variables that get more than one value, so that it matters when one is read
+    for name in (known_as(name, shell) for _, _, pairs, _, loop in read for name in (*(pair[0] for pair in pairs), *(loop or ())[:1])):
+        (often if name in once else once).add(name)
+    begins, ends = repeated(read, text, shell)
+    straight = begins >= len(read) and not BRANCHES.search(text)   # then a variable holds only what it was given last
+    latest = {name: values[-MAX_HELD:] for name, values in names.items()}
+
+    def looped(items):
+        """The values that a loop gives its variable, with what the variables of its list hold now."""
+        return [f"${{{HIDDEN}}}" if value in ("$@", "$*") else value   # any one of them, so that $1 $a is not $1 and the word after it
+                for argv in expanded(items, names, shell) for value in (["$()"] if argv is None else argv or [""])]
+    for place, (words, raw, pairs, own, loop) in enumerate(read):
         if shell == "sh" and "read" in words:   # read a b fills them as a call fills $1 and $2, with numbers that no value here has
             filled = filter(str.isidentifier, words[words.index("read") + 1:])
             pairs = pairs + [(name, f"{BARE}${{{HIDDEN + n}}}", False) for n, name in enumerate(filled)]
         for name, value, added in pairs:
-            values = names.setdefault(name.lower(), [])
+            name = known_as(name, shell)
+            values, asked = names.setdefault(name, []), {known_as(part[2], shell) for part in VARIABLE.finditer(value)}
+            made = held(value, latest, shell) if any(names.get(one) for one in asked & often) else [value]
             if added and values:
-                value = total(values[-1], value, shell)
-            if value not in values:
-                values.append(value)
+                made = [total(last, one, shell) for last in latest[name] for one in made]
+                value = value if value.startswith(BREAK) else f"{QUOTED}${{{name}}}{value}"
+            if begins <= place <= ends and made != [value] and not (added and value.startswith(BREAK)):
+                made.insert(0, value)
+            made = list(dict.fromkeys(made))
+            values += [one for one in made if one not in values]
+            kept = [] if straight and not own and raw is not None else [one for one in latest.get(name, []) if one not in made]
+            latest[name] = [*kept, *made][-MAX_HELD:]
         reason = next((reason for name, value, _ in pairs if (reason := variable_reason(name, value))), None)
         lasting = lasting or (None if own else reason)
         commands.append((words, reason if own else None, raw))
         if loop:
-            names.setdefault(loop[0].lower(), [])   # its values follow, once every other value is known
             loops.append(loop)
-    for name, items in loops:
-        made = [f"${{{HIDDEN}}}" if value in ("$@", "$*") else value   # any one of them, so that $1 $a is not $1 and the word after it
-                for argv in expanded(items, names, shell) for value in (["$()"] if argv is None else argv or [""])]
-        names[name.lower()] = list(dict.fromkeys(names[name.lower()] + made))
+            name = known_as(loop[0], shell)
+            names[name] = list(dict.fromkeys(names.get(name, []) + looped(loop[1])))
+            latest[name] = names[name][-MAX_HELD:]
+    for name, items in loops:   # again, now that every other value is known
+        names[known_as(name, shell)] = list(dict.fromkeys(names[known_as(name, shell)] + looped(items)))
     _own[0] = _own[0] or shell == "sh" and any(any(value.startswith(VOID) for value in values) and any(map(OUTER.search, values))
                                                for values in names.values())   # a=("$@"); a[1]=push
     for name, values in names.items():   # a Bash list gets the words of $a, and the items of "${a[@]}", as items of its own
@@ -1114,10 +1192,13 @@ def judged(command, shells):
         return "it holds a control character, which can hide what the line runs"
     _steps[0], _made[0] = 0, 0
     if command:
-        sets = {shell: {name.lower() for words, raw in commands_in(command, shell) for pairs, _, loop in [assigned(words, raw, shell)]
+        sets = {shell: {name for words, raw in commands_in(command, shell) for pairs, _, loop in [assigned(words, raw, shell)]
                         for name in [*(pair[0] for pair in pairs), *(loop or ())[:1]]} for shell in shells} if len(shells) > 1 else {}
         for shell in shells:
-            other = set().union(*sets.values()) - sets.get(shell, set())
+            other = {name.lower() for one, found in sets.items() if one != shell for name in found}
+            if shell == "sh":   # as Bash would have to name it, in each case that the line does
+                other = {name for name in re.findall(r"\w+", command) if name.lower() in other}
+            other -= {known_as(name, shell) for name in sets.get(shell, ())}
             reasons = []
             for value in ("", "${unset}") if other else ("",):
                 _made[0], _loose[0], _own[0] = 0, False, False
@@ -1158,6 +1239,13 @@ REFUSED = {
         "git log --grep x --textconv", "git log --grep=x --ext-diff", "git show --grep --textconv", "git log --since --textconv",
         "git cat-file --filter HEAD:a", "git cat-file --text --path=a HEAD:a", "git grep -e x --textconv", "git grep -f -e --textconv", "git grep -nOe --textconv"],
     "sh": [
+        # A value is worked out from what its variables hold where it is set, and a loop or a function can build a program up.
+        "g=gi; g=${g}t; $g push", "g=gi; g=$g\"t\"; $g push", "g=gi; g+=t; $g push", "g=gi; G=t; $g$G push", "a=g; $a\"it\" push",
+        "a=gi; b=${a}t; a=$b; $a push", "a=g; b=$a; a=it; $b$a push", "if true; then g=gi; else g=x; fi; g+=t; $g push",
+        "if x; then g=x; else g=gi; fi; g+=t; $g push",
+        "h=g; k=${h}it; h=${k:-x}; $h push", "g=gitxx; g=${g%xx}; $g push", "g=(gi); g=(\"${g[0]}t\"); $g push",
+        "c=; for x in g i t; do c=$c$x; done; $c push", "c=; for x in g i t; do c+=$x; done; $c push", "export G=git; pwsh -c '& $env:g push'",
+        "f(){ git push; }; f", "f(){ g=git; }; f; $g push", "f(){ h=$k; }; k=git; f; g=$h; $g push", "f(){ \"$@\"; }; f git push",
         # What a line hands to a shell or a function can name git in the value of a variable.
         "x=git; echo \"$x push\" | sh", "x=git; bash <<< \"$x push\"", "x='git push'; echo $x | sh", "x=git; y=\"$x push\"; echo \"a; $y\" | sh",
         "x=(git push); echo \"${x[@]}\" | sh", "x=git; printf '%s push' $x | sh", "x=git; f() { \"$@\"; }; f $x push", "x=git; read a <<< $x; $a push",
@@ -1267,6 +1355,7 @@ REFUSED = {
         "env GIT_EXTERNAL_DIFF=x git diff", "PAGER=less git log", "PAGER='sh x' bash -c 'git log'", "export PAGER=x; ls; git log",
         "PAGER=x sudo git log", "GIT_CONFIG_COUNT=1 git status", "GH_PAGER='sh x' gh pr view 4"],
     "ps": [
+        "$g = 'gi'; $g = \"${g}t\"; & $G push", "$g = 'gi'; $g += 't'; & $g push", "$env:G = 'git'; bash -c '$G push'",
         "$x = 'git'; \"$x push\" | iex", "$x = 'git'; '$x push' | iex", "$x='git push'; $x | iex", "$x='git'; $y=\"$x push\"; $y | iex", "$x = 'git'; \"$x push\" | powershell -Command -",
         "& git push", "& \"C:\\Program Files\\Git\\cmd\\git.exe\" push", "& \"$env:DEVTOOLS\\Git\\cmd\\git.exe\" push",
         "$x = git push", "$x=git push", "$null = git add .", "[void](git add .)", "if ($a) { git push }",
@@ -1317,6 +1406,9 @@ PASSED = {
         "git grep -e --ext-diff", "git grep -ne --textconv -- src", "git grep -f --tex", "git cat-file -p HEAD:a",
         "git cat-file --batch-all-objects --batch-check --filter=blob:none", "git rev-list --filter=blob:none HEAD"],
     "sh": [
+        "g=gi; g=${g}t; $g status", "g=gi; g+=t; $g status", "g=gi; G=t; $g$G status", "g=push; G=status; git $G", "a=gi; b=${a}t; a=$b; $a status",
+        "f(){ git status; }; f", "f(){ \"$@\"; }; f git status", "a=(); for f in x y; do a+=(--stat \"$f\"); done; git diff \"${a[@]}\"",
+        "n=; for f in a b; do n=$n$f; done; git log -1 -- $n", "p=py; p=${p}thon; $p a.py; git status",
         "f() { \"$1\" \"$2\" \"$3\"; }; f git log -1",        "read a b c < x; read a b c < x; read a b c < x; read a b c < x; git log $a $b $c", "f() { $1 status; }; f git log -1", "read -r a b <<< 'git status'; $a $b", "bash -c -e 'ls a' git push",
         "f() { for a in \"$@\"; do git log -1 -- \"$a\"; done; }; f a b", "f() { for a in \"$@\"; do $a; done; }; f 'git status' 'git log'",
         "f() { \"$1\" build; }; f /src/git/x; git status",
@@ -1371,6 +1463,7 @@ PASSED = {
         "ls git-notes", "cat .git/git-push", "git diff ${b:-main}", "gh pr view \"${n:-4}\"", "git diff a{,.old}", "\"C:\\Git\\git.exe\" status",
         "eval echo git push"],
     "ps": [
+        "$g = 'gi'; $g = \"${G}t\"; & $g status", "$n = 0; foreach ($i in 'gi', 'th') { $n += $i }; \"$n in all\"; git status",
         "$x='git'; $c=\"$x status\"; $c | iex", "$x = 'git'; \"$x status\" | iex",
         "[ValidateSet('git')][string]$g = 'git'; & $g status",
         "\"home: $HOME\"; findstr 'git push' a.md",   # a string that PowerShell only shows
@@ -1445,6 +1538,8 @@ def self_test(work: Path) -> int:
                  "sudo " + "-u sudo " * 24 + "git x", "sudo " + "-u ssh " * 24 + "x x", "sudo -u " * 400 + "git x",
                  "sudo " + "-u sudo " * 24 + "ls git", "git log " + "{" * 9000 + "a,b", "git log " + "{a}," * 9000, "git log [" + "{\"a\":1}," * 9000,
                  "{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b} " * 2000 + "git x", "`{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}`" * 500 + "git x", "git log " + "{a,b,c}" * 9000,
+                 "a=b;" + "a=$a$b;" * 3000 + "$a git x", "g=a;" + "g+=b;" * 3000 + "$g git x", "if x; then a=1;" + "a=$a$b;b=$a$b;" * 1000 + "$a $b git x",
+                 "for x in a b; do " + "c=$c$x;d=$d$c;" * 1000 + "done; $c $d git x", "a=b;" + "".join(f"a{n}=$a;a=$a{n};" for n in range(1000)) + "$a git x",
                  "$(case x in a) " * 60 + "git x", "case x in (a) " * 3000 + "git x", "${ " * 3000 + "git x", "${ a; " * 60 + "}" * 60 + "git x"):
         started = time.process_time()
         refusal(text, ("sh", "ps"))

@@ -20,7 +20,7 @@ python scripts/self_improvement/research/studies/study_fetch.py --out-dir "$RESE
 python scripts/self_improvement/research/studies/study_fetch.py --out-dir "$RESEARCH" --audit
 ```
 
-Without an ID it asks about every stored study that got no answer today, one a second, and prints each study with a finding and everything that changed: a new finding, one that the site took back, or a new notice of the journal. It changes only the audit in the record and in the summary's front matter. A run that was stopped goes on where it was. Opinions, documentation and `--plan` are not checked.
+Without an ID it asks about every stored study that got no answer today, one a second, and prints each study with a finding and everything that changed: a new finding, one that the site took back, or a new notice of the journal. It changes only the audit in the record and in the summary's front matter. A run that was stopped goes on where it was, and asks about a study that got no answer the last time after all the others. Opinions, documentation and `--plan` are not checked.
 
 ## Read the answer
 
@@ -54,8 +54,8 @@ When the site gives no answer, the study is saved all the same. An earlier answe
 
 ## Pace, limits and a changed site
 
-The script starts its requests to the site one second apart. The site's own [published code](https://github.com/marcusbuffett/science-audit), read on 2026-12-27, allows two searches a second and names the time to wait when a limit is met. A limit, a refusal and a site that fails are handled as for every other service, as [Research pacing](research-pacing.md) describes, and `--audit` ends at the first study that the site does not answer for.
+The script starts its requests to the site one second apart. A study takes one, or two when it has a finding of its own. When the site's search shows only other studies, the script asks about each of those too, at most 20, because a finding on another study can involve this one. The site's own [published code](https://github.com/marcusbuffett/science-audit), read on 2026-12-27, allows two searches a second and names the time to wait when a limit is met. A limit, a refusal and a site that fails are handled as for every other service, as [Research pacing](research-pacing.md) describes, and `--audit` ends with exit code 1 at the first study that got no answer or one that cannot be read.
 
-The script asks the addresses that the site's own pages ask, which are not a documented interface. An answer in another form is recorded as `not checked`, with `has another form than before` as the reason, and never as a study without findings. When that shows, search the site for the DOI in the browser, and tell the owner that the script needs a change.
+The script asks the addresses that the site's own pages ask, which are not a documented interface. An answer in another form, such as a finding without the ID of its study, is recorded as `not checked`, with `has another form than before` as the reason, and never as a study without findings. So is a search with more hits than the site shows, when none of those shown is this study. When that shows, search the site for the DOI in the browser, and tell the owner that the script needs a change.
 
 [The module](../scripts/self_improvement/research/studies/study_audit.py) that reads the answers has its tests in `scripts/tests/test_study_audit.py`; those of the save and of `--audit` are in `scripts/tests/test_study_fetch.py`.

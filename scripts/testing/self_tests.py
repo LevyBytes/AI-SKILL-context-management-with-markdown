@@ -68,12 +68,23 @@ def is_test_file(path: str) -> bool:
     return Path(path).name.startswith("test_") and Path(path).parent.name == "tests"
 
 
+def runs_itself(text: str) -> bool:
+    """Whether a file does something of its own when Python starts it: an if outside every function that compares __name__ with
+    "__main__", however it is written. A file that cannot be read as Python counts when it names both, so that its run shows the error."""
+    try:
+        tests = [ast.walk(node.test) for node in ast.parse(text).body if isinstance(node, ast.If)]
+    except (SyntaxError, ValueError):
+        return "__name__" in text and "__main__" in text
+    return any({"__name__", "__main__"} <= {getattr(part, "id", None) or getattr(part, "value", None) for part in parts
+                                            if isinstance(part, (ast.Name, ast.Constant))} for parts in tests)
+
+
 def is_test(root: Path, path: str) -> bool:
     """A test file that runs its tests when started, or a script with a --self-test option."""
     if not path.endswith(".py"):
         return False
     text = (root / path).read_text(encoding="utf-8", errors="replace")
-    return bool(re.search(r"^if __name__ == ", text, re.M)) if is_test_file(path) else '"--self-test"' in text
+    return runs_itself(text) if is_test_file(path) else bool(re.search(r"""(["'])--self-test\1""", text))
 
 
 # What each code file depends on: Python imports, and strings in code that name another file.
@@ -278,6 +289,10 @@ def run_self_test(work: Path) -> int:
         "secrets/key.py": 'import sys\nsys.exit(0 if "--self-test" in sys.argv else 1)\n',
         "tests/test_tool.py": 'import sys\nTOOL = "notes.txt"\nif __name__ == "__main__":\n    sys.exit(len(sys.argv) - 1)\n',
         "tests/test_words.py": "WORDS = 1\n",
+        "tests/test_tight.py": 'import sys\nif __name__=="__main__":sys.exit(0)\n',
+        "tests/test_turned.py": "import sys\nif ('__main__' == __name__):\n    sys.exit(0)\n",
+        "tests/test_named.py": '"""Run it by hand: if __name__ == is missing."""\nNAME = __name__\nif NAME:\n    MAIN = "__main__"\n',
+        "single.py": "import sys\nsys.exit(0 if '--self-test' in sys.argv else 1)\n",
         "notes.txt": "x\n",
         ".gitignore": "ignored/\n*.log\n",
     }
@@ -291,8 +306,10 @@ def run_self_test(work: Path) -> int:
 
     files = files_of(base, skipped_folders(base, []))
     tests = [p for p in files if is_test(base, p)]
-    expect("finds_tests", tests == ["fails.py", "loads_tool.py", "reads_data.py", "uses_helpers.py", "tests/test_tool.py"],
-           f"scripts with --self-test and test files that run on their own, without ignored/ (from .gitignore) or secrets/: {tests}")
+    expect("finds_tests", tests == ["fails.py", "loads_tool.py", "reads_data.py", "single.py", "uses_helpers.py", "tests/test_tight.py",
+                                    "tests/test_tool.py", "tests/test_turned.py"],
+           "scripts with --self-test and test files that run on their own, however their code is spaced and quoted, "
+           f"without ignored/ (from .gitignore) or secrets/: {tests}")
     cases = [({"lib/helpers.py"}, ["loads_tool.py", "uses_helpers.py"], [], "an imported module runs its importer, "
               "and a script that names the importer"),
              ({"data.json"}, ["reads_data.py"], [], "a data file runs the script whose code names it"),
@@ -329,7 +346,7 @@ def run_self_test(work: Path) -> int:
     code = run(base, work / "all", None, [], lines.append)
     expect("full_run", code == 1 and any(l.startswith("FAILED   fails.py: exit 3") for l in lines)
            and any(l.startswith("PASSED   tests/test_tool.py") for l in lines)
-           and lines[-1] == "SUMMARY  tests=5 passed=4 failed=1", f"every test, one failing, a test file without arguments: {lines[-1]}")
+           and lines[-1] == "SUMMARY  tests=8 passed=7 failed=1", f"every test, one failing, a test file without arguments: {lines[-1]}")
     lines = []
     code = run(base, work / "none", {"README.md"}, [], lines.append)
     expect("nothing_to_run", code == 0 and lines[-1].startswith("SUMMARY  tests=0"), f"{lines}")

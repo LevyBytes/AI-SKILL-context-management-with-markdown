@@ -348,12 +348,18 @@ def compare_with_workspace(report: Report, code: str, agent: str, roots: Iterabl
         report.pass_(code, f"every {agent} access root is a workspace folder or inside one")
 
 
-WORKSPACE_TOKEN = re.compile(r"\$\{workspaceFolder:([^}]+)\}")
+WORKSPACE_TOKEN = re.compile(r"\$\{workspaceFolder(?::([^}]+))?\}")
 
 
 def expand_workspace_value(value: str, folders: dict[str, Path]) -> str:
+    """A setting with its workspace folders written out. VS Code and its Python extension take ${workspaceFolder} without a name for the
+    folder at hand, which is only certain in a workspace with one folder."""
     def replace(match: re.Match[str]) -> str:
         name = match.group(1)
+        if name is None:
+            if len(folders) != 1:
+                raise ValueError(f"${{workspaceFolder}} without a name fits none of {len(folders)} workspace folders alone")
+            return str(next(iter(folders.values())))
         if name not in folders:
             raise ValueError(f"unknown workspace folder token: {name}")
         return str(folders[name])
