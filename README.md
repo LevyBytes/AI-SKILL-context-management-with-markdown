@@ -1,6 +1,6 @@
 # Context Management with Markdown Agent Skill for Claude Code and Codex
 
-![Context Management with Markdown agent skill: Context Routers, Checkpoints, Setup Validation](.github/readme-banner.png)
+![Context Management with Markdown agent skill: Context Routers, Checkpoints, Setup Validation](.github/readme-banner.svg)
 
 > [!WARNING]
 > **Work in progress.** Use this skill to learn how to preserve project decisions across Claude Code and Codex sessions and other agent harnesses as support is added for them. Recording a decision in Markdown does not guarantee that an agent will find it when needed or apply it correctly.
@@ -30,7 +30,7 @@ The [Table of Context](#table-of-context) also covers VS Code workspaces, the Wi
 | Set up a new machine and first project | [Master setup](#master-setup) checks what is available and proposes the missing pieces. |
 | Use an existing environment or adopt a project | [Setup and recovery](references/setup-readiness.md) helps you reuse installed tools, your Python environment and any existing project manifest. |
 | Use Codex CLI without VS Code or Claude Code files | Choose `codex-cli` for `project_mode` in [master setup](#master-setup). |
-| Let agents discover the skill without configuring a project | [This skill only](#this-skill-only) links a shared copy into your account. |
+| Let agents discover the skill without configuring a project | [Quick install](#quick-install) takes one command. [This skill only](#this-skill-only) links a shared copy into your account. |
 
 ### Ask an agent to set up your project
 
@@ -48,6 +48,18 @@ You can paste this request into a fresh session. Adjust the client and project l
 4. Review the proposed changes before approving each stage. For a project, keep the path to `work/<stamp>_context_setup/setup-manifest.json` that setup reports. Then [verify the installation](#verify-your-installation).
 
 For an agent, detection starts with `setup.cmd -Detect` on Windows or `sh setup.sh --detect` on Linux. Windows lists candidate interpreters without running them. Once you approve an executable, the agent can repeat detection with `-InspectionPython` and its absolute path to see the Python questions. Linux detection needs Python 3.12 or newer. [Setup and recovery](references/setup-readiness.md) explains what to do if a prerequisite is missing.
+
+### Quick install
+
+This needs [Node.js](https://nodejs.org/en/download) 22.20 or newer and [Git](https://git-scm.com/downloads), and uses the open source [skills CLI](https://github.com/vercel-labs/skills):
+
+```sh
+npx skills add LevyBytes/AI-SKILL-context-management-with-markdown
+```
+
+It asks which of your agents should get the skill, and whether to install it for the current project or your whole account. The CLI sends anonymous usage data to [skills.sh](https://www.skills.sh/), such as the repository, the skill and the agents you chose, and asks it for the skill's security audit results. Setting `DISABLE_TELEMETRY=1` turns off both.
+
+This adds the skill only. For a configured project, use [master setup](#master-setup).
 
 ### This skill only
 
@@ -228,6 +240,24 @@ ln -s "$DEVSKILLS/context-management-with-markdown" ~/.agents/skills/context-man
 ```
 
 </details>
+
+## Supported agents
+
+This is a standard [Agent Skills](https://agentskills.io/) folder. The shared copy from [This skill only](#this-skill-only) is linked into both folders in this table, so every agent listed can find it.
+
+| Agent | Loads the skill from | Name for `npx skills add --agent` |
+| --- | --- | --- |
+| [Claude Code](https://code.claude.com/docs/en/skills) | `~/.claude/skills` | `claude-code` |
+| [Codex](https://developers.openai.com/codex/skills) | `~/.agents/skills` | `codex` |
+| [Google Antigravity](https://antigravity.google/docs/skills) app and CLI | `~/.agents/skills` | `antigravity-cli` |
+| [GitHub Copilot](https://docs.github.com/en/copilot/concepts/agents/about-agent-skills) | `~/.agents/skills` | `github-copilot` |
+| [Cursor](https://cursor.com/docs/skills) | `~/.agents/skills` | `cursor` |
+| [Pi](https://pi.dev/docs/latest/skills) | `~/.agents/skills` | `pi` |
+| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/HEAD/packages/skill/skill-filesystem/README.md) | `~/.agents/skills` | none of its own; installing for `codex` fills the folder it reads |
+
+The standalone Antigravity IDE is not in the table, because the shared copy does not reach it: it loads skills for your whole account from `~/.gemini/config/skills`. To install it there, add `--agent antigravity --global` to the quick install command.
+
+The skill is used with Claude Code and Codex. For the other agents, the folder comes from each agent's own documentation, and the skill has not been tried in them yet. Project setup, hooks and task records are built for Claude Code and Codex; the other agents load the skill and its reference pages only.
 
 ## Verify your installation
 
