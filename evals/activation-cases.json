@@ -172,7 +172,7 @@
     "request": "Before we build on that paper in our research store, has anybody found errors or fraud in it?",
     "should_activate": true,
     "reference": "references/study-audit.md",
-    "expected": "Run study_fetch.py --out-dir $RESEARCH --audit with the study's ID, which asks Audit Science again. With a finding, open its page, compare the figure, table or number it names with the stored copy, write into the summary what the site says, what was checked and which results it affects, and tell the owner when the work relies on one. Report no finding listed as only that, never as proof that the study is sound, and a finding as a reported error, never as proof of fraud."
+    "expected": "Run study_fetch.py --out-dir $RESEARCH --audit with the study's ID, which asks Audit Science again. With a finding, open its page, compare the figure, table or number it names with the stored copy, write into the summary what the site says and what was seen, show the user the finding with its address, and leave what to do about it to the user. Report no finding listed as only that, never as proof that the study is sound, and a finding as a reported error, never as proof of fraud."
   },
   {
     "id": "study-custom-field",

@@ -170,7 +170,7 @@ API_VALUES = {"-X", "--method", "-f", "--raw-field", "-F", "--field", "--input",
               "-p", "--preview", "-t", "--template", "--cache"}
 # An argument made only of variables or a substitution, so that it can be options: $o, ${a}$b, ${o[@]}, $(cat o), @o.
 EXPANSION = re.compile(r"[$@](?:\w+(?::\w+)?|[@*]|\{[^}]*\}|\$?\(.*\)(?:\.\w+)*)|(?:\$\w+|\$\{[^}]*\})+", re.S)
-GIT_BLOCKS = 4   # the version of the Git blocks: raise it here and in check_hooks.py, context_hooks.py and tasks.py together, see check_hooks.py
+GIT_BLOCKS = 5   # the version of the Git blocks: raise it here and in check_hooks.py, context_hooks.py and tasks.py together, see check_hooks.py
 MAX_DEPTH = 5
 MAX_HELD = 8   # the latest values of a variable that a value set from it is worked out with
 MAX_FORMS = 5000   # the steps that text with variables is followed for; long text takes more than one at a time
@@ -1120,6 +1120,9 @@ def text_reason(text, shell, depth=0, names=None, ran=None):
     begins, ends = repeated(read, text, shell)
     straight = begins >= len(read) and not BRANCHES.search(text)   # then a variable holds only what it was given last
     latest = {name: values[-MAX_HELD:] for name, values in names.items()}
+    # The variables with more values than latest keeps. What is set from one also keeps the text itself, which is worked out with
+    # every value once all are known. A list that is added to has no such text, so it counts as changed in a way not followed.
+    spilled = {name for name, values in names.items() if len(values) > MAX_HELD}
 
     def looped(items):
         """The values that a loop gives its variable, with what the variables of its list hold now."""
@@ -1136,12 +1139,18 @@ def text_reason(text, shell, depth=0, names=None, ran=None):
             if added and values:
                 made = [total(last, one, shell) for last in latest[name] for one in made]
                 value = value if value.startswith(BREAK) else f"{QUOTED}${{{name}}}{value}"
-            if begins <= place <= ends and made != [value] and not (added and value.startswith(BREAK)):
+            listed, over = added and value.startswith(BREAK), bool(spilled & (asked | ({name} if added else set())))
+            if (over or begins <= place <= ends) and made != [value] and not listed:
                 made.insert(0, value)
+            elif over and listed:
+                made.insert(0, f"{BREAK}{QUOTED}${{{name}[{CHANGED}?{name}]}}")
             made = list(dict.fromkeys(made))
             values += [one for one in made if one not in values]
             kept = [] if straight and not own and raw is not None else [one for one in latest.get(name, []) if one not in made]
-            latest[name] = [*kept, *made][-MAX_HELD:]
+            latest[name] = [*kept, *made]
+            if len(latest[name]) > MAX_HELD:
+                spilled.add(name)
+            latest[name] = latest[name][-MAX_HELD:]
         reason = next((reason for name, value, _ in pairs if (reason := variable_reason(name, value))), None)
         lasting = lasting or (None if own else reason)
         commands.append((words, reason if own else None, raw))
@@ -1150,6 +1159,8 @@ def text_reason(text, shell, depth=0, names=None, ran=None):
             name = known_as(loop[0], shell)
             names[name] = list(dict.fromkeys(names.get(name, []) + looped(loop[1])))
             latest[name] = names[name][-MAX_HELD:]
+            if len(names[name]) > MAX_HELD:
+                spilled.add(name)
     for name, items in loops:   # again, now that every other value is known
         names[known_as(name, shell)] = list(dict.fromkeys(names[known_as(name, shell)] + looped(items)))
     _own[0] = _own[0] or shell == "sh" and any(any(value.startswith(VOID) for value in values) and any(map(OUTER.search, values))
@@ -1243,6 +1254,14 @@ REFUSED = {
         "g=gi; g=${g}t; $g push", "g=gi; g=$g\"t\"; $g push", "g=gi; g+=t; $g push", "g=gi; G=t; $g$G push", "a=g; $a\"it\" push",
         "a=gi; b=${a}t; a=$b; $a push", "a=g; b=$a; a=it; $b$a push", "if true; then g=gi; else g=x; fi; g+=t; $g push",
         "if x; then g=x; else g=gi; fi; g+=t; $g push",
+        # More values than the guard works a new one out with: none of them is dropped unseen.
+        *(f"g=gi; if false; then {'; '.join(f'g={n}' for n in range(many))}; fi; {rest}" for many in (7, 8, 9, 30) for rest in (
+            "h=${g}t; $h push", "g+=t; $g push", "h=$g; k=${h}t; $k push", "h=$g; h=${h}t; k=$h; $k push")),
+        "o=(-X); if false; then " + "; ".join(f"o=(-{n})" for n in range(9)) + "; fi; o+=(POST); gh api repos \"${o[@]}\"",
+        "for g in gi " + " ".join(map(str, range(9))) + "; do h=${g}t; done; $h push",
+        "for g in gi " + " ".join(map(str, range(9))) + "; do break; done; h=${g}t; $h push; g=x",
+        "g=(git); if false; then " + "; ".join(f"g=({n})" for n in range(9)) + "; fi; g+=(push); \"${g[@]}\"",
+        "export g=gi; if false; then " + "; ".join(f"g={n}" for n in range(9)) + "; fi; bash -c 'h=${g}t; $h push'",
         "h=g; k=${h}it; h=${k:-x}; $h push", "g=gitxx; g=${g%xx}; $g push", "g=(gi); g=(\"${g[0]}t\"); $g push",
         "c=; for x in g i t; do c=$c$x; done; $c push", "c=; for x in g i t; do c+=$x; done; $c push", "export G=git; pwsh -c '& $env:g push'",
         "f(){ git push; }; f", "f(){ g=git; }; f; $g push", "f(){ h=$k; }; k=git; f; g=$h; $g push", "f(){ \"$@\"; }; f git push",
@@ -1406,6 +1425,8 @@ PASSED = {
         "git grep -e --ext-diff", "git grep -ne --textconv -- src", "git grep -f --tex", "git cat-file -p HEAD:a",
         "git cat-file --batch-all-objects --batch-check --filter=blob:none", "git rev-list --filter=blob:none HEAD"],
     "sh": [
+        "g=gi; if x; then " + "; ".join(f"g={n}" for n in range(9)) + "; fi; h=${g}t; $h status; git log -1",
+        "n=0; if x; then " + "; ".join(f"n={n}" for n in range(1, 12)) + "; fi; m=${n}0; git log -$m; echo $m",
         "g=gi; g=${g}t; $g status", "g=gi; g+=t; $g status", "g=gi; G=t; $g$G status", "g=push; G=status; git $G", "a=gi; b=${a}t; a=$b; $a status",
         "f(){ git status; }; f", "f(){ \"$@\"; }; f git status", "a=(); for f in x y; do a+=(--stat \"$f\"); done; git diff \"${a[@]}\"",
         "n=; for f in a b; do n=$n$f; done; git log -1 -- $n", "p=py; p=${p}thon; $p a.py; git status",

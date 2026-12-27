@@ -20,7 +20,7 @@ import tomllib
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 from unittest import mock
 
 sys.dont_write_bytecode = True
@@ -351,17 +351,28 @@ def compare_with_workspace(report: Report, code: str, agent: str, roots: Iterabl
 WORKSPACE_TOKEN = re.compile(r"\$\{workspaceFolder(?::([^}]+))?\}")
 
 
-def expand_workspace_value(value: str, folders: dict[str, Path]) -> str:
-    """A setting with its workspace folders written out. VS Code and its Python extension take ${workspaceFolder} without a name for the
-    folder at hand, which is only certain in a workspace with one folder."""
+def named_folders(listed: Iterable[tuple[str, Path]]) -> dict[str, Path | None]:
+    """The workspace's folders by name, for expand_workspace_value. A name that two different folders have says neither: None."""
+    folders: dict[str, Path | None] = {}
+    for name, path in listed:
+        other = folders.get(name, path)
+        folders[name] = path if other is not None and canonical(other) == canonical(path) else None
+    return folders
+
+
+def expand_workspace_value(value: str, folders: Mapping[str, Path | None]) -> str:
+    """A setting with its workspace folders written out, which named_folders gives. VS Code and its Python extension take
+    ${workspaceFolder} without a name for the folder at hand, which is only certain in a workspace with one folder."""
     def replace(match: re.Match[str]) -> str:
         name = match.group(1)
+        if name is None and len(folders) == 1:
+            name = next(iter(folders))
         if name is None:
-            if len(folders) != 1:
-                raise ValueError(f"${{workspaceFolder}} without a name fits none of {len(folders)} workspace folders alone")
-            return str(next(iter(folders.values())))
+            raise ValueError(f"${{workspaceFolder}} without a name fits none of {len(folders)} workspace folders alone")
         if name not in folders:
             raise ValueError(f"unknown workspace folder token: {name}")
+        if folders[name] is None:
+            raise ValueError(f"two workspace folders are named {name}, so ${{workspaceFolder}} says neither")
         return str(folders[name])
 
     return WORKSPACE_TOKEN.sub(replace, value)
@@ -2863,6 +2874,17 @@ def run_self_test(work: Path) -> int:
     states = [row.status for row in temp_rows.checks]
     (summary.pass_ if states == ["passed", "failed", "failed", "failed"] else summary.fail)(
         "codex_tmpdir", f"a TMPDIR that is missing, empty or another folder is reported, also in the project folder ({states})")
+    # A folder name that two folders have says neither; the same folder listed twice is still one.
+    here, there, read = Path.cwd(), temporary / "twin", []
+    for listed in ([("A", here)], [("A", here), ("A", here)], [("A", here), ("A", there)], [("A", here), ("A", there), ("A", here)],
+                   [("A", here), ("B", there)]):
+        for value in ("${workspaceFolder:A}", "${workspaceFolder}"):
+            try:
+                read.append(expand_workspace_value(value, named_folders(listed)) == str(here))
+            except ValueError as error:
+                read.append("says neither" if "says neither" in str(error) else "alone")
+    (summary.pass_ if read == [True] * 4 + ["says neither"] * 4 + [True, "alone"] else summary.fail)(
+        "folder_names_read", f"a folder name that two folders have is refused, and one folder listed twice is not ({read})")
     # A skill source's root may name its folder through an environment variable, which must hold an absolute folder.
     saved = os.environ.get("FIXTURE_SKILLS_ROOT")
     try:

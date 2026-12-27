@@ -312,6 +312,7 @@ OPENALEX_WORK = "https://api.openalex.org/works/{key}"
 OPENALEX_LIST = "https://api.openalex.org/works?filter={filter}&select=id,doi,display_name,publication_year&per-page=50"
 REFERENCES_FILE = "REFERENCES.json"
 DOI_CSL = "https://doi.org/{doi}"
+DOI_LEADS = "https://doi.org/api/handles/{0}?type=URL"  # doi.org's own answer to where a DOI leads
 CSL_ACCEPT = "application/vnd.citationstyles.csl+json"
 PAGE_ACCEPT = "text/html,application/xhtml+xml"
 ID_KINDS = ("doi", "arxiv", "openalex", "pmid", "pmcid", "url")
@@ -1638,6 +1639,28 @@ def hold_again(url: str, hold: Optional[str], left: float) -> None:
         site_turn(url, hold)
 
 
+_leads = {}  # by DOI: where doi.org said in this process that it leads
+
+
+def leads_to(address: str) -> str:
+    """Where a DOI's address leads, as doi.org itself says it, so that the site behind it is known, with its stops and its pace,
+    before anything is asked of it. Any other address, an arXiv DOI's, and a DOI that doi.org says nothing about stay as they are."""
+    parts = urllib.parse.urlsplit(address)
+    doi = urllib.parse.unquote(parts.path).strip("/")
+    if service_of(address) != "doi.org" or not doi.startswith("10."):
+        return address
+    if doi.lower() not in _leads:
+        try:
+            told = json.loads(http_get(DOI_LEADS.format(urllib.parse.quote(doi, safe="/")), "doi.org") or b"{}")
+            found = [web_address(value["data"]["value"]) for value in told.get("values", [])]
+        except (StudyError, ValueError, KeyError, TypeError, AttributeError):
+            return address
+        if not any(found):
+            return address
+        _leads[doi.lower()] = next(filter(None, found))
+    return _leads[doi.lower()]
+
+
 def site_ended(name: str, hold: Optional[str] = None) -> None:
     """Count a site's seconds from its answer, so that a slow one never shortens them, and let the next page have the site."""
     if name != "doi.org":
@@ -1714,13 +1737,13 @@ def _browser_page():
 
 def browser_get(url: str, label: str = "arXiv", accept: Optional[str] = None, **_) -> Optional[bytes]:
     """GET an arXiv API address through the headless browser and return its bytes, None on HTTP 404, or raise Refused on
-    HTTP 403, 429 or 503 and StudyError otherwise, as http_get does. accept is not sent: the browser's own headers go
-    with every request."""
+    HTTP 403, 429 or 503, Failed on HTTP 500 and above and when no answer comes, and StudyError otherwise, as http_get does. accept
+    is not sent: the browser's own headers go with every request."""
     page = _browser_page()
     try:
         response = page.goto(url, wait_until="domcontentloaded", timeout=BROWSER_TIMEOUT * 1000)
         if response is None:
-            raise StudyError("{0} sent no answer through the headless browser.".format(label))
+            raise Failed("{0} sent no answer through the headless browser.".format(label), url)
         status, headers = response.status, {"Retry-After": response.headers.get("retry-after", "")}
         if status == 404:
             return None
@@ -1730,13 +1753,15 @@ def browser_get(url: str, label: str = "arXiv", accept: Optional[str] = None, **
         if status in (403, 503):
             raise Refused("{0} request failed (HTTP {1}).".format(label, status), status, retry_seconds(headers), url)
         if status >= 400:
-            raise StudyError("{0} request failed (HTTP {1}).".format(label, status))
+            why = "{0} request failed (HTTP {1}).".format(label, status)
+            raise Failed(why, url) if status >= 500 else StudyError(why)
         return response.body()
     except StudyError:
         raise
-    except Exception as err:  # Playwright's own errors and time-outs
-        raise StudyError("Network error reaching {0} through the headless browser: {1}".format(
-            label, str(err).strip().splitlines()[0] if str(err).strip() else type(err).__name__))
+    except Exception as err:  # Playwright's own errors and time-outs; only those of the network say something about the site
+        why = "Network error reaching {0} through the headless browser: {1}".format(
+            label, str(err).strip().splitlines()[0] if str(err).strip() else type(err).__name__)
+        raise Failed(why, url) if type(err).__name__ == "TimeoutError" or "net::ERR_" in str(err) else StudyError(why)
 
 
 def in_browser_thread(ask: Callable):
@@ -1755,13 +1780,16 @@ def arxiv_get(url: str, sleep: Optional[Callable] = None, clock: Optional[Callab
     """Send one request to arXiv's API and return browser_get's bytes. Requests go one at a time, all from the thread that sent
     the first one, ARXIV_INTERVAL seconds after the previous one ends, also when another command on the store sent it, as
     arXiv's API terms ask. A limit that names its wait is waited out, once (see rate_limited). After any other refusal, HTTP
-    403, 429 or 503, no later arXiv request is sent in this process, and each raises the reason instead."""
+    403, 429 or 503, no later arXiv request is sent in this process, and each raises the reason instead. A request that fails is
+    sent once more when after_failure says so."""
     store = current_store() if sleep is None and clock is None else None
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     one = contextlib.nullcontext() if store is None else locked(
         opened_store(store) / ARXIV_LOCK, "another command is asking arXiv; waiting for its answer")
+    said = None
     with _arxiv_lock, one:
         while True:
+            failed = False
             check_service(url)
             if store is not None:
                 take_turn(store, "export.arxiv.org", ARXIV_INTERVAL)
@@ -1780,10 +1808,14 @@ def arxiv_get(url: str, sleep: Optional[Callable] = None, clock: Optional[Callab
                     stop_service(url, err.code)
                     err.temporary = True  # arXiv's HTTP 403 is a pace refusal too, which ends after hours
                     raise
+            except Failed as err:
+                said, failed = after_failure(err, said, False), True
             finally:
                 _last_arxiv[0] = clock()
                 if store is not None:
                     turn_ended(store, "export.arxiv.org", ARXIV_INTERVAL)
+            if failed:
+                sleep(TRY_AGAIN)
 
 
 def use_keys(folder: Optional[Path]) -> None:

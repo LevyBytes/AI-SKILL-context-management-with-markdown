@@ -139,6 +139,54 @@ def _(folder):
             and "https://downforeveryoneorjustme.com/api.down.test" in unknown[1])
 
 
+@check("arxiv_fails_too", "arXiv's API that fails in the headless browser is asked once more like any other service, and after a second failure no more in "
+                         "that run; a refusal and an HTTP 400 are not tried again, and an error of the browser itself says nothing about arXiv")
+def _(folder):
+    class Answer:
+        def __init__(self, status: int):
+            self.status, self.headers = status, {}
+
+        def body(self) -> bytes:
+            return b"<feed/>"
+    slow, broken, lost = type("TimeoutError", (Exception,), {}), RuntimeError("Target crashed"), RuntimeError("net::ERR_CONNECTION_RESET at x")
+    url, seen = "https://export.arxiv.org/api/query?id_list=", []
+    for number, answers in enumerate(([500, 200], [slow("30000 ms exceeded"), 200], [lost, 200], [None, 200], [502, 500], [403], [broken], [400])):
+        store = folder / str(number)
+        store.mkdir()
+        sites, waits, got = Sites(store, [], "up"), [], []
+        left = list(answers)
+
+        def goto(address, **_):
+            waits.append(sites.moved)
+            answer = left.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return None if answer is None else Answer(answer)
+        real, began = time.time, time.monotonic
+        S._stopped.clear()
+        S._down.clear()
+        S._last_arxiv[0] = 0.0
+        S.use_store(store)
+        try:
+            with mock.patch.object(S, "_browser_page", lambda: mock.Mock(goto=goto)), mock.patch.object(time, "sleep", sites.sleep), \
+                    mock.patch.object(time, "time", lambda: real() + sites.moved), mock.patch.object(time, "monotonic", lambda: began() + sites.moved), \
+                    mock.patch.object(S, "site_status", [sites.look]), contextlib.redirect_stderr(sites.out):
+                for name in "xy" if len(answers) == 2 and answers[1] == 500 or answers == [403] else "x":
+                    try:
+                        got.append(S.arxiv_get(url + name))
+                    except S.StudyError as err:
+                        got.append(type(err).__name__)
+        finally:
+            S.use_store(None)
+            S._stopped.clear()
+            S._down.clear()
+            S._last_arxiv[0] = 0.0
+        seen.append((got, len(waits), len(waits) < 2 or waits[1] - waits[0] >= 14, sites.looked, len(sites.told())))
+    host = ["export.arxiv.org"]
+    return seen == [([b"<feed/>"], 2, True, host, 0)] * 4 + [(["Unreached"] * 2, 2, True, host, 1), (["Refused", "Unreached"], 1, True, [], 0),
+                                                            *[(["StudyError"], 1, True, [], 0)] * 2]
+
+
 @check("limits_still_refuse", "HTTP 429 without a wait and HTTP 403 stay refusals that only the owner ends: nothing is looked up or tried again")
 def _(folder):
     seen = []

@@ -19,7 +19,7 @@ A deny entry only matches text, and its `*` also stands for spaces. So `Bash(git
 
 Claude Code can refuse to let an agent edit its settings files, so an agent may be unable to add the entries itself. The owner then runs the script.
 
-A project whose hooks are already installed gets the hook's block when `copy_tools.py` refreshes its scripts, with no change to its hook files and no new trust to give.
+A project whose hooks are already installed gets the hook's block when `copy_tools.py` refreshes its scripts, with no change to its hook files, so the agent does not ask to trust them again. It still changes what the installed hooks do, so get the owner's approval first.
 
 ## Letting agents change Git
 

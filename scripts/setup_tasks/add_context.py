@@ -44,10 +44,10 @@ def build(root: Path, args: argparse.Namespace) -> Any:
     if args.separate or not set(context["router_parity"]["routers"]) <= set(routers):
         context["router_parity"] = None
     space = P.Workspace(root, P.workspace_file(root, args.workspace, may_create=True))
-    folders = space.folders or {root.name: root}
+    folders = space.listed or [(root.name, root)]
     manifest = {
         "project": {"identity": P.shown_name(root, args.name_prefix), "context_root": str(root), "source_root": str(root)},
-        "workspace": {"folder_order": [str(path) for path in folders.values()], "folder_names": list(folders)},
+        "workspace": {"folder_order": [str(path) for _, path in folders], "folder_names": [name for name, _ in folders]},
         "providers": {},
         "context": context,
     }
@@ -124,6 +124,27 @@ def self_test(folder: Path, expect: P.Expect) -> None:
     expect("separate", status == 0 and all("## Context Documents" in text and "can differ from" in text for text in texts.values())
            and not P.V.imported_files(texts["GEMINI.md"], root / "GEMINI.md"),
            f"--separate writes a full router for each agent, with no import ({lines[-1:]})")
+    # Another workspace folder with the project's own name: the brief lists both, each with its own place.
+    root = P.sample_project(folder / "one-name")
+    path, twin = root / P.DEFAULT_WORKSPACE, root.parent / "Twin" / "Sample"
+    path.write_bytes(P.I.json_bytes({**P.read_json(path), "folders": [*P.read_json(path)["folders"], {"path": "../../Twin/Sample"}]}))
+    status, lines = P.attempt(build, root, parse_args(["--harness", "claude"]))
+    listed = [line for line in (root / "PROJECT_BRIEF.md").read_text(encoding="utf-8").splitlines() if line.startswith("- `Sample`: ")] if status == 0 else []
+    expect("name_used_twice", listed == [f"- `Sample`: `{root}` (context root)", f"- `Sample`: `{twin}`"],
+           f"a workspace folder of the project's name is listed beside the project ({status}, {listed or lines[-2:]})")
+
+    # A separate GEMINI.md beside an AGENTS.md that is there already: Antigravity loads both, whichever agent this run writes for.
+    mine, told = "# Mine\n\n## Rules\n\n- Keep this.\n", []
+    for name in ("alone", "beside"):
+        root = P.sample_project(folder / f"separate-{name}")
+        if name == "beside":
+            (root / "AGENTS.md").write_text(mine, encoding="utf-8", newline="\n")
+        status, lines = P.attempt(build, root, parse_args(["--harness", "gemini", "--separate"]))
+        told.append((status, "Antigravity also loads `AGENTS.md`" in (root / "GEMINI.md").read_text(encoding="utf-8") if status == 0 else None,
+                     (root / "AGENTS.md").is_file() and (root / "AGENTS.md").read_text(encoding="utf-8") == mine,
+                     (root / "context/CHECKPOINT_CODEX.md").exists()))
+    expect("separate_beside_codex", told == [(0, False, False, False), (0, True, True, False)],
+           f"a separate GEMINI.md names the AGENTS.md that is there already, which stays as it is ({told})")
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:

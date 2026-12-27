@@ -20,6 +20,8 @@ Usage (run the script by its path, with the interpreter named; --state is a fold
                                      press a button or link of the page that open left for you to look at
   watch  --state ... --queue ... --downloads ... [--work <n> ...] [--seconds <n>]
                                      only wait for the human checks that are on, and take over when they are passed
+  record --state ... --queue ... --work <n> --request <n> --result <result> --note <text> [--sign <sign>] [--copy <URL>] [--versions <URL>]
+                                     the outcome of a page that you looked at, with the address that the window shows
   look   --state <folder>            what the window shows now, with its buttons and links to files
   tool   --state <folder> <tool> [<JSON arguments>]     one call of any tool of the server
   stop   --state <folder>            end the server that serve runs
@@ -133,6 +135,10 @@ READ_FILE = """async () => { const r = await fetch(location.href, {cache: 'force
  for (let i = 0; i < b.length; i += 32768) s += String.fromCharCode.apply(null, b.subarray(i, i + 32768));
  return {status: r.status, data: btoa(s)}; }"""
 
+
+# A tab that is not in front, read where it is: the server's own evaluate only reads the one in front.
+READ_BEHIND = """async (page) => { const found = page.context().pages().find(p => p.url() === ADDRESS);
+ return found ? await found.evaluate(READ) : null; }"""
 
 # A link of the page to itself, over the whole page, which Chrome downloads into its folder without a window. It is clicked with the
 # server's own click: a second download that a script starts at the same site is stopped by Chrome, or asked about.
@@ -466,6 +472,20 @@ def note_of(page: dict) -> str:
 
 # ------------------------------------------------------------------------------- the window
 
+def came_from(file: Path) -> str:
+    """The address that Chrome says it downloaded a file from, after every redirect, or "". On Windows it keeps that beside the file."""
+    if os.name == "nt":
+        with contextlib.suppress(OSError, ValueError), open("{0}:Zone.Identifier".format(file), encoding="utf-8", errors="replace") as kept:
+            found = re.search(r"^HostUrl=(https?://\S+)", kept.read(8192), re.MULTILINE)
+            return fetch.web_address(found.group(1)) if found else ""
+    return ""
+
+
+def mark(address: str) -> str:
+    """A short digest of a tab's address, so that a queue file does not name what else the owner has open."""
+    return fetch.sha256_bytes(address.encode("utf-8"))[:12]
+
+
 class Browser:
     """The browser window that the server drives: its tabs, the page in front, and the files it brings."""
 
@@ -473,6 +493,10 @@ class Browser:
         self.state, self.downloads = state, downloads
         self.folders, self.taken = [downloads] if downloads else [], set()   # taken: the files that were offered for a work already
         self.mine = False   # whether this command has the window now
+        # The address that was asked for, why nothing of the page at an address may be used then, which the queue's session knows, and
+        # where Chrome says that the last file came from.
+        self.asked, self.halted, self.origin = "", lambda at, asked: "", ""
+        self.last_look = lambda: None   # called right before an address is asked for; it raises when that may not happen any more
 
     def connect(self) -> None:
         """Wait until the owner has allowed the connection, and find where Chrome itself saves its downloads. Until then no page can
@@ -513,7 +537,20 @@ class Browser:
 
     def evaluate(self, function: str):
         """The value of a function in the page in front, or None."""
-        said, wrong = self.call("browser_evaluate", function=function)
+        return self.value_of(*self.call("browser_evaluate", function=function))
+
+    def behind(self, tab: dict) -> Optional[dict]:
+        """The page of a tab that is not in front, which stays where it is, or None when it cannot be read or another tab shows the
+        same address."""
+        if sum(other["address"] == tab["address"] for other in self.tabs()) != 1:
+            return None
+        page = self.value_of(*self.call("browser_run_code_unsafe", code=READ_BEHIND.replace("ADDRESS", json.dumps(tab["address"])).replace(
+            "READ", READ_PAGE)))
+        return dict(page, saved=None) if isinstance(page, dict) and "text" in page else None
+
+    @staticmethod
+    def value_of(said: str, wrong: bool):
+        """The value in what a tool of the server said, or None."""
         value = said.partition("### Result\n")[2].lstrip()
         if wrong or not value:
             return None
@@ -579,11 +616,12 @@ class Browser:
     def open(self, address: str, since: float, taken: set) -> dict:
         """Open an address once and return the page or the file that came."""
         self.free_tab(taken)
-        shown, before = self.read()["at"], self.tabs()
+        shown, before, self.asked = self.read()["at"], self.tabs(), address
+        self.last_look()
         said, _ = self.call("browser_navigate", url=address)
         page = self.arrive(before, since, said)
         # A download leaves the window at the page it showed before, which has nothing to do with the file.
-        return dict(page, at=address) if page["saved"] and page["at"] == shown else page
+        return self.located(page, address) if page["saved"] and page["window"] == shown else page
 
     def press(self, control: dict, since: float) -> dict:
         before = self.tabs()
@@ -593,8 +631,9 @@ class Browser:
     def arrive(self, before: list, since: float, said: str) -> dict:
         """What came after a page was opened or a control pressed: a file, as the page's saved, or the page that the window shows
         then. A PDF can replace the page, open in another tab or be downloaded, so each is looked for until one is there or the
-        page has had its time."""
-        known, read = {(t["index"], t["address"]) for t in before}, False
+        page has had its time. A PDF of a stopped service is not asked for again, and when the site refuses to give one out a second
+        time, that is what the page then says."""
+        known, read, refused = {(t["index"], t["address"]) for t in before}, False, 0
         begun, wait = time.time(), STARTING_WAIT if STARTING.search(said) else PAGE_WAIT
         while True:
             opened = sorted((t for t in self.tabs() if (t["index"], t["address"]) not in known), key=lambda t: t["current"])
@@ -607,32 +646,42 @@ class Browser:
                 page = self.read()
             file = self.kept_by_server(said) or self.downloaded(since)
             if file is None and page["type"] == "application/pdf" and not read:
-                file, read = self.shown(page["at"]), True   # once: Chrome often asks the site for it again
+                why = self.halted(page["at"], self.asked)
+                if why:
+                    return dict(page, halted=why)
+                (file, status), read = self.shown(page["at"]), True   # once: Chrome often asks the site for it again
                 if file is None:
+                    refused = status if status in (401, 403, 429) else 0
                     self.evaluate(SAVE_LINK)
                     self.call("browser_click", element="the page's link to its own file", target="#study-file")
                     wait = max(wait, STARTING_WAIT)
             if file is not None:
-                return dict(page, saved=file)
+                return self.located(dict(page, saved=file, window=page["at"]), page["at"])
             if kind_of(page)[0] == "check":
                 return page
             if STARTING.search(page["title"] + "\n" + page["text"][:SHORT_PAGE]):
                 wait = max(wait, STARTING_WAIT)
             spent = time.time() - begun
             if spent >= (DOWNLOAD_WAIT if self.unfinished(since) else wait) or spent >= 2 and kind_of(page)[0] != "page":
-                return page
+                return dict(page, status=refused) if refused else page
             time.sleep(1)
 
-    def shown(self, address: str) -> Optional[Path]:
-        """The PDF that the page in front shows, fetched by that page and written into the download folder."""
+    def located(self, page: dict, at: str) -> dict:
+        """The page with a file that came, at the address the file came from: at, or the one that Chrome kept when a redirect led the
+        download to another service, which the window does not show."""
+        return dict(page, at=self.origin if self.origin and fetch.service_of(self.origin) != fetch.service_of(at) else at)
+
+    def shown(self, address: str) -> tuple:
+        """The PDF that the page in front shows, fetched by that page and written into the download folder, or None, and the HTTP
+        status of that fetch."""
         told = self.evaluate(READ_FILE) or {}
         data = study_identity.from_pdf_start(base64.b64decode(told.get("data") or ""))
         if told.get("status") != 200 or not study_identity.is_pdf(data):
-            return None
+            return None, told.get("status") or 0
         name = re.sub(r"[^\w.-]+", "_", urllib.parse.unquote(urllib.parse.urlsplit(address).path.rstrip("/").rpartition("/")[2]))[-80:]
         file = self.unused(re.sub(r"\.pdf$", "", name.strip("._"), flags=re.IGNORECASE) or "study", ".pdf")
         fetch._write(file, data)
-        return self.moved(file)
+        return self.moved(file), 200
 
     def unused(self, stem: str, suffix: str) -> Path:
         """A name in the download folder that no file has."""
@@ -678,6 +727,7 @@ class Browser:
 
     def moved(self, file: Path) -> Path:
         """The file in the download folder, where a file of its name that is there already stays."""
+        self.origin = came_from(file)   # before a move to another drive, which can lose it
         if place_of(file.parent) != place_of(self.downloads):
             kept = self.unused(file.stem, file.suffix)
             shutil.move(str(file), str(kept))
@@ -754,6 +804,8 @@ class Session:
         # By the key of a check's request: its tab's title and address, and when it was last seen on. Then the checks whose tab was
         # closed and those that no work needs any more.
         self.shown, self.looked, self.gone, self.unneeded = {}, {}, set(), set()
+        self.placed = {}   # and where its tab was then, as place_in gives it
+        browser.halted, browser.last_look = lambda at, asked: self.stopped(at, asked) or self.meanwhile(), self.may_open
         self.busy = set()   # the services in whose tabs a human check waits
         # By work and address, for a site that failed in this run: when, what STATUS_SITE said, and whether the second try is still to come.
         self.failures = {}
@@ -803,6 +855,21 @@ class Session:
         with self.queue() as queue:
             return "it led to {0}, which is stopped, so nothing of that page is used".format(service) if queue.refused(service) else ""
 
+    def may_open(self) -> None:
+        """The queue's last look at the open request, right before the browser asks for its page."""
+        with self.queue() as queue:
+            made = queue.open_request()[1]
+            if made:
+                study_queue.may_open(queue, made)
+
+    def meanwhile(self) -> str:
+        """Why the page of the open request may ask its service for nothing more, or "": another request met a refusal there since. A
+        turn that has run out meanwhile is taken again."""
+        with self.queue() as queue:
+            made = queue.open_request()[1]
+            why = study_queue.turn_kept(queue, made) if made else ""
+        return why and "{0}, so its page asked for nothing more".format(why)
+
     def failure(self, number: int, title: str, asked: str, page: dict, last: bool) -> tuple:
         """What follows when a site failed: (the queue's outcome, its note, the line to print). STATUS_SITE is asked once. Unless it says
         that the site is down for everyone, the address is opened once more; last means that nothing here opens it again. An outage and
@@ -828,9 +895,31 @@ class Session:
         return failed["when"] + fetch.TRY_AGAIN if failed and failed["again"] else 0.0
 
     def tab_of(self, waiting: dict) -> Optional[dict]:
-        """The tab where a check waits."""
-        tabs = [t for t in self.browser.tabs() if fetch.service_of(t["address"]) in self.sites(waiting["made"])]
-        return next((t for t in tabs if t["address"] == waiting["made"].get("at")), tabs[0] if tabs else None)
+        """The tab where a check waits, also after its page changed, or None when it cannot be told from the other tabs. Another tab of
+        the same service says nothing about the check."""
+        made, tabs = waiting["made"], self.browser.tabs()
+        marks = [mark(t["address"]) for t in tabs]
+        known = self.placed.get(made["key"]) or made.get("tabs")
+        if known:
+            at, last = known["at"], known["open"][known["at"]]
+            others = known["open"][:at] + known["open"][at + 1:]
+            same = [n for n, one in enumerate(marks) if one == last]
+            if same:
+                found = at if at in same else same[0] if last not in others else None
+            else:   # a closed tab moves those after it up, so with fewer tabs nothing says which one this was
+                found = at if len(tabs) >= len(known["open"]) and marks[at] not in others and fetch.service_of(
+                    tabs[at]["address"]) in self.sites(made) else None
+        else:   # recorded without the browser script: the address it was recorded with
+            found = next((n for n, t in enumerate(tabs) if t["address"] == made.get("at")), None)
+        if found is None:
+            return None
+        self.placed[made["key"]] = {"at": found, "open": marks}
+        return tabs[found]
+
+    def place_in(self) -> dict:
+        """Where the tab in front stands among all of them, to know it again: its place, and a digest of each address."""
+        tabs = self.browser.tabs()
+        return {"at": next((n for n, t in enumerate(tabs) if t["current"]), 0), "open": [mark(t["address"]) for t in tabs]}
 
     def front(self) -> None:
         """Leave the tab of a waiting check in front, where the owner looks for it."""
@@ -870,7 +959,7 @@ class Session:
         as for failure."""
         copies, versions, note, line = [], "", "", ""
         listing, listed = ((urllib.parse.urlsplit(a).hostname or "").startswith("scholar.google.") for a in (page["at"], asked))
-        stopped = self.stopped(page["at"], asked)
+        stopped = page.get("halted") or self.stopped(page["at"], asked)
         if not (page["saved"] or stopped) and kind_of(page)[0] == "page" and page["type"] != "application/pdf" and (listing or not listed):
             if listing:
                 mine = results_for(title, results_of(self.browser.nodes(), page["at"]))
@@ -879,14 +968,15 @@ class Session:
                 note = "{0} results with this title, {1} copies".format(len(mine), len(copies))
             else:
                 page, copies = self.take(page, since, asked)
-                stopped = self.stopped(page["at"], asked)
+                stopped = page.get("halted") or self.stopped(page["at"], asked)
         kind, sign = kind_of(page)
         at = page["at"] if fetch.web_address(page["at"]) or page["at"].startswith(study_queue.NOT_LOADED) else ""
         site = urllib.parse.urlsplit(page["at"]).hostname or ""
         if stopped and (page["saved"] or not sign):   # its address waits for the owner's words like any other of that service
-            kind, sign, note = "failed" if listed else "nothing", "", stopped + (
+            mine = fetch.service_of(page["at"]) == fetch.service_of(asked)   # then its own address is asked again once the owner allowed it
+            kind, sign, note = "failed" if listed or mine else "nothing", "", stopped + (
                 "; {0} came from it and stays there".format(page["saved"]) if page["saved"] else "")
-            copies += [page["at"]] if not listed and page["at"] not in copies else []
+            copies += [page["at"]] if not (listed or mine) and page["at"] not in copies else []
         elif page["saved"]:
             return self.offer(number, place, page["saved"], at)
         if kind == "page" and listed and not listing:   # such as a page that asks for consent first: the search was not read
@@ -906,7 +996,7 @@ class Session:
             if result != "answered":   # what its page named before it ended so
                 study_queue.add_copies(work, fetch.service_of(asked), copies)
             study_queue.outcome(queue, work, place, result, sign or None, note or note_of(page), at or None,
-                                tuple(copies) if result == "answered" else (), versions)
+                                tuple(copies) if result == "answered" else (), versions, tabs=self.place_in() if kind == "check" else None)
         if kind == "check":
             say("ASK THE OWNER: please pass the human check of {0} in the browser window, for work {1}, {2!r}".format(site, number, title))
             return 3
@@ -933,14 +1023,17 @@ class Session:
                     pressed.add(key)
             if step is None:
                 break
+            why = self.meanwhile()
+            if why:
+                return dict(page, halted=why), elsewhere
             say("  pressing {0!r}".format(step["name"][:80]))
             page = self.browser.press(step, since)
             if page["saved"] or kind_of(page)[0] != "page" or page["type"] == "application/pdf" or self.stopped(page["at"], asked):
                 return page, elsewhere
         declared = fetch.web_address(urllib.parse.urljoin(page["at"], declared)) if declared else ""
         if declared and fetch.service_of(declared) == fetch.service_of(page["at"]) and declared not in {a for _, a in pressed}:
-            before = self.browser.tabs()
-            page = self.browser.arrive(before, since, self.browser.call("browser_navigate", url=declared)[0])
+            before, why = self.browser.tabs(), self.meanwhile()
+            page = dict(page, halted=why) if why else self.browser.arrive(before, since, self.browser.call("browser_navigate", url=declared)[0])
         elif declared and fetch.service_of(declared) != fetch.service_of(page["at"]) and declared not in elsewhere:
             elsewhere.append(declared)
         return page, elsewhere
@@ -956,12 +1049,12 @@ class Session:
             study_queue.choose(queue, work, source, "it gave a PDF")
         return self.save(number, file, source)
 
-    def save(self, number: int, file: Path, source: str) -> int:
+    def save(self, number: int, file: Path, source: str, version: Optional[str] = None) -> int:
         with self.queue() as queue:
             work, printed = queue.work(number), io.StringIO()
             try:
                 with contextlib.redirect_stdout(printed):
-                    study_queue.offer(queue, work, file, source, None, {})
+                    study_queue.offer(queue, work, file, source, version, {})
             except (study_queue.QueueError, fetch.StudyError) as err:
                 say("NOT SAVED: work {0}: {1}".format(number, err))
                 return 0
@@ -989,7 +1082,7 @@ class Session:
                 say("work {0} has its outcome from elsewhere: the check of {1} needs nobody any more".format(
                     waiting["work"], urllib.parse.urlsplit(made.get("at") or made["address"]).hostname))
             with self.browser.turn():
-                tab = self.tab_of(waiting)
+                tab, self.browser.asked = self.tab_of(waiting), made["address"]
                 if tab is None:
                     came = ", ".join(str(file) for file in self.browser.new_files(since))
                     say("the tab with the check of work {0} is closed, so nothing shows that it was passed; allow {1} with the owner's words and "
@@ -997,8 +1090,11 @@ class Session:
                                                         ", or offer the file with study_queue.py when it is the study: " + came if came else ""))
                     self.gone.add(key)
                     continue
-                # A tab behind the front one is only put in front once its title or address changed: that disturbs nobody.
-                if not tab["current"] and self.shown.setdefault(key, (tab["title"], tab["address"])) == (tab["title"], tab["address"]):
+                # A tab behind the front one is read where it is, and only put in front once its check is over: that disturbs nobody. When it
+                # cannot be read there, a change of its title or address says so.
+                there = None if tab["current"] else self.browser.behind(tab)
+                if not tab["current"] and (kind_of(there)[0] == "check" if there else self.shown.setdefault(
+                        key, (tab["title"], tab["address"])) == (tab["title"], tab["address"])):
                     still, self.looked[key] = still + waiting["needed"], now
                     continue
                 self.shown[key] = (tab["title"], tab["address"])
@@ -1052,7 +1148,7 @@ class Session:
             if kept:
                 self.save(number, Path(kept["file"]), kept.get("at") or kept["address"])
             elif last and Path(last["file"]).is_file():
-                self.save(number, Path(last["file"]), last["from"])
+                self.save(number, Path(last["file"]), last["from"], (last.get("told") or {}).get("version"))
             elif chosen:
                 self.visit(number, chosen, again="the chosen copy has no file yet")
         else:
@@ -1071,12 +1167,13 @@ class Session:
                 answers = {w["n"]: sum(q["answer"] is not None for q in w["questions"]) for w in queue.data["works"]}
                 tried = {(key[0], key[1], key[2]) for key in done if len(key) == 4 and key[3] == answers[key[0]]}
                 ready, waits = study_queue.steps_of(queue, only, tried)
-                # A file is offered again only after another answer of the owner, or when a service did not answer for its record:
-                # nothing else here changes what the store says of it.
+                # A file is offered again only after another answer of the owner, when a service did not answer for its record, or when a
+                # stop interrupted its save: nothing else here changes what the store says of it.
                 todo = [(w["n"], s, (w["n"], s["do"], s.get("address", ""), answers[w["n"]]))
                         for w, s in ready if s["do"] not in ("look", "page")]
                 todo = [item for item in todo if item[1]["do"] != "offer" or queue.work(item[0])["events"][-1]["by"] == "owner"
                         or not queue.work(item[0])["offers"] or queue.work(item[0])["offers"][-1].get("again")
+                        or queue.work(item[0])["offers"][-1]["outcome"] == "interrupted"
                         or study_queue.unoffered(queue.work(item[0]))]
                 todo = [item for item in todo if item[2] not in done]
                 entries = fetch.read_services(queue.store)
@@ -1148,6 +1245,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub = command("press", "press a control of the page that open left", queue=True)
     sub.add_argument("--work", type=int, required=True)
     sub.add_argument("--control", required=True, help="its name, or its ref in the snapshot")
+    sub = command("record", "record the outcome of a page that you looked at, with the address that the window shows")
+    sub.add_argument("--queue", type=Path, required=True, help="study_queue.py's queue file")
+    for name in ("--work", "--request"):
+        sub.add_argument(name, type=int, required=True)
+    sub.add_argument("--result", choices=[result for result in study_queue.RESULTS if result not in ("downloaded", "unopened")], required=True)
+    sub.add_argument("--sign", choices=study_queue.SIGNS, help="what the refusal looked like")
+    sub.add_argument("--note", required=True, help="what the page showed")
+    sub.add_argument("--copy", action="append", default=[], help="the address of a copy of this very work that a search showed")
+    sub.add_argument("--versions", default="", help="the address of a search's list of all versions of this work")
     command("look", "say what the window shows")
     sub = command("tool", "call a tool of the server")
     sub.add_argument("tool")
@@ -1173,6 +1279,9 @@ def press_control(session: Session, number: int, wanted: str) -> int:
                  if n["ref"] and (n["ref"] == wanted or n["role"] in ("link", "button") and name_of(nodes, i).strip() == wanted.strip())]
         if len(found) != 1:
             raise BrowserError("The page has {0} controls {1!r}; name one by its ref.".format(len(found), wanted))
+        why = session.meanwhile()
+        if why:
+            raise BrowserError("Nothing is pressed: {0}. Press it once the owner has allowed that, or record --result failed.".format(why))
         return session.settle(number, title, place, made["address"], session.browser.press(found[0], since), since, attended=True, last=True)
 
 
@@ -1207,6 +1316,12 @@ def run_command(args) -> int:
         return 0
     if not args.queue.is_file():
         raise BrowserError("No such queue file: {0}".format(args.queue))
+    if args.command == "record":
+        with browser.turn():
+            at = browser.read()["at"]
+        more = [part for name, value in (("--sign", args.sign), ("--versions", args.versions)) if value for part in (name, value)]
+        return study_queue.main(["outcome", "--queue", str(args.queue), "--work", str(args.work), "--request", str(args.request), "--result", args.result,
+                                 "--note", args.note, "--at", at, *more, *(part for copy in args.copy for part in ("--copy", copy))], window=at)
     browser.connect()
     session = Session(browser, args.queue)
     fetch.use_keys(fetch.project_keys(args.keys))
@@ -1223,6 +1338,7 @@ def run_command(args) -> int:
         if not ready or not ready[0][1].get("address"):
             raise BrowserError("Work {0}: {1}.".format(args.work, ready[0][1]["text"] if ready else waits[0][1] if waits else "is done"))
         address, query = ready[0][1]["address"], ready[0][1]["query"]
+    address = fetch.leads_to(address)
     code = session.visit(args.work, address, query, args.again, attended=True)
     due = session.second_try(args.work, address)
     if due:

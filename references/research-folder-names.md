@@ -17,7 +17,7 @@ OpenAlex assigns topics with a model and a score, so a later fetch can classify 
 
 ## A web page's address
 
-A page can declare its own address, in its canonical link or else its `og:url`. A site can fill that in wrongly, with a placeholder such as `https://REPLACE_ME/`, an internal host or one address on every page, and two pages would then count as one work. So the study script uses the declared address only when it is on the host the page was served from, ignoring `www.`, and is not the site's front page declared by another page. Otherwise it uses the address that served the page, or the one given with `--page`, and prints a note.
+A page can declare its own address, in its canonical link or else its `og:url`. A site can fill that in wrongly, with a placeholder such as `https://REPLACE_ME/`, an internal host or one address on every page, and two pages would then count as one work. So the study script uses the declared address only when it is on the host the page was served from, ignoring `www.`, and is not the site's front page declared by another page. Otherwise it uses the address that served the page, and prints a note. For a page saved earlier, whose file `--page` names, that is the address given as the work's ID.
 
 A stored page is replaced only by a page from the address the stored one came from. When a page from another address goes by the same address, the script stops before writing anything, with `--plan` too, and names both. Compare the two pages, then choose:
 

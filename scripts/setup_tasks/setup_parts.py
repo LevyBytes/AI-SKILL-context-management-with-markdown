@@ -83,13 +83,12 @@ class Workspace:
         original = I.read_existing(self.path)
         data = V.require_mapping(V.strict_json(original, "VS Code workspace"), "workspace file") if original else {}
         self.settings = V.require_mapping(data.get("settings", {}), "workspace settings")
-        self.folders: dict[str, Path] = {}
         self.listed: list[tuple[str, Path]] = []   # every folder, also where two have the same name
         for entry in V.require_list(data.get("folders", []), "workspace folders"):
             if isinstance(entry, dict) and isinstance(entry.get("path"), str):
                 folder = Path(os.path.abspath(self.path.parent / entry["path"]))
-                self.folders[str(entry.get("name") or folder.name)] = folder
                 self.listed.append((str(entry.get("name") or folder.name), folder))
+        self.folders = V.named_folders(self.listed)
 
     def name_of(self, folder: Path) -> str | None:
         """The workspace's name for a folder, or None when the workspace does not list it."""
@@ -150,8 +149,8 @@ class Workspace:
 
 
 def venv_folders(space: Workspace) -> dict[str, Any]:
-    """The folder names that plan_venv uses to resolve a ${workspaceFolder:Name} path."""
-    return {"folder_names": list(space.folders), "folder_order": [str(path) for path in space.folders.values()]}
+    """The folder names that plan_venv uses to resolve a ${workspaceFolder:Name} path, each as often as the workspace has it."""
+    return {"folder_names": [name for name, _ in space.listed], "folder_order": [str(path) for _, path in space.listed]}
 
 
 def chosen_harnesses(root: Path, given: list[str] | None) -> list[str]:

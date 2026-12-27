@@ -67,7 +67,7 @@ SHELL_TOOLS = {"claude": {"Bash", "Monitor", "PowerShell"}, "codex": {"Bash"}}  
 # What each script of a project must define for the hook to refuse Git changes, and the version of the Git blocks that these scripts
 # and this check make together. Each of the four names it: raise it in all of them whenever what they refuse changes, so that a set
 # of which only a part was copied is told from a whole one.
-GIT_BLOCKS = 4
+GIT_BLOCKS = 5
 GIT_PARTS = {"context_hooks.py": "git_block", "git_guard.py": "refusal", "tasks.py": "git_change_reason"}
 
 

@@ -7,8 +7,11 @@ The script's own --self-test holds the checks of everything else.
 from __future__ import annotations
 
 import contextlib
+import copy
+import datetime
 import io
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -36,8 +39,9 @@ class Desk:
 
     def __init__(self, folder: Path, *records: dict):
         self.folder, self.file, self.store = folder, folder / "queue.json", folder / "store"
-        self.records, self.sent, self.moved, self.registry = list(records), [], 0.0, False
+        self.records, self.sent, self.moved, self.registry, self.leads = list(records), [], 0.0, False, {}
         fetch._s2_cache.clear()
+        fetch._leads.clear()
         self("add", "--out-dir", self.store, *[part for r in records for part in ("--id", r["doi"].removeprefix("https://doi.org/"))])
 
     def __call__(self, command: str, *words) -> str:
@@ -48,9 +52,11 @@ class Desk:
             self.moved += seconds
         fetch._stopped.clear()   # as in a new process
         fetch._down.clear()
-        with mock.patch.object(fetch, "_request", support.platforms(self.records, self.sent, self.registry)), mock.patch.object(time, "sleep", sleep), \
+        with mock.patch.object(fetch, "_request", support.platforms(self.records, self.sent, self.registry, self.leads)), mock.patch.object(time, "sleep", sleep), \
                 mock.patch.object(time, "time", lambda: real() + self.moved), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            S.main([command, "--queue", str(self.file), *map(str, words)])
+            said = support.owner_says(self.folder, str(words[words.index("--words") + 1])) if command in ("allow", "interval") else contextlib.nullcontext()
+            with said:
+                S.main([command, "--queue", str(self.file), *map(str, words)], window=str(words[words.index("--at") + 1]) if "--at" in words else "")
         return out.getvalue()
 
     def work(self, number: int = 1) -> dict:
@@ -288,6 +294,181 @@ def _(folder):
             and "STILL STOPPED" in one and "refusal third" in one and "until the owner allows it" in stopped and "may go to journal.example again" in last
             and [stop["allowed"]["words"] for stop in entry()["refusals"]] == ["the first", "the check was passed in the browser window", "the last"]
             and "GO: open" in again)
+
+
+@check("doi_led_first", "a DOI's address is replaced by the one that doi.org says it leads to, before anything is opened: a stop there, its pace and the sites "
+                        "that are never asked then count; without an answer the address stays")
+def _(folder):
+    doi = "https://doi.org/10.5555/reviews"
+    record = support.openalex(4000000001, "Reviews That Teach", AUTHORS, "2020-05-01", "10.5555/reviews", (doi, JOURNAL), (AUTHOR,))
+    seen = []
+    for number, leads in enumerate((JOURNAL, "https://linkinghub.elsevier.com/retrieve/pii/S1", "https://www.researchgate.net/publication/1", None)):
+        place = folder / str(number)
+        place.mkdir()
+        desk = Desk(place, record)
+        desk.leads = {"10.5555/reviews": leads} if leads else {}
+        desk("start", "--work", 1)
+        seen.append([(c["address"], bool(c["note"])) for c in desk.work()["candidates"]])
+    desk = Desk(folder / "0" / "ask", record) if (folder / "0" / "ask").mkdir() is None else None
+    desk.leads = {"10.5555/other": JOURNAL}
+    desk("start", "--work", 1)
+    fetch.keep_refusal(desk.store, "journal.example", "http-403", "another queue", "older")
+    told = desk("request", "--work", 1, "--address", "https://dx.doi.org/10.5555/other")
+    return (seen == [[(JOURNAL, False), (AUTHOR, False)], [("https://linkinghub.elsevier.com/retrieve/pii/S1", True), (JOURNAL, False), (AUTHOR, False)],
+                     [(JOURNAL, False), (AUTHOR, False)], [(doi, False), (JOURNAL, False), (AUTHOR, False)]]
+            and "refusal older" in told and "GO" not in told and not desk.work()["requests"])
+
+
+@check("words_looked_up", "what ends a stop or sets an interval for every project stands in a message that the owner sent, for a stop after its refusal; the "
+                          "record names the message, or that nothing could look it up")
+def _(folder):
+    desk = Desk(folder, REVIEWS)
+    entry = lambda: fetch.read_services(desk.store)["journal.example"]
+    with support.owner_says(folder, "Yes, allow it now.") as log:
+        pass
+    earlier = log.read_text(encoding="utf-8")
+    desk.moved = 60
+    with mock.patch.object(time, "time", lambda real=time.time: real() + desk.moved):
+        fetch.keep_refusal(desk.store, "journal.example", "http-403", "another queue", "older")
+
+    def run(*words, session: str = "session-1", **more) -> str:
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(folder / "claude"), "CLAUDE_CODE_SESSION_ID": session, "CODEX_THREAD_ID": ""}), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = S.main([words[0], "--queue", str(desk.file), "--service", "journal.example", *map(str, words[1:])])
+        return "{0} {1}".format(code, out.getvalue())
+    allow = ("allow", "--refusal", "older", "--words")
+    old, unsaid = run(*allow, "allow it"), run(*allow, "go on")
+    seconds = ("interval", "--seconds", 5, 9, "--words")
+    part, lost = run(*seconds, "low it"), run(*seconds, "allow it", session="session-2")
+    untouched = bool(entry()["refused"]) and entry()["interval"] is None
+    paced = run(*seconds, "yes,  ALLOW it")
+    log.write_text(earlier + earlier.replace("Yes, allow it now.", "go on").replace(json.loads(earlier)["timestamp"], datetime.datetime.fromtimestamp(
+        time.time() + 90, datetime.timezone.utc).isoformat()), encoding="utf-8")
+    done, said = run(*allow, "go on"), entry()["refusals"][0]["allowed"]["said"]
+    alone, empty = run(*seconds, "nobody said this", session=""), run(*seconds, " ")
+    return (all(told.startswith("1 error: No message of the owner") for told in (old, unsaid, part, empty)) and "since the refusal" in old and lost.startswith("1 error: The owner")
+            and untouched and paced.startswith("0") and done.startswith("0 requests may go") and said == {"log": log.as_posix(), "line": 2}
+            and alone.startswith("0 NOT LOOKED UP") and entry()["set"]["said"] is None)
+
+
+@check("turn_made_longer", "the last look before a page is opened gives its request the site for a whole new hold, and a check that was passed keeps the site for "
+                           "the page behind it, unless another page has it")
+def _(folder):
+    seen = []
+    for other in (None, {"id": "other", "until": time.time() + 200}, {"id": "other", "until": time.time() - 1}):
+        place = folder / str(len(seen))
+        place.mkdir()
+        desk = Desk(place, REVIEWS)
+        desk("start", "--work", 1)
+        desk("request", "--work", 1, "--address", JOURNAL)
+        with fetch.services(desk.store) as entries:
+            entries["journal.example"]["held"]["until"] = time.time() + 5
+        with S.opened(desk.file) as queue:
+            why = S.turn_kept(queue, queue.work(1)["requests"][0])
+        longer = fetch.read_services(desk.store)["journal.example"]["held"]["until"] - time.time() > 200
+        desk("outcome", "--work", 1, "--request", 1, "--result", "refused", "--sign", "captcha", "--note", "a check", "--at", JOURNAL)
+        with fetch.services(desk.store) as entries:
+            entries["journal.example"]["held"] = other
+        desk("passed", "--work", 1, "--request", 1)
+        held = fetch.read_services(desk.store)["journal.example"]["held"]
+        seen.append((why, longer, held["id"] == desk.work()["requests"][0]["key"]))
+    return seen == [("", True, True), ("", True, False), ("", True, True)]
+
+
+@check("address_from_the_window", "an outcome given by hand counts only for the service that was asked: another one's address is read from the window by the "
+                                  "browser script, or is one that the request already has")
+def _(folder):
+    desk = Desk(folder, REVIEWS)
+    desk("start", "--work", 1)
+    desk("request", "--work", 1, "--address", JOURNAL)
+    words = ["outcome", "--queue", str(desk.file), "--work", "1", "--request", "1", "--result", "answered", "--note", "a page", "--at"]
+    codes, out = [], io.StringIO()
+    with contextlib.redirect_stderr(out), contextlib.redirect_stdout(out):
+        codes.append(S.main([*words, LIBRARY]))
+        codes.append(S.main([*words, LIBRARY], window=AUTHOR))
+        untouched = "library.example" not in fetch.read_services(desk.store) and desk.work()["requests"][0]["outcome"] is None
+        queue = json.loads(desk.file.read_text(encoding="utf-8"))
+        queue["works"][0]["requests"][0]["at"] = LIBRARY   # a stop between the two saves of an outcome
+        desk.file.write_text(json.dumps(queue), encoding="utf-8")
+        codes.append(S.main([*words, LIBRARY]))
+    return codes == [1, 1, 0] and untouched and "study_browser.py" in out.getvalue() and desk.work()["requests"][0]["outcome"] == "answered"
+
+
+@check("one_locked_record", "what the queue reads of a stored work it reads under one hold of the store, so that no other save can change the record between two looks")
+def _(folder):
+    first = Desk(folder / "a", REVIEWS)
+    file, loose = folder / "a.pdf", []
+    file.write_bytes(GOOD)
+    first("start", "--work", 1)
+    real = {name: getattr(fetch, name) for name in ("complete", "record_files", "work_folders", "find_existing")}
+
+    def held(name: str):
+        def look(*args, **more):
+            if getattr(fetch._holding, "store", None) is None and (first.store / fetch.STORE_LOCK).exists():
+                loose.append(name)
+            return real[name](*args, **more)
+        return look
+    with mock.patch.object(fetch, "save_study", side_effect=KeyboardInterrupt), contextlib.suppress(KeyboardInterrupt):
+        first("offer", "--work", 1, "--file", file, "--from", AUTHOR)
+    again = copy.copy(first)
+    again.file = folder / "b.json"
+    first("offer", "--work", 1, "--file", file, "--from", AUTHOR)
+    queue = json.loads(first.file.read_text(encoding="utf-8"))
+    queue["works"][0].update(state="found", file=None)
+    queue["works"][0]["offers"][-1].update(outcome="saving", before=[])
+    first.file.write_text(json.dumps(queue), encoding="utf-8")
+    with contextlib.ExitStack() as stack:
+        for name in real:
+            stack.enter_context(mock.patch.object(fetch, name, held(name)))
+        told = first("status")
+        again("add", "--out-dir", first.store, "--id", "10.5555/reviews")
+        with S.opened(first.file) as opened:
+            before = S.records_of(opened, fetch.sha256_bytes(GOOD))
+    return first.work()["state"] == again.work()["state"] == "saved" and len(before) == 1 and loose == [] and "saved" in told
+
+
+@check("hold_released_first", "a stop while a request is recorded as unopened leaves no service held: the request is still open and can be recorded again")
+def _(folder):
+    desk = Desk(folder, REVIEWS)
+    desk("start", "--work", 1)
+    desk("request", "--work", 1, "--address", JOURNAL)
+    words, seen = ("--work", 1, "--request", 1, "--result", "unopened", "--note", "the window was closed"), []
+    entry = lambda: fetch.read_services(desk.store)["journal.example"].get("held")
+    for name in ("save", "turn_ended"):
+        real = S.Queue.save if name == "save" else fetch.turn_ended
+
+        def stopped(*args, real=real, **more):
+            real(*args, **more)
+            raise KeyboardInterrupt
+        held = bool(entry())
+        with contextlib.suppress(KeyboardInterrupt), mock.patch.object(*((S.Queue, "save", stopped) if name == "save" else (fetch, "turn_ended", stopped))):
+            desk("outcome", *words)
+        seen.append((held, bool(entry()), desk.work()["requests"][-1]["outcome"]))
+        if name == "turn_ended":
+            told = desk("outcome", *words)
+            seen.append(("error" in told, bool(entry()), desk.work()["requests"][-1]["outcome"]))
+        desk("request", "--work", 1, "--address", JOURNAL)
+        words = ("--work", 1, "--request", len(desk.work()["requests"]), "--result", "unopened", "--note", "the window was closed")
+    return seen == [(True, False, "unopened"), (True, False, None), (False, False, "unopened")]
+
+
+@check("file_with_outcome", "an outcome can name the file that a download brought, and a stop before its offer then costs no second request; only a file that is there, "
+                            "and only with a download")
+def _(folder):
+    desk = Desk(folder, REVIEWS)
+    file = folder / "reviews.pdf"
+    file.write_bytes(GOOD)
+    desk("start", "--work", 1)
+    desk("request", "--work", 1, "--address", JOURNAL)
+    words = ("--work", 1, "--request", 1, "--note", "a file", "--file")
+    refused = [desk("outcome", *words, file, "--result", "answered"), desk("outcome", *words, folder / "gone.pdf", "--result", "downloaded")]
+    still = desk.work()["requests"][0]["outcome"]
+    desk("outcome", *words, file, "--result", "downloaded")
+    named = desk.next()
+    desk("choose", "--work", 1, "--address", JOURNAL, "--why", "it gave a PDF")
+    return (all("--file is the file" in told for told in refused) and still is None
+            and all(told.startswith("offer {0}, which came from {1}".format(file.as_posix(), JOURNAL)) for told in (named, desk.next())))
 
 
 @check("not_loaded", "a page that did not load is recorded with the browser's own error address, for that result only, and is asked again")

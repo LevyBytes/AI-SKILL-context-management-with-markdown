@@ -6,14 +6,19 @@ writes only in the folder that the temp variable of the environment names, never
 
 from __future__ import annotations
 
+import contextlib
+import datetime
 import importlib.util
 import io
+import json
 import os
 import sys
 import tempfile
+import time
 import traceback
 from pathlib import Path
 from types import ModuleType
+from unittest import mock
 
 sys.dont_write_bytecode = True   # keep the skill folder free of __pycache__
 SCRIPTS = Path(__file__).resolve().parent.parent
@@ -85,7 +90,19 @@ class Checks:
                 counts[result] += 1
                 print(f"{result:8} {code}: {detail}{note}")
         print("SUMMARY  " + " ".join(f"{name.lower()}={count}" for name, count in counts.items()))
-        return 1 if counts["FAILED"] else 0
+        return 1 if counts["FAILED"] else 0 if counts["PASSED"] else 2
+
+
+@contextlib.contextmanager
+def owner_says(folder: Path, words: str):
+    """A session of Claude Code in which the owner has just sent these words, after all that the same folder was given before."""
+    log = folder / "claude" / "projects" / "D--work" / "session-1.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    sent = datetime.datetime.fromtimestamp(time.time() + 1, datetime.timezone.utc).isoformat()
+    with open(log, "a", encoding="utf-8") as out:
+        out.write(json.dumps({"type": "user", "message": {"role": "user", "content": words}, "timestamp": sent, "cwd": "D:/work"}) + "\n")
+    with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(folder / "claude"), "CLAUDE_CODE_SESSION_ID": "session-1"}):
+        yield log
 
 
 def book(*pages: bytes, properties: dict | None = None, codes: bool = False) -> bytes:
@@ -120,13 +137,14 @@ def openalex(number: int, title: str, authors: list[str], date: str, doi: str, p
                               "field": {"display_name": "Computer Science"}}}
 
 
-def platforms(records: list[dict], sent: list, registry: bool = False):
-    """A stand-in for study_fetch._request that answers for OpenAlex from the records, with registry for doi.org too, and has
-    nothing else."""
-    import json
-
+def platforms(records: list[dict], sent: list, registry: bool = False, leads: dict | None = None):
+    """A stand-in for study_fetch._request that answers for OpenAlex from the records, with registry for doi.org too, and with
+    leads, by DOI, for where doi.org says that one leads. It has nothing else."""
     def request(url: str, label: str, *args, **kwargs):
         sent.append(url)
+        handle = url.removeprefix("https://doi.org/api/handles/").removesuffix("?type=URL")
+        if handle in (leads or {}):
+            return json.dumps({"responseCode": 1, "values": [{"index": 1, "type": "URL", "data": {"format": "string", "value": leads[handle]}}]}).encode(), url, "utf-8"
         for record in records:
             doi = record["doi"].removeprefix("https://doi.org/")
             if "api.openalex.org" in url and url.endswith(doi):

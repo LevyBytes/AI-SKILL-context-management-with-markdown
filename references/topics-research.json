@@ -29,7 +29,7 @@
     {
       "topic": "Study audit",
       "file": "references/study-audit.md",
-      "summary": "Open when checking whether errors or signs of fraud were found in a study, reading what the study script says Audit Science lists about it, deciding what a finding means for the work, or asking again about the studies the store holds.",
+      "summary": "Open when checking whether errors or signs of fraud were found in a study, reading what the study script says Audit Science lists about it, showing the user a finding, or asking again about the studies the store holds.",
       "keywords": ["Audit Science", "audit.science", "study_audit.py", "--audit", "retraction", "retracted study", "correction", "expression of concern", "fraud", "fabricated data", "duplicated image", "errors in a study", "research integrity", "PubPeer"]
     },
     {

@@ -88,6 +88,18 @@ def self_test(folder: Path, expect: P.Expect) -> None:
     expect("unnamed_folder", status == 0 and P.files(shown) == held,
            f"an interpreter named through a folder without a name of its own is followed ({status}, {lines[-2:]})")
 
+    # Two folders of one name: ${workspaceFolder:Sample} says neither, so it is not taken for the second one.
+    twins, outcomes = P.sample_project(folder / "twins", {"python.defaultInterpreterPath": V.venv_interpreter("${workspaceFolder:Sample}/.venv")}), []
+    second = twins.parent / "Twin" / "Sample"
+    for place in (twins, second):
+        P.I.stand_in_venv(place / ".venv")
+    path = twins / P.DEFAULT_WORKSPACE
+    path.write_bytes(P.I.json_bytes({**P.read_json(path), "folders": [*P.read_json(path)["folders"], {"path": "../../Twin/Sample"}]}))
+    held = P.files(twins)
+    for given in (".venv", str(second / ".venv"), "${workspaceFolder:Sample}/.venv"):
+        outcomes.append((P.attempt(build, twins, parse_args(["--venv", given]))[0], P.files(twins) == held))
+    expect("one_name_two_folders", outcomes == [(2, True)] * 3, f"a venv named through a folder name that two folders have is refused {outcomes}")
+
     # On Linux both venvs' python can be a link to one base Python; they are still two venvs.
     real, base = os.path.realpath, str(folder / "base" / "python")
     ours = {os.path.normcase(V.venv_interpreter(str(path))) for path in (venv, other)}

@@ -492,11 +492,8 @@ def plan_workspace(plan: Plan, manifest: dict[str, Any]) -> None:
     if venv_path is not None:
         # An existing ${workspaceFolder:Name} form, or the venv's folder, is kept when it leads to the venv's interpreter, as
         # the validator accepts.
-        folder_paths = {
-            folder_label(entry, path.parent): Path(os.path.abspath(path.parent / str(entry["path"])))
-            for entry in folders
-            if isinstance(entry, dict) and "path" in entry
-        }
+        folder_paths = V.named_folders((folder_label(entry, path.parent), Path(os.path.abspath(path.parent / str(entry["path"]))))
+                                       for entry in folders if isinstance(entry, dict) and "path" in entry)
 
         def resolves_to(current: Any, wanted: Any) -> bool:
             if not isinstance(current, str) or not isinstance(wanted, str):
@@ -543,10 +540,8 @@ def plan_venv(plan: Plan, manifest: dict[str, Any]) -> None:
     venv = V.python_venv(contract)
     if not isinstance(venv, dict):
         return
-    folders = {
-        str(name): Path(os.path.abspath(str(path)))
-        for name, path in zip(contract.get("folder_names", []), contract.get("folder_order", []))
-    }
+    folders = V.named_folders((str(name), Path(os.path.abspath(str(path))))
+                              for name, path in zip(contract.get("folder_names", []), contract.get("folder_order", [])))
     folder = Path(os.path.abspath(V.expand_workspace_value(venv["path"], folders)))
     # The venv usually sits outside the project, so the plan names it by its full path.
     complete = (folder / "pyvenv.cfg").is_file() and Path(V.venv_interpreter(str(folder))).is_file()
@@ -740,15 +735,17 @@ def plan_folder(plan: Plan, folder: Path) -> None:
 def check_places(plan: Plan) -> None:
     """A conflict for each planned file or link whose place cannot take it, because a folder is there or a file is where a
     folder above it must be, on disk or in the plan itself, so that a plan never stops halfway through its writes."""
+    def place(path: Path) -> Path:   # where it is on disk, also when a folder above it is a link; what it is itself does not count
+        return Path(os.path.normcase(os.path.join(os.path.realpath(path.parent), path.name)))
     placed = [*plan.writes, *(location for location, _ in plan.links)]
-    folders = {folder for path in (*plan.folders, *plan.venvs) for folder in (path, *path.parents)}
-    folders.update(folder for path in placed for folder in path.parents)
+    folders = {folder for path in map(place, (*plan.folders, *plan.venvs)) for folder in (path, *path.parents)}
+    folders.update(folder for path in placed for folder in place(path).parents)
     for folder in plan.venvs:
         above = next((path for path in (folder, *folder.parents) if os.path.lexists(path)), None)
         if above is not None and not above.is_dir():
             plan.conflict(above, "a file is where a folder of the project's venv must be; move it or give another folder")
     for path in placed:
-        if path in folders:
+        if place(path) in folders:
             plan.conflict(path, "the plan makes both a folder and a file or link here; give one of them another place")
             continue
         above = next((folder for folder in path.parents if os.path.lexists(folder)), None)
@@ -1096,7 +1093,8 @@ def render_context(plan: Plan, manifest: dict[str, Any]) -> dict[Path, str]:
             text = text.replace("__TASK_ROUTES__\n", task_routes(router, root, docs, form, plan.hook_clients))
             for token, value in values.items():
                 text = text.replace(token, value)
-            codex_router = next((name for name in routers if Path(name).name.casefold() == "agents.md"), None)
+            codex_router = next((name for name in routers if Path(name).name.casefold() == "agents.md"),
+                                "AGENTS.md" if (root / "AGENTS.md").is_file() else None)   # one that another run wrote counts too
             if harness == "Gemini" and not source and codex_router:
                 # Antigravity adds AGENTS.md to GEMINI.md whatever this file says, so Gemini needs to know which one is its own.
                 text = text.replace(f"<!-- {note} -->\n", f"<!-- {note} -->\n\nAntigravity also loads `{codex_router}`, which "
@@ -2561,19 +2559,33 @@ def run_self_test(work: Path) -> int:
         )
 
         outcomes = []
-        for label, folders in (("same", ["work", "CLAUDE.md"]), ("below", ["work", "CLAUDE.md/notes"]), ("file-below", ["work"])):
+        for label, folders, workspace in (
+                ("same", ["work", "CLAUDE.md"], None), ("below", ["work", "CLAUDE.md/notes"], None),
+                ("file-below", ["work"], "CLAUDE.md/project.code-workspace"), ("linked", ["work", "linked/tasks.py"], None),
+                ("linked-file", ["work", "context/scripts/project.code-workspace"], "linked/project.code-workspace"),
+                ("linked-below", ["work"], "linked/tasks.py/project.code-workspace")):
             manifest, root = fixture_manifest(temporary / f"clash-{label}", "setup-manifest.template.json")
             data = json.loads(manifest.read_text(encoding="utf-8"))
             data["required_folders"] = folders
-            if label == "file-below":
-                data["paths"]["workspace"] = "CLAUDE.md/project.code-workspace"
+            if label.startswith("linked"):   # another path of the folder that the tools are copied to
+                (root / "context" / "scripts").mkdir(parents=True)
+                if os.name == "nt":
+                    import _winapi
+                    _winapi.CreateJunction(str(root / "context" / "scripts"), str(root / "linked"))
+                else:
+                    (root / "linked").symlink_to(root / "context" / "scripts", target_is_directory=True)
+            if workspace:
+                data["paths"]["workspace"] = workspace
             manifest.write_bytes(json_bytes(data))
             said = []
             status = initialize(manifest, root, apply=True, out=said.append)
-            outcomes.append((status, root.exists(), sum(line.startswith("CONFLICT CLAUDE.md: the plan makes both") for line in said)))
-        expect("init_plan_clash", outcomes == [(2, False, 1)] * 3,
-               f"a manifest that wants a folder where setup writes a file, or a folder or file below that file, is refused with nothing "
-               f"written {outcomes}")
+            both = [line.split(":")[0] for line in said if ": the plan makes both" in line]
+            outcomes.append((status, sorted(path.name for path in root.rglob("*")) if root.exists() else [], both))
+        expect("init_plan_clash", outcomes == [(2, [], ["CONFLICT CLAUDE.md"])] * 3 + [
+                   (2, ["context", "linked", "scripts"], ["CONFLICT " + name]) for name in (
+                       "context/scripts/tasks.py", "linked/project.code-workspace", "context/scripts/tasks.py")],
+               f"a manifest that wants a folder where setup writes a file, or a folder or file below that file, also by another path of its "
+               f"folder, is refused with nothing written {outcomes}")
 
         # What stands under a temporary name can be a link that leads outside; a hard link shows it without Windows rights.
         manifest, root = fixture_manifest(temporary / "planted", "setup-manifest.template.json")

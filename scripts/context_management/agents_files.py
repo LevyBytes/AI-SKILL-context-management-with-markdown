@@ -289,21 +289,22 @@ def block(name, stored, source, route, today, root):
             f'<!-- agents-file end {{"name": "{name}"}} -->']
 
 
+def router_file(root: Path, name: str) -> str:
+    """The file that a router's name leads to, one for all the routers that are links to it."""
+    return os.path.normcase(str((root / name).resolve()))
+
+
 def imported_router(root: Path):
     """The router GEMINI.md imports, or None when it stands alone or does not exist."""
     path = root / "GEMINI.md"
     names = imported(path.read_text(encoding="utf-8")) if path.is_file() else []
-    return next((name for name in names if name != "GEMINI.md" and (root / name).is_file()), None)
+    return next((name for name in names if (root / name).is_file() and router_file(root, name) != router_file(root, "GEMINI.md")), None)
 
 
 def routers(root: Path, wanted=None):
     """The routers a call reads and writes: those it names, or every one that does not get its entries by import."""
     if wanted is not None and (not isinstance(wanted, list) or not wanted or any(name not in ROUTERS for name in wanted)):
         raise Refusal("bad_routers", f"routers must be a list of one or more of {', '.join(ROUTERS)}")
-    source = imported_router(root) if wanted is None or "GEMINI.md" in wanted else None   # one that is not named is not read
-    if source and wanted is not None:
-        raise Refusal("router_imports", f"GEMINI.md imports {source}, so it gets that file's entries and holds none",
-                      f"name {source} instead")
     for name in wanted or ROUTERS:
         if (root / name).is_symlink() and not (root / name).is_file():
             raise Refusal("router_link", f"{name} is a link whose target is missing, so the routers cannot be kept "
@@ -311,8 +312,21 @@ def routers(root: Path, wanted=None):
     absent = [name for name in wanted or [] if not (root / name).is_file()]
     if absent:
         raise Refusal("no_router", f"no {' or '.join(absent)} at {root}", "name routers the project has")
-    found = [Router(root / name) for name in ROUTERS if (root / name).is_file()
-             and (name in wanted if wanted is not None else not (source and name == "GEMINI.md"))]
+    # A router can be a link to another one, so what a call may write is told by the files, not by the names.
+    files = {name: router_file(root, name) for name in ROUTERS if (root / name).is_file()}
+    gemini = files.get("GEMINI.md")
+    named = {files[name] for name in wanted or files}
+    source = imported_router(root) if gemini in named else None   # one that is not named is not read
+    if source and wanted is not None:
+        name = next(name for name in wanted if files[name] == gemini)
+        raise Refusal("router_imports", ("" if name == "GEMINI.md" else f"{name} is a link to GEMINI.md, and ")
+                      + f"GEMINI.md imports {source}, so it gets that file's entries and holds none", f"name {source} instead")
+    unnamed = [name for name in files if wanted is not None and files[name] in named and name not in wanted]
+    if unnamed:
+        same = [name for name in files if files[name] in {files[one] for one in unnamed}]
+        raise Refusal("router_link", f"{' and '.join(same)} are one file, so a call for one of them changes the other too",
+                      f"name {' and '.join(same)} together")
+    found = [Router(root / name) for name in files if files[name] in named and not (source and files[name] == gemini)]
     if not found:
         raise Refusal("no_router", f"no {' or '.join(ROUTERS)} at {root}", "run it from the project root")
     return found
@@ -850,6 +864,33 @@ def self_test(work: Path) -> int:
     expect("importing_router_left_alone", added.get("routers") == ["CLAUDE.md", "AGENTS.md"]
            and (shared / "GEMINI.md").read_text(encoding="utf-8") == importing and named.get("error") == "router_imports",
            [added, named])
+    # What a router's name leads to counts, not the name: nothing is written into a GEMINI.md that imports the entry, or into a router
+    # that the call does not name. Without the right to make links their places are given by a stand-in.
+    global router_file
+    real, outcomes = router_file, {}
+    for case, link, to, wanted in (("to the importing one", "CLAUDE.md", "GEMINI.md", None), ("to the importing one, named", "CLAUDE.md", "GEMINI.md", ["CLAUDE.md"]),
+                                   ("one of two names", "CLAUDE.md", "AGENTS.md", ["CLAUDE.md"]), ("the other of two names", "CLAUDE.md", "AGENTS.md", ["AGENTS.md"]),
+                                   ("both names", "CLAUDE.md", "AGENTS.md", ["CLAUDE.md", "AGENTS.md"]),
+                                   ("imported by itself", "AGENTS.md", "GEMINI.md", None)):
+        place = work / f"links-{len(outcomes)}"
+        place.mkdir()
+        for name in ROUTERS:
+            if name != link:
+                (place / name).write_text(importing if name == "GEMINI.md" else router, encoding="utf-8", newline="\n")
+        if can_link:
+            os.symlink(place / to, place / link)
+        else:
+            (place / link).write_bytes((place / to).read_bytes())
+            router_file = lambda root, name, link=link, to=to: real(root, to if name == link else name)
+        try:
+            told = answer(place, {"action": "add", "name": "beta", "source": beta, "trigger": "Open when beta.", **({"routers": wanted} if wanted else {})})
+        finally:
+            router_file = real
+        outcomes[case] = (told.get("error") or told.get("routers"), [name for name in ROUTERS if "- beta rules" in (place / name).read_text(encoding="utf-8")])
+    expect("links_followed", outcomes == {
+        "to the importing one": (["AGENTS.md"], ["AGENTS.md"]), "to the importing one, named": ("router_imports", []), "one of two names": ("router_link", []),
+        "the other of two names": ("router_link", []), "both names": (["CLAUDE.md", "AGENTS.md"], ["CLAUDE.md", "AGENTS.md"]),
+        "imported by itself": (list(ROUTERS), list(ROUTERS))}, outcomes)
     # An indented import, or one inside a line, is an import too; one shown as code is not.
     found = {}
     for case, line in (("indented", "  @./AGENTS.md"), ("inline", "Read @AGENTS.md first."), ("fenced", "```\n@./AGENTS.md\n```"),
