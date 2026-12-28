@@ -4,7 +4,7 @@ Open when splitting or merging documentation pages under the limit of 100 lines,
 
 ## The limit
 
-Count physical lines, including blank lines, headings, fences, tables, metadata and navigation. The limit is 100. Report the longest file separately; a page of 97 lines is a measurement, not a new limit. Do not flatten code, or pack unrelated material onto long lines. When a page would pass the limit, split it by subject into pages that each stand on their own; never cut prose it needs.
+Count physical lines, including blank lines, headings, fences, tables, metadata and navigation. The limit is 100, because an agent can stop reading a long file partway and reads a short one whole. Report the longest file separately; a page of 97 lines is a measurement, not a new limit. Do not flatten code, or pack unrelated material onto long lines. When a page would pass the limit, split it by subject into pages that each stand on their own; never cut prose it needs.
 
 ## Find complete units
 

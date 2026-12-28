@@ -4,11 +4,12 @@ from collections import Counter, defaultdict
 from pathlib import Path, PurePosixPath
 from statistics import median
 from .quality_pages import NAVIGATION_ONLY, inspect_page, is_router, load, split
-from .quality_routes import collect, depths, identifier_index, inspect_routes, report_mangled
+from .quality_routes import INDEX_NAMES, collect, depths, identifier_index, inspect_routes, report_mangled
 from .quality_topology import inspect_topology
 from .quality_context import inspect as inspect_context
 from .quality_context_routes import inspect as inspect_context_routes
 from .quality_disclosure import inspect as inspect_disclosure
+from .quality_links import inspect as inspect_links
 from .storage import require, save
 
 # Code: (pipeline step that let the junk through, default confidence).
@@ -55,6 +56,8 @@ CODES = {
     "redundant_topic_landing": ("routing", "review"),
     "unlinked_guide_sections": ("routing", "review"),
     "empty_change_listing": ("routing", "review"),
+    "unresolved_bracket": ("extraction", "review"),
+    "catch_all_external_url": ("extraction", "review"),
 }
 NOT_PROVEN = ["meaning that drifted or broke during rewording", "facts that disagree with the source",
               "examples that no longer work", "whether a short page is complete for its subject"]
@@ -64,12 +67,13 @@ def tokens(text):
     return math.ceil(len(text) / 4)
 
 
-def audit(root, out=None, samples=3):
-    root, paths, folders, texts = load(root)
+def audit(root, out=None, samples=3, proposal=None):
+    root, paths, folders, texts = load(root, proposal)
     if out is not None:
         out = Path(out).absolute()
-        require(not out.is_relative_to(root), f"Report path is inside the skill: {out}. "
-                f"Expected: a file outside {root}. Try: a work folder outside the skill.")
+        for folder in (root,) if proposal is None else (root, Path(proposal).absolute()):
+            require(not out.is_relative_to(folder), f"Report path is inside the skill: {out}. "
+                    f"Expected: a file outside {folder}. Try: a work folder outside the skill.")
     findings = []
 
     def add(code, path, detail=None, confidence=None):
@@ -89,6 +93,7 @@ def audit(root, out=None, samples=3):
         inspect_context(path, texts[path], add)
         if reason:
             junk[path] = reason
+    inspect_links(parsed, texts, add)
     inspect_folders(pages, folders, add, paths)
     repeated(pages, add)
     footers(pages, add)
@@ -128,17 +133,21 @@ def audit(root, out=None, samples=3):
     return report
 
 
-def inspect_folders(pages, folders, add, paths=()):
+def inspect_folders(pages, folders, add, paths):
     by = defaultdict(list)
     for path, info in pages.items():
         by[str(PurePosixPath(path).parent)].append(info)
     parents = {str(PurePosixPath(f).parent) for f in folders}
     support = Counter(str(PurePosixPath(p).parent) for p in paths
                       if PurePosixPath(p).suffix not in {".md", ".json"} and PurePosixPath(p).name != ".gitkeep")
+    # A page of links that was taken for a router still fills its folder; an index or README does not.
+    filling = Counter(str(PurePosixPath(p).parent) for p in paths if p.endswith(".md")
+                      and PurePosixPath(p).name.casefold() not in INDEX_NAMES)
     for folder, infos in by.items():
         if PurePosixPath(folder).name == "references":
             continue
-        if len(infos) == 1 and folder not in parents:
+        own = PurePosixPath(infos[0]["path"]).name.casefold() not in INDEX_NAMES
+        if len(infos) == 1 and folder not in parents and filling[folder] == own:
             detail = {"page": infos[0]["path"]}
             if support[folder]:
                 detail["support_files"] = support[folder]

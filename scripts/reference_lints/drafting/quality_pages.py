@@ -25,6 +25,8 @@ MOJIBAKE = re.compile("\ufffd|\u00e2\u20ac|\u00c3[\u0080-\u00bf]")
 # A question mark where a lost character stood: quote pairs around a phrase, or an accented name before lower case.
 LOST_CHARACTER = re.compile(r"(?:^|(?<=[\s(]))\?[A-Za-z][^?\n]{0,60}?[A-Za-z.,!]\?(?=[\s.,;:)]|$)"
                             r"|\b[A-Z][a-z]+\? [a-z]{2,}")
+# A page about the replacement character shows it on purpose.
+NAMED_REPLACEMENT = re.compile(r"U\+FFFD|replacement[ _]character", re.I)
 CODE_SPAN = re.compile(r"`[^`\n]+`")
 SEPARATOR = re.compile(r"^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?$")
 # Documentation-comment tags left in prose after their comment block was unwrapped.
@@ -38,9 +40,14 @@ BOLD_VALUE = re.compile(r"\*\*(?=\S)[^*\n]+\*\*")
 COMMAND_STEP = re.compile(r"(?:^|[.!?]\s+)(?:select|choose|press|run|set|enter|click|drag|type|save|delete)\b", re.I)
 NAVIGATION_ONLY = re.compile(r"^(?:<[^>]+>\s*)+$|^(?:\w+:\s*)?\[[^\]]*\]\([^)]+\)\.?$"
                              r"|^(?:\[[^\]]*\]\([^)]+\)[\s\W]{0,4}){2,}$")
-SEQUENCE = re.compile(r"\[(?:previous|next|continue|back)\b[^\]]*\]\(", re.I)
+SEQUENCE = re.compile(r"\[(?:previous|next|continue|back)\b[^\]]*\]\(<?((?:https?:)?//)?", re.I)
+# Lines that end their own block or label, so a link below them does not finish their sentence.
+NO_SENTENCE = re.compile(r"[-*+]\s|[|>]|\d+[.)]\s|\[[^\]]+\]:|[A-Z][\w ]*:")
+LABEL = re.compile(r"(?:\w+ ){0,3}\w+:\s")
+# The sign a documentation website puts beside a code example to open a tooltip.
+TOOLTIP_SIGN = re.compile(r"(?:^|\s)\u24d8\s*$")
 DOUBLED = re.compile(r"(.+?):\s*(.+)")
-SECTION_NUMBER = re.compile(r"^(?!\d+(?:\.\d+){2,}\s*(?:\(|[Rr]elease\b))\d+(?:\.\d+)*\.?\s+(?=\S)")
+SECTION_NUMBER = re.compile(r"^(?!(?:19|20)\d\d\s)(?!\d+(?:\.\d+){2,}\s*(?:\(|[Rr]elease\b))\d+(?:\.\d+)*\.?\s+(?=\S)")
 GLUED_SENTENCES = re.compile(r"[a-z]{2,}\.(?:The|A|An|This|These|It|In|To|For|When|If|You)\s")
 SENTENCE_END = re.compile(r"[.!?](?:\s|$)")
 LINK_TEXT = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
@@ -74,20 +81,22 @@ AMBIGUOUS_CHROME = {"feedback", "copy", "print", "download", "search", "previous
 DEAD_ENDS = frozenset({"chrome_only_page", "heading_only_page", "redirect_page"})
 
 
-def load(root):
+def load(root, proposal=None):
+    """Read the skill's paths, folders and page texts; files in proposal replace or add to the skill's."""
     root = safe_root(root)
     require((root / "SKILL.md").is_file(), f"No SKILL.md in {root}. Expected: a skill or product folder. "
             "Try: pass the folder that holds SKILL.md.")
     paths, folders, texts = set(), set(), {}
-    for folder, directories, names in os.walk(root):
-        directories[:] = sorted(d for d in directories if d != ".git")
-        base = PurePosixPath(Path(folder).relative_to(root).as_posix())
-        folders.update(str(base / d) for d in directories)
-        for name in names:
-            path = str(base / name)
-            paths.add(path)
-            if name == "SKILL.md" or (name.endswith((".md", ".json")) and "references" in PurePosixPath(path).parts):
-                texts[path] = (Path(folder) / name).read_text(encoding="utf-8", errors="replace")
+    for top in (root,) if proposal is None else (root, safe_root(proposal)):
+        for folder, directories, names in os.walk(top):
+            directories[:] = sorted(d for d in directories if d != ".git")
+            base = PurePosixPath(Path(folder).relative_to(top).as_posix())
+            folders.update(str(base / d) for d in directories)
+            for name in names:
+                path = str(base / name)
+                paths.add(path)
+                if name == "SKILL.md" or (name.endswith((".md", ".json")) and "references" in PurePosixPath(path).parts):
+                    texts[path] = (Path(folder) / name).read_text(encoding="utf-8", errors="replace")
     return root, paths, folders, texts
 
 
@@ -229,6 +238,14 @@ def small_table_rows(prose):
     return sum(len(group) - 2 for group in groups)
 
 
+def continued_lines(body):
+    """Numbers of the prose lines that render in the same paragraph as the line directly above them."""
+    lines = dict(body)
+    text = "\n".join(lines.get(number, "") for number in range(1, max(lines, default=0) + 1))
+    return {number for token in PARSER.parse(text) if token.type == "inline" and token.map
+            for number in range(token.map[0] + 2, token.map[1] + 1)}
+
+
 def inspect_page(path, parsed, folders, add, common=frozenset()):
     """Report one content page's junk; return its dead-end reason and the facts folder checks need.
     Lines in common repeat across many pages, so they never make a page substantial."""
@@ -301,12 +318,26 @@ def inspect_page(path, parsed, folders, add, common=frozenset()):
             add("slug_title", path, {"title": headings[0][1][:120]})
     if levels.count(1) > 1:
         add("multiple_titles", path, {"titles": [t[:60] for (_, t), level in zip(headings, levels) if level == 1][:4]})
-    footer = [line for _, line in body if NAVIGATION_ONLY.match(line) and SEQUENCE.search(line)]
-    if footer:
-        add("navigation_footer", path, {"tokens": sum(len(line) for line in footer) // 4})
+    # One link that finishes the sentence of the line above belongs to that paragraph.
+    before = {number + 1: line for number, line in body}
+    sequence = [(number, line) for number, line in body if NAVIGATION_ONLY.match(line) and SEQUENCE.search(line)]
+    continued = continued_lines(body) if sequence else set()
+    finishing = {number for number, line in sequence if number in continued and line.count("](") == 1
+                 and re.search(r"[a-z,]$", before.get(number, "")) and not NO_SENTENCE.match(before[number])
+                 and not LABEL.match(re.sub(r"[*_`]", "", before[number]))}
+    footer = [line for number, line in sequence if number not in finishing]
+    # A sequence link that leaves the skill can be a citation in a sentence, so it only asks for review.
+    inside, outside = [], []
+    for line in footer:
+        (inside if any(not found.group(1) for found in SEQUENCE.finditer(line)) else outside).append(line)
+    if inside:
+        add("navigation_footer", path, {"tokens": sum(len(line) for line in inside) // 4})
+    if outside:
+        add("navigation_footer", path, {"tokens": sum(len(line) for line in outside) // 4, "external": True}, "review")
     last = body[-1][1] if body else ""
     attribution = re.match(r"^Sources?:\s*\[", last, re.I)
-    links = tuple(LINK_TEXT.findall(last)) if NAVIGATION_ONLY.match(last) and not footer and not attribution else ()
+    links = tuple(LINK_TEXT.findall(last)) if NAVIGATION_ONLY.match(last) and not footer and not attribution \
+        and body[-1][0] not in finishing else ()
     glued_code = [n for n, line in body + headings if glued_span(line)]
     if glued_code:
         add("glued_code", path, {"lines": sorted(glued_code)[:5]})
@@ -342,11 +373,19 @@ def inspect_page(path, parsed, folders, add, common=frozenset()):
     if empty and (text or code):
         add("empty_section", path, {"lines": empty[:5]})
     grammar = grammar_lines(prose)
-    damage = sum(len(MOJIBAKE.findall(line)) + (0 if number in grammar else
+    outside_prose = [title for _, title in headings] + [line for block in blocks for line in block["lines"]]
+    everything = [line for _, line in prose] + outside_prose
+    shown = NAMED_REPLACEMENT.search("\n".join(everything))
+
+    def garbled(line):
+        return len([found for found in MOJIBAKE.findall(line) if not (shown and found == "\ufffd")])
+    damage = sum(garbled(line) + (0 if number in grammar else
                  len(LOST_CHARACTER.findall(re.sub(r"\([^)\s]*\)", " ", without_literals(line)))))
-                 for number, line in prose) + sum(len(MOJIBAKE.findall(line)) for block in blocks for line in block["lines"])
+                 for number, line in prose) + sum(garbled(line) for line in outside_prose)
     if damage:
         add("encoding_damage", path, {"count": damage})
+    elif shown and any("\ufffd" in line for line in everything):
+        add("encoding_damage", path, {"count": sum(line.count("\ufffd") for line in everything), "named": True}, "review")
     inspect_tables(prose, path, add)
     broken = [n for n, line in prose if BROKEN.search(without_literals(line))]
     if broken:
@@ -367,6 +406,10 @@ def inspect_page(path, parsed, folders, add, common=frozenset()):
     dashes = sum(line.count("\u2014") for _, line in prose)
     if dashes:
         add("em_dash", path, {"count": dashes})
+    signs = [block["content_line"] + offset for block in blocks for offset, line in enumerate(block["lines"])
+             if TOOLTIP_SIGN.search(line)]
+    if signs:
+        add("site_chrome", path, {"lines": signs[:5], "text": "\u24d8", "place": "code"}, "likely")
     for block in blocks:
         if not any(line.strip() for line in block["lines"]):
             add("empty_code_block", path, {"line": block["line"]})
@@ -387,6 +430,14 @@ def inspect_page(path, parsed, folders, add, common=frozenset()):
         "paragraphs": paragraphs(body), "footer": links and (links, len(last) // 4)}
 
 
+def visible(text):
+    """The text a reader sees: a link's label without its address. A link shown as code or escaped keeps its address."""
+    if "](" not in text:
+        return text
+    return "".join(" " if child.type in {"softbreak", "hardbreak"} else child.content
+                   for token in PARSER.parseInline(text) for child in token.children or [])
+
+
 def paragraphs(body):
     """Normalized prose paragraphs long enough that a repeat is real token waste."""
     runs, run, last = [], [], None
@@ -398,5 +449,5 @@ def paragraphs(body):
         last = number
     if run:
         runs.append(run)
-    keys = [" ".join(WORD.findall(" ".join(r).lower())) for r in runs]
+    keys = [" ".join(WORD.findall(visible(" ".join(r)).lower())) for r in runs]
     return [key for key in keys if key.count(" ") >= 24]

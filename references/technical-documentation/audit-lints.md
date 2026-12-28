@@ -27,7 +27,7 @@ The other lints add their step's audit findings to their structural ones, as [St
 - likely: almost always waste. Confirm it against the page, then fix it.
 - review: a pattern worth a look. It may be fine.
 
-A lint fails on definite and likely findings, and lists review findings without failing. Stubs and micro pages are review only, and are left out of the totals of dead ends and routes to junk, because short prose can hold complete facts or instructions. Confirm such a page against its source, and keep its useful content, before merging it. Repeated destinations whose routes serve different purposes are review only; repeated route text that is the same word for word stays definite. No page is safe to remove just because a pattern flagged it.
+A lint fails on definite and likely findings, and lists review findings without failing. Stubs and micro pages are review only, and are left out of the totals of dead ends and routes to junk, because short prose can hold complete facts or instructions. Confirm such a page against its source, and keep its useful content, before merging it. Repeated destinations whose routes serve different purposes are review only; repeated route text that is the same word for word stays definite. A changelog or a list of released APIs is mostly links without being a router, so on a page that is not the project's router, an `INDEX.md`, a `reference-index.md` or a `README.md`, is not a catalog and has no "Open when" trigger on the line of its link, `duplicate_route`, `duplicate_trigger` and `trigger_restates_title` are review only. No page is safe to remove just because a pattern flagged it.
 
 ## Order of repairs
 
@@ -39,7 +39,7 @@ List the whole set of pages and routes first. Check every finding that a program
 
 For an extra review, fix the set of findings, the random seed and the selection before any repair. Use at least thirty random findings for each code found, or all of them when there are fewer, plus separate sets of pages and routers that were not flagged: a review in layers, with a simple random sample inside each layer. Thirty is a minimum for coverage, not a promise of accuracy. Cases used to improve a detector become development evidence; an accuracy estimate needs fresh judgments held back for that, and a stated confidence model. Report the sampled and the complete totals separately.
 
-Report definite, likely and review counts separately, including harmless findings and cases still unclear. Token estimates divide characters by four; they are not counts from a tokenizer. The audit cannot prove the meaning of a source, that facts were kept, that examples work or that a short page is complete. After the rule based repairs, review the meaning against the original source evidence.
+Report definite, likely and review counts separately, including harmless findings and cases still unclear. Token estimates divide characters by four; they are not counts from a tokenizer. The audit cannot prove the meaning of a source, that facts were kept, that examples work or that a short page is complete. A clean report also does not show that a link leads to the right page, or that a page names the right owner of a method; those checks need the source. After the rule based repairs, review the meaning against the original source evidence.
 
 ## Defects worth a regression case
 

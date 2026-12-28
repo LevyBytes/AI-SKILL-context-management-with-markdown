@@ -154,6 +154,10 @@ def report_mangled(add, path, text, index, detail):
             "likely" if CODE_SHAPE.search(found[0]) and collapsed else "review")
 
 
+INDEX_NAMES = {"index.md", "reference-index.md", "readme.md"}
+ROUTING_NAMES = INDEX_NAMES | {"skill.md"}
+
+
 def inspect_routes(routes, junk, index, add, headings=None):
     """Route defects per source. A trigger restates its link when it adds no word beyond the link text, the
     source's own heading, and the words most of its sibling triggers share, such as a product name."""
@@ -163,6 +167,10 @@ def inspect_routes(routes, junk, index, add, headings=None):
         groups[item["source"]].append(item)
     for source, items in groups.items():
         named = [r for r in items if r["trigger"].strip() and not r["target"].endswith(".json")]
+        # A content page can be mostly links, such as a list of released APIs; its links are the documentation.
+        # A catalog and a page with an "Open when" trigger always route.
+        content = PurePosixPath(source).name.casefold() not in ROUTING_NAMES and not source.endswith(".json") \
+            and not any("Open when" in r["trigger"] for r in items)
         navigable = [r for r in items if (r["trigger"].strip() or r.get("item"))
                      and not r["target"].endswith(".json")]
         repeats = Counter(r["target"] for r in items if not r["target"].endswith(".json"))
@@ -170,13 +178,14 @@ def inspect_routes(routes, junk, index, add, headings=None):
             if times > 1:
                 variants = {(r["trigger"], r["text"]) for r in items if r["target"] == target}
                 add("duplicate_route", source, {"target": target, "routes": times},
-                    "review" if len(variants) > 1 else None)
+                    "review" if content or len(variants) > 1 else None)
         targets = defaultdict(set)
         for r in named:
             targets[" ".join(WORDS.findall(r["trigger"].lower()))].add(r["target"])
         for trigger, where in targets.items():
             if len(where) > 1:
-                add("duplicate_trigger", source, {"trigger": trigger, "targets": sorted(where)})
+                add("duplicate_trigger", source, {"trigger": trigger, "targets": sorted(where)},
+                    "review" if content else None)
         bags = [bag(r["trigger"]) for r in named]
         shared = Counter(w for words in bags for w in words)
         common = {w for w, c in shared.items() if len(named) >= 2 and c * 5 >= len(named) * 3}
@@ -184,7 +193,8 @@ def inspect_routes(routes, junk, index, add, headings=None):
         restating = [r for r, words in zip(named, bags) if not words - STOP - common - bag(r["text"])]
         if restating:
             add("trigger_restates_title", source, {"routes": len(named), "restating": len(restating),
-                                                   "example": restating[0]["trigger"][:120]})
+                                                   "example": restating[0]["trigger"][:120]},
+                "review" if content else None)
         titles = [r["text"].casefold() for r in named]
         if source.endswith(".md") and len(titles) >= 6 and titles == sorted(titles):
             add("alphabetical_routes", source, {"routes": len(titles)})

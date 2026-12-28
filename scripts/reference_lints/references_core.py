@@ -313,7 +313,7 @@ def audit(root: Path, files: dict[str, bytes], empty: set[str], folder: str) -> 
             parent = parent.parent
     captured: dict = {}
     load, save = quality.load, quality.save
-    quality.load = lambda _root: (root, paths, folders, texts)
+    quality.load = lambda _root, _proposal=None: (root, paths, folders, texts)
     quality.save = lambda _path, value: captured.update(value)
     try:
         report = quality.audit(root, out=root.parent / f".{root.name}-reference-audit-unused.json")

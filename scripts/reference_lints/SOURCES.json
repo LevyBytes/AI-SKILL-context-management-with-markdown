@@ -2,7 +2,7 @@
   "schema_version": 1,
   "source": "skill-drafting",
   "source_repository": "https://github.com/LevyBytes/AI-skill-drafting",
-  "copied_on": "2026-11-25",
+  "copied_on": "2026-12-28",
   "license": "Apache-2.0",
   "note": "Copied files are byte for byte. Adapted files were written from the listed sources and are reviewed again when a source's SHA-256 changes.",
   "copied": [
@@ -34,7 +34,7 @@
     {
       "file": "drafting/quality.py",
       "from": "scripts/drafting/quality.py",
-      "sha256": "1dfb5a132626a39e6fd89ea440d08c2c96c83745eca15d22c5e82cbf3c84afdc"
+      "sha256": "c26f1247a87a17ea9030e6901805da4c8c82d6dfe46538047cd2fc442c17f21f"
     },
     {
       "file": "drafting/quality_context.py",
@@ -52,6 +52,11 @@
       "sha256": "d6c37349854d20859f870703aa140d27f10af8a3174468b48c2bf7a050df71a2"
     },
     {
+      "file": "drafting/quality_links.py",
+      "from": "scripts/drafting/quality_links.py",
+      "sha256": "20b51b0400ea16b47b49a1791bfefd965dc01cc0f818980dbbda171a2fe6a6b8"
+    },
+    {
       "file": "drafting/quality_literals.py",
       "from": "scripts/drafting/quality_literals.py",
       "sha256": "7f30236e290743b21474b57721d662c89367720d587d22c705cff1e33d3050c6"
@@ -64,7 +69,7 @@
     {
       "file": "drafting/quality_pages.py",
       "from": "scripts/drafting/quality_pages.py",
-      "sha256": "5c9c060105f5efd99be3370b04bfa1db14f4d8192ce2d8670f2a31c71be2892c"
+      "sha256": "48a37c11fc2e1cc4db264986f12dc7872f6fcef6fe8b55691b386c41a11dd436"
     },
     {
       "file": "drafting/quality_promises.py",
@@ -79,7 +84,7 @@
     {
       "file": "drafting/quality_routes.py",
       "from": "scripts/drafting/quality_routes.py",
-      "sha256": "2eab6b6f240e8873fd644fcdad203cb3bbe525d14900fba43802544a77409ee0"
+      "sha256": "9177bd140579aafc75ded2b3d01f94820d49a1c0d365d27755ffb8772b5a8416"
     },
     {
       "file": "drafting/quality_shell.py",
@@ -131,7 +136,7 @@
     {
       "file": "references/technical-documentation/complete-units.md",
       "from": "references/authoring/coherent-reference-units.md",
-      "sha256": "0c1b14f37db4b8f0bf5a06d464d90f1213e29750ecde84f338006948ef642a49"
+      "sha256": "46ceee637d203342e7ea9ccdd6bdef89178515cfe9399968ae5e1a7e7d59cb01"
     },
     {
       "file": "references/technical-documentation/routes-and-catalogs.md",
@@ -141,7 +146,7 @@
     {
       "file": "references/technical-documentation/routes-and-catalogs.md",
       "from": "references/authoring/frontmatter-and-entrypoint.md",
-      "sha256": "1d55cd666277f610ed0134756bbf3e377456c0494a87cea9b41947441b85bf83"
+      "sha256": "f4c7a60c57bd8788e0338f680f900c92eae09bbfd70543e82c537de7099f5a22"
     },
     {
       "file": "references/technical-documentation/sources-and-code-repairs.md",
@@ -151,37 +156,37 @@
     {
       "file": "references/technical-documentation/source-maps.md",
       "from": "references/verification/source-maps-and-preservation.md",
-      "sha256": "fcbf88ade63fe8251bb24ec5a92c282d138569f384d5bbf5e6c9073d3f832873"
+      "sha256": "026b293800fa17589362be077d12859013bfc9221c4c404e3c1e7397906496f1"
     },
     {
       "file": "references/technical-documentation/structural-lints.md",
       "from": "references/verification/structural-checks.md",
-      "sha256": "a4478c818b2b8a6ebe4210f8805cc71e46742443c170d32ae25964158ad8b960"
+      "sha256": "a2d125475e73ef7019e3b0eabaa8d739e44b3afa772f5c9cda2526800791c2cc"
     },
     {
       "file": "references/technical-documentation/audit-lints.md",
       "from": "references/verification/reference-quality.md",
-      "sha256": "0588f80745e62c27053286a5a63dcc17aab39cd62c6fda1d465db8dd5137aeba"
+      "sha256": "3bc8b1aa2b4c86c6740a4eea14fc3c6354d2c6f97214c10f34766ec4d870e104"
     },
     {
       "file": "references/technical-documentation/audit-lints.md",
       "from": "references/evaluation/regression-and-behavior.md",
-      "sha256": "ed6fc8ff46c5c1895fc4a6e4ddd1a650b3b3ac65468d8216a4b4f67403da4ccb"
+      "sha256": "7589c0c46d8fc6555b9a544a5b58a058c840a9b380a8caff02364e3b18b8fb98"
     },
     {
       "file": "references/technical-documentation/audit-findings.md",
       "from": "references/verification/reference-quality.md",
-      "sha256": "0588f80745e62c27053286a5a63dcc17aab39cd62c6fda1d465db8dd5137aeba"
+      "sha256": "3bc8b1aa2b4c86c6740a4eea14fc3c6354d2c6f97214c10f34766ec4d870e104"
     },
     {
       "file": "references/technical-documentation/extraction-findings.md",
       "from": "references/verification/reference-quality.md",
-      "sha256": "0588f80745e62c27053286a5a63dcc17aab39cd62c6fda1d465db8dd5137aeba"
+      "sha256": "3bc8b1aa2b4c86c6740a4eea14fc3c6354d2c6f97214c10f34766ec4d870e104"
     },
     {
       "file": "scripts/reference_lints/references_core.py",
       "from": "scripts/drafting/validation.py",
-      "sha256": "ff42aaddaf485c21da7d7c04a471653daf9abf64d841b471e829aa2c846469d4"
+      "sha256": "6b40087641503e761f7c2aff8b9659bc1b51f661021bbadc16535fbf5d8a074d"
     },
     {
       "file": "scripts/reference_lints/references_core.py",
