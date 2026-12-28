@@ -257,7 +257,7 @@ This is a standard [Agent Skills](https://agentskills.io/) folder. The shared co
 
 The standalone Antigravity IDE is not in the table, because the shared copy does not reach it: it loads skills for your whole account from `~/.gemini/config/skills`. To install it there, add `--agent antigravity --global` to the quick install command.
 
-The skill is used with Claude Code and Codex. For the other agents, the folder comes from each agent's own documentation, and the skill has not been tried in them yet. Project setup, hooks and task records are built for Claude Code and Codex; the other agents load the skill and its reference pages only.
+Project setup, hooks and task records are built for Claude Code and Codex; the other agents load the skill and its reference pages only.
 
 ## Verify your installation
 
